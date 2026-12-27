@@ -312,19 +312,31 @@
           appEl.innerHTML = '<div class="box">Invalid address format.</div>';
           return;
         }
-        const [prof, pubkey] = await Promise.all([loadProfile(shard, addr), RPC.publicKey(addr)]);
+        const [prof, pubkey, allProfs] = await Promise.all([
+          loadProfile(shard, addr),
+          RPC.publicKey(addr),
+          Promise.all(SHARDS.map((s) => RPC.view(s.program, "get_profile", [addr]).then((r) => parseProfile(addr, r, s.meta.spec)).catch(() => null)))
+        ]);
+        if (seqId !== RENDER_SEQ) return;
+        const totPosts = allProfs.reduce((acc, x) => acc + (x ? x.posts : 0), 0);
+        const totRep = allProfs.reduce((acc, x) => acc + (x ? x.rep : 0), 0);
+        const totTips = allProfs.reduce((acc, x) => acc + (x ? x.tips : 0), 0);
+        const totRepSign = totRep > 0 ? "+" + totRep : String(totRep);
         document.title = prof.name + " · " + CFG.title;
         const payTarget = prof.payKey || pubkey;
         const repSign = prof.rep > 0 ? "+" + prof.rep : String(prof.rep);
         const privCmd = payTarget ? ("op_type=stealth to=stealth recipient=" + addr + " pubkey=" + payTarget) : ("op_type=stealth to=stealth recipient=" + addr);
+        const multiShardNote = SHARDS.length > 1
+          ? ' <span class="muted">(All ' + SHARDS.length + ' shards: '
+          : "";
         appEl.innerHTML =
           '<div class="cat-bar"><span>Member Profile: ' + esc(prof.name) + '</span><span>' + esc(prof.rank) + '</span></div>' +
           '<table class="board"><tbody>' +
           '<tr><th class="th-label">Display Name</th><td><strong>' + esc(prof.name) + '</strong> (' + esc(prof.rank) + ')</td></tr>' +
           '<tr><th>Address</th><td class="mono">' + esc(addr) + '</td></tr>' +
-          '<tr><th>Post Count</th><td><strong>' + prof.posts + '</strong></td></tr>' +
-          '<tr><th>Reputation</th><td><strong>' + esc(repSign) + '</strong></td></tr>' +
-          '<tr><th>Public Tips Received</th><td><strong>' + esc(fmtAmount(prof.tips, CFG.unit, CFG.unit_decimals)) + '</strong></td></tr>' +
+          '<tr><th>Post Count (Shard #' + shard.index + ')</th><td><strong>' + prof.posts + '</strong>' + (multiShardNote ? (multiShardNote + '<strong>' + totPosts + '</strong>)</span>') : "") + '</td></tr>' +
+          '<tr><th>Reputation (Shard #' + shard.index + ')</th><td><strong>' + esc(repSign) + '</strong>' + (multiShardNote ? (multiShardNote + '<strong>' + esc(totRepSign) + '</strong>)</span>') : "") + '</td></tr>' +
+          '<tr><th>Public Tips (Shard #' + shard.index + ')</th><td><strong>' + esc(fmtAmount(prof.tips, CFG.unit, CFG.unit_decimals)) + '</strong>' + (multiShardNote ? (multiShardNote + '<strong>' + esc(fmtAmount(totTips, CFG.unit, CFG.unit_decimals)) + '</strong>)</span>') : "") + '</td></tr>' +
           '<tr><th>Payment Key</th><td class="mono">' + esc(payTarget || "Not registered") + ' <button type="button" class="btn" data-copy="' + esc(privCmd) + '" data-label="Private Payment Details">Copy</button></td></tr>' +
           '<tr><th>Bio</th><td>' + esc(prof.bio || "No bio set.") + '</td></tr>' +
           '</tbody></table>';
