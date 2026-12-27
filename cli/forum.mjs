@@ -508,9 +508,13 @@ function loadConfig(opts) {
   return { rpcUrls, circle, cfg };
 }
 
-function parseOctRaw(val) {
-  const s = String(val).trim();
-  if (/^\d+$/.test(s) && Number(s) >= 1000 && !s.includes('.')) return s;
+function parseOctRaw(val, isRaw = false) {
+  const s = String(val ?? '').trim();
+  if (isRaw) {
+    if (!/^\d+$/.test(s)) throw new Error(`invalid raw integer amount: ${s}`);
+    return s;
+  }
+  if (!/^\d+(\.\d+)?$/.test(s)) throw new Error(`invalid OCT amount: ${s}`);
   const [w, f = ''] = s.split('.');
   return (BigInt(w || '0') * 1000000n + BigInt(f.padEnd(6, '0').slice(0, 6))).toString();
 }
@@ -568,7 +572,7 @@ writes (requires --wallet <json> [--account <name>]):
   reply <tid> --body "..." [--parent <seq>] [--media "/media/..."]
   edit <tt:0|1> <tid> <seq> --body "..." [--title "..."] [--media "..."]
   vote <tt:0|1> <tid> <seq> <delta:-1|0|1>
-  tip <tt:0|1> <tid> <seq> --amount <oct_or_raw>
+  tip <tt:0|1> <tid> <seq> --amount <oct> | --amount-raw <micro>
   flag <tt:0|1> <tid> <seq> --reason "..."
   profile --name "..." [--bio "..."]
   policy [--reg-cooldown N] [--post-cooldown N] [--min-rep-topic N] [--min-rep-media N] [--min-rep-vote N] [--media-disabled] [--reg-paused] [--read-only] [--max-media-kb N]
@@ -576,7 +580,7 @@ writes (requires --wallet <json> [--account <name>]):
   mod <action> <arg1> [arg2] [--note "..."]
   role <addr> <0|1|2> | ban <addr> <0|1> [--note "..."]
   config --title "..." [--desc "..."] [--cats "..."]
-  index-boards | index-users <csv> | sweep <to_addr> --amount <oct_or_raw> | seal-next <next_circle>
+  index-boards [start_tid] [count] | index-users <csv> | sweep <to_addr> --amount <oct> | --amount-raw <micro> | seal-next <next_circle>
   upload-asset <remote_path> <local_file> | upload-media <local_image_file> | upload-sealed <remote_path> <local_file> [--key-id k1] [--padding 4k]
   rollover [--next <existing_child>] [--wasm dist/forum.wasm] [--ui circle|none] [--max-storage-cost N] [--max-bytes N] [--max-entries N] [--force]
 
@@ -813,7 +817,7 @@ global flags: --rpc <url> --circle <oct...> --config <path> --wallet <path> --ac
   } else if (cmd === 'vote') {
     runAndExit(await signer.circleCall(target, 'vote', [Number(pos[1]), Number(pos[2]), Number(pos[3]), Number(pos[4])], ou));
   } else if (cmd === 'tip') {
-    const raw = parseOctRaw(opts.amount || '0');
+    const raw = opts['amount-raw'] !== undefined ? parseOctRaw(opts['amount-raw'], true) : parseOctRaw(opts.amount || '0', false);
     runAndExit(await signer.circleCall(target, 'tip', [Number(pos[1]), Number(pos[2]), Number(pos[3])], ou, raw));
   } else if (cmd === 'flag') {
     runAndExit(await signer.circleCall(target, 'flag', [Number(pos[1]), Number(pos[2]), Number(pos[3]), opts.reason || ''], ou));
@@ -838,7 +842,8 @@ global flags: --rpc <url> --circle <oct...> --config <path> --wallet <path> --ac
     if (pos[2] !== undefined) p.push(Number(pos[2]));
     runAndExit(await signer.circleCall(target, 'index_boards', p, ou));
   } else if (cmd === 'sweep') {
-    runAndExit(await signer.circleCall(target, 'sweep', [pos[1], Number(parseOctRaw(opts.amount || '0'))], ou));
+    const raw = opts['amount-raw'] !== undefined ? parseOctRaw(opts['amount-raw'], true) : parseOctRaw(opts.amount || '0', false);
+    runAndExit(await signer.circleCall(target, 'sweep', [pos[1], Number(raw)], ou));
   } else if (cmd === 'seal-next') {
     runAndExit(await signer.circleCall(target, 'seal_next', [pos[1]], ou));
   } else if (cmd === 'member') {
@@ -887,26 +892,41 @@ global flags: --rpc <url> --circle <oct...> --config <path> --wallet <path> --ac
     if (!pass) throw new Error('passphrase required (OCTRA_FORUM_PASSPHRASE or --passphrase)');
     runAndExit(await signer.uploadSealedAsset(target, pos[1], pos[2], pass, opts['key-id'] || 'k1', opts.padding || '4k'));
   } else if (cmd === 'rollover') {
-    const meta = await rpc.viewJson(target, 'get_meta', [], signer);
+    let parentCircle = target;
+    let nextId = opts.next || '';
+    let meta = await rpc.viewJson(parentCircle, 'get_meta', [], signer);
+
+    // Handle resuming after parent was already sealed (tip resolved to child!) or auto-recovering a child left locked read_only
+    if (nextId && nextId === parentCircle && CIRCLE_RE.test(meta.prev_circle || '')) {
+      parentCircle = meta.prev_circle;
+      meta = await rpc.viewJson(parentCircle, 'get_meta', [], signer);
+    } else if (!nextId && meta.read_only && CIRCLE_RE.test(meta.prev_circle || '')) {
+      const prevMeta = await rpc.viewJson(meta.prev_circle, 'get_meta', [], signer);
+      if (prevMeta?.archived && prevMeta.next_circle === parentCircle && !prevMeta.read_only) {
+        nextId = parentCircle;
+        parentCircle = meta.prev_circle;
+        meta = prevMeta;
+      }
+    }
+
     const storageCost = Number(meta.kv_entries || 0) * 32 + Math.ceil(Number(meta.kv_bytes || 0) / 16);
     const maxCost = Number(opts['max-storage-cost'] || 11000);
     const maxBytes = Number(opts['max-bytes'] || 150000);
     const maxEntries = Number(opts['max-entries'] || 350);
-    if (!opts.force && !opts.next && storageCost < maxCost && meta.kv_bytes < maxBytes && meta.kv_entries < maxEntries) {
-      print({ ok: true, action: 'noop', circle: target, storage_cost: storageCost, kv_entries: meta.kv_entries, kv_bytes: meta.kv_bytes });
+    if (!opts.force && !nextId && storageCost < maxCost && meta.kv_bytes < maxBytes && meta.kv_entries < maxEntries) {
+      print({ ok: true, action: 'noop', circle: parentCircle, storage_cost: storageCost, kv_entries: meta.kv_entries, kv_bytes: meta.kv_bytes });
       return;
     }
     if (meta.owner !== signer.address) {
       throw new Error(`rollover requires circle owner (${meta.owner}), signer is ${signer.address}`);
     }
-    const report = { ok: false, prev_circle: target, next_circle: '', stages: {} };
-    let nextId = opts.next || '';
+    const report = { ok: false, prev_circle: parentCircle, next_circle: '', stages: {} };
 
     // Stage 1: spawn successor (parent stays unarchived until final seal_next!)
     if (!nextId) {
       const wasmPath = opts.wasm || path.join(ROOT, 'dist', 'forum.wasm');
       const codeB64 = fs.readFileSync(wasmPath).toString('base64');
-      const sp = await signer.circleCall(target, 'spawn_next', [codeB64], ou);
+      const sp = await signer.circleCall(parentCircle, 'spawn_next', [codeB64], ou);
       report.stages.spawn = sp;
       const spawned = receiptEventVal(sp, 'ShardSpawned');
       if (!sp.ok || !CIRCLE_RE.test(spawned)) {
@@ -918,14 +938,14 @@ global flags: --rpc <url> --circle <oct...> --config <path> --wallet <path> --ac
     if (!CIRCLE_RE.test(nextId)) throw new Error(`invalid successor circle id: ${nextId}`);
     report.next_circle = nextId;
 
-    // Stage 2: initialize successor (idempotent if resuming via --next) & verify owner/prev_circle
+    // Stage 2: initialize successor atomically in read_only mode (v2.7 sets flags=4 inside init when prev_circle != "")
     let childMeta = await rpc.viewJson(nextId, 'get_meta', [], signer).catch(() => null);
     if (!childMeta || !childMeta.initialized) {
       const init = await signer.circleCall(nextId, 'init', [
         meta.title,
         meta.description,
         (meta.categories || ['General']).join('\n'),
-        target,
+        parentCircle,
         Number(meta.shard_index || 1) + 1,
         Number(meta.privacy_mode || 0),
         meta.gated ? 1 : 0,
@@ -942,24 +962,34 @@ global flags: --rpc <url> --circle <oct...> --config <path> --wallet <path> --ac
     } else {
       report.stages.init = { ok: true, skipped: 'already_initialized' };
     }
-    if (!childMeta?.initialized || childMeta.owner !== signer.address || childMeta.prev_circle !== target) {
+    if (!childMeta?.initialized || childMeta.owner !== signer.address || childMeta.prev_circle !== parentCircle) {
       report.stages.verify_init = { ok: false, owner: childMeta?.owner, prev_circle: childMeta?.prev_circle };
       print(report);
       process.exit(1);
     }
 
-    // Stage 3: lock child in read_only mode (flags=4) during migration so nobody can squat handles or bypass bans
-    const lockRes = await signer.circleCall(nextId, 'set_policy', [
-      Number(meta.reg_cooldown || 0),
-      Number(meta.post_cooldown || 0),
-      Number(meta.min_rep_topic || 0),
-      Number(meta.min_rep_media || 0),
-      Number(meta.min_rep_vote || 0),
-      4,
-      Number(meta.max_media_kb || 60)
-    ], ou);
-    report.stages.lock_child = lockRes;
-    if (!lockRes.ok) { print(report); process.exit(1); }
+    // Stage 3: verify atomic read_only migration lock (lock explicitly if resuming an older pre-v2.7 child)
+    if (!childMeta.read_only) {
+      const lockRes = await signer.circleCall(nextId, 'set_policy', [
+        Number(meta.reg_cooldown || 0),
+        Number(meta.post_cooldown || 0),
+        Number(meta.min_rep_topic || 0),
+        Number(meta.min_rep_media || 0),
+        Number(meta.min_rep_vote || 0),
+        4,
+        Number(meta.max_media_kb || 60)
+      ], ou);
+      report.stages.lock_child = lockRes;
+      if (!lockRes.ok) { print(report); process.exit(1); }
+      childMeta = await rpc.viewJson(nextId, 'get_meta', [], signer);
+      if (!childMeta.read_only) {
+        report.stages.lock_child = { ok: false, error: 'child failed to enter read_only migration lock' };
+        print(report);
+        process.exit(1);
+      }
+    } else {
+      report.stages.lock_child = { ok: true, atomic_init_lock: true };
+    }
 
     // Stage 4: upload onchain UI assets (skip plaintext UI for mode-1 E2E circles; fail if dir missing/empty)
     if (opts.ui !== 'none' && Number(meta.privacy_mode || 0) !== 1) {
@@ -977,35 +1007,44 @@ global flags: --rpc <url> --circle <oct...> --config <path> --wallet <path> --ac
       if (!ui.ok) { print(report); process.exit(1); }
     }
 
-    const migrateAllUsers = async (parentMeta, onlyChanged = false) => {
+    const checkUserParity = async (parentMeta, u, allowed, acc, handle) => {
+      const cu = await rpc.viewJson(nextId, 'get_user', [u.addr], signer);
+      const cAllowed = parentMeta.gated ? Boolean(await rpc.viewJson(nextId, 'get_member', [u.addr], signer)) : false;
+      const cAccByAddr = await rpc.viewJson(nextId, 'get_account', [u.addr], signer);
+      const cAccByHandle = handle ? await rpc.viewJson(nextId, 'get_account', [handle], signer) : null;
+      return Boolean(
+        cu?.exists &&
+        cu.role === (u.addr === signer.address ? 2 : Number(u.role || 0)) &&
+        cu.banned === (u.addr === signer.address ? false : Boolean(u.banned)) &&
+        cu.rep === Number(u.rep || 0) &&
+        cu.posts === Number(u.posts || 0) &&
+        cu.name === (u.name || '') &&
+        cu.bio === (u.bio || '') &&
+        (!parentMeta.gated || cAllowed === allowed) &&
+        (handle
+          ? (cAccByAddr?.exists && cAccByAddr.handle === handle && (!acc?.vault || cAccByAddr.vault === acc.vault) && cAccByHandle?.exists && cAccByHandle.poster === u.addr)
+          : !cAccByAddr?.exists)
+      );
+    };
+
+    const migrateAllUsers = async (parentMeta, onlyChanged = false, verifyAfter = false) => {
       const migrated = [];
       const totalUsers = Number(parentMeta.indexed_users || parentMeta.user_count || 0);
       const pages = Math.max(1, Math.ceil(totalUsers / 50));
+      const expected = [];
       for (let page = 1; page <= pages; page++) {
-        const pageData = await rpc.viewJson(target, 'get_users', [page, 50], signer);
+        const pageData = await rpc.viewJson(parentCircle, 'get_users', [page, 50], signer);
         for (const u of (pageData.users || [])) {
           if (!CIRCLE_RE.test(u.addr || '')) continue;
-          const allowed = parentMeta.gated ? Boolean(await rpc.viewJson(target, 'get_member', [u.addr], signer)) : false;
-          const acc = await rpc.viewJson(target, 'get_account', [u.addr], signer);
+          const allowed = parentMeta.gated ? Boolean(await rpc.viewJson(parentCircle, 'get_member', [u.addr], signer)) : false;
+          const acc = await rpc.viewJson(parentCircle, 'get_account', [u.addr], signer);
           const rf = (Number(u.role || 0) & 3) | (u.banned ? 4 : 0) | (allowed ? 8 : 0);
           const handle = acc?.exists ? (acc.handle || '') : (u.handle || '');
           const packed = acc?.exists && acc.vault ? `${acc.main_addr || ''}\n${acc.proof_tx || ''}\n${acc.vault}` : '';
-          if (onlyChanged) {
-            const cu = await rpc.viewJson(nextId, 'get_user', [u.addr], signer);
-            const cAllowed = parentMeta.gated ? Boolean(await rpc.viewJson(nextId, 'get_member', [u.addr], signer)) : false;
-            const cAcc = handle ? await rpc.viewJson(nextId, 'get_account', [u.addr], signer) : null;
-            const same = Boolean(
-              cu?.exists &&
-              cu.role === (u.addr === signer.address ? 2 : Number(u.role || 0)) &&
-              cu.banned === (u.addr === signer.address ? false : Boolean(u.banned)) &&
-              cu.rep === Number(u.rep || 0) &&
-              cu.posts === Number(u.posts || 0) &&
-              cu.name === (u.name || '') &&
-              cu.bio === (u.bio || '') &&
-              (!parentMeta.gated || cAllowed === allowed) &&
-              (!handle || (cAcc?.exists && cAcc.handle === handle && (!acc?.vault || cAcc.vault === acc.vault)))
-            );
-            if (same) { migrated.push({ addr: u.addr, synced: true }); continue; }
+          expected.push({ u, allowed, acc, handle });
+          if (onlyChanged && await checkUserParity(parentMeta, u, allowed, acc, handle)) {
+            migrated.push({ addr: u.addr, synced: true });
+            continue;
           }
           const imp = await signer.circleCall(nextId, 'import_user', [
             u.addr, rf, Number(u.rep || 0), Number(u.posts || 0),
@@ -1015,27 +1054,39 @@ global flags: --rpc <url> --circle <oct...> --config <path> --wallet <path> --ac
           if (!imp.ok) return { ok: false, migrated };
         }
       }
+      if (verifyAfter) {
+        for (const item of expected) {
+          if (!(await checkUserParity(parentMeta, item.u, item.allowed, item.acc, item.handle))) {
+            return { ok: false, error: `post-reconcile parity mismatch for ${item.u.addr}`, migrated };
+          }
+        }
+      }
       return { ok: true, count: migrated.length, migrated };
     };
 
-    // Stage 5: initial user migration while parent is still live (minimizes downtime)
-    const mig1 = await migrateAllUsers(meta, false);
-    report.stages.migrate_users = { ok: mig1.ok, count: mig1.count || mig1.migrated.length };
-    if (!mig1.ok) { report.stages.migrate_users = mig1; print(report); process.exit(1); }
+    // Stage 5: initial user migration while parent is still live (skip if parent already sealed on resume)
+    if (!meta.archived || meta.next_circle !== nextId) {
+      const mig1 = await migrateAllUsers(meta, false, false);
+      report.stages.migrate_users = { ok: mig1.ok, count: mig1.count || mig1.migrated.length };
+      if (!mig1.ok) { report.stages.migrate_users = mig1; print(report); process.exit(1); }
 
-    // Stage 6: seal and archive parent BEFORE lifting child read_only so parent state freezes cleanly
-    const seal = await signer.circleCall(target, 'seal_next', [nextId], ou);
-    report.stages.seal = seal;
-    if (!seal.ok) { print(report); process.exit(1); }
-    const parentFrozen = await rpc.viewJson(target, 'get_meta', [], signer);
+      // Stage 6: seal and archive parent BEFORE lifting child read_only so parent state freezes cleanly
+      const seal = await signer.circleCall(parentCircle, 'seal_next', [nextId], ou);
+      report.stages.seal = seal;
+      if (!seal.ok) { print(report); process.exit(1); }
+    } else {
+      report.stages.migrate_users = { ok: true, skipped: 'parent_already_sealed' };
+      report.stages.seal = { ok: true, skipped: 'already_sealed' };
+    }
+    const parentFrozen = await rpc.viewJson(parentCircle, 'get_meta', [], signer);
     if (!parentFrozen.archived || parentFrozen.next_circle !== nextId) {
       report.stages.verify_seal = { ok: false, archived: parentFrozen.archived, next_circle: parentFrozen.next_circle };
       print(report);
       process.exit(1);
     }
 
-    // Stage 7: final reconciliation pass from frozen parent (captures any user/role/ban changes during Stage 5)
-    const mig2 = await migrateAllUsers(parentFrozen, true);
+    // Stage 7: final reconciliation pass from frozen parent with full read-back parity verification
+    const mig2 = await migrateAllUsers(parentFrozen, true, true);
     report.stages.reconcile_users = { ok: mig2.ok, count: mig2.count || mig2.migrated.length };
     if (!mig2.ok) { report.stages.reconcile_users = mig2; print(report); process.exit(1); }
 

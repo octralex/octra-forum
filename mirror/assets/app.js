@@ -501,9 +501,16 @@
     try {
       const k = pendingKey();
       sessionStorage.removeItem(k);
-      if (!obj) localStorage.removeItem(k);
-      else localStorage.setItem(k, JSON.stringify(obj));
-    } catch (_) {}
+      if (!obj) {
+        localStorage.removeItem(k);
+        return true;
+      }
+      const raw = JSON.stringify(obj);
+      localStorage.setItem(k, raw);
+      return localStorage.getItem(k) === raw;
+    } catch (_) {
+      return false;
+    }
   }
 
   function qs(extra = {}) {
@@ -559,7 +566,8 @@
     255: 'Insufficient reputation to upload or attach images.',
     256: 'Image uploads are currently disabled by an admin.',
     257: 'Insufficient reputation to vote on posts.',
-    258: 'Image exceeds the admin maximum size limit.'
+    258: 'Image exceeds the admin maximum size limit.',
+    259: 'Board index rebuild is in progress; retry once complete.'
   };
 
   function formatRpcError(e, fallback = 'request failed') {
@@ -1935,11 +1943,11 @@
     let tipsIn = 0n;
     let tipsOut = 0n;
     // Take authoritative profile/role/ban/rep/posts from the newest circle where u.exists
-    // (since rollover migrates rep & posts forward), while summing tips across all circles.
+    // (including empty name/bio when cleared on a newer circle), while summing tips across circles.
     for (const u of results) {
       if (!u || !u.exists) continue;
-      if (u.name) name = u.name;
-      if (u.bio) bio = u.bio;
+      name = u.name;
+      bio = u.bio;
       role = u.role;
       banned = u.banned;
       rep = u.rep;
@@ -3113,9 +3121,11 @@ Combined Balance: <strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.hasF
                 privB64: kp.privB64,
                 pubB64: kp.pubB64,
                 vault,
-                persist: $('rg-persist').checked
+                persist: $('rg-persist').checked,
+                backedUp: false,
+                persisted: false
               };
-              savePendingReg(pending);
+              pending.persisted = savePendingReg(pending);
               draw();
             } catch (err) {
               setMsg(err.message || String(err), 'status-err');
@@ -3123,10 +3133,14 @@ Combined Balance: <strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.hasF
             }
           };
         } else {
+          let lastBalKnown = false;
           let lastBalRaw = 0n;
+          const canRevealFunding = Boolean(pending.persisted || pending.backedUp);
           pane.innerHTML = `
             <div class="form-grid">
-              <div class="muted">From a self-custody wallet you control, send <strong>1 ${esc(unit)}</strong> to your new forum account below. Your key is saved in this browser until registration confirms onchain.</div>
+              ${!pending.persisted ? `<div class="banner err">Browser localStorage is blocked or unavailable. Download your Key Backup JSON first before sending any ${esc(unit)} so you cannot lose your funds if this tab closes.</div>` : ''}
+              <div class="muted">${pending.persisted ? `From a self-custody wallet you control, send <strong>1 ${esc(unit)}</strong> to your new forum account below. Your key is saved in this browser until registration confirms onchain.` : `Click <strong>Export Key Backup</strong> below to unlock the funding address safely.`}</div>
+              ${canRevealFunding ? `
               <div>
                 <div class="field-label">1. Recipient Address</div>
                 <div class="copy-row">
@@ -3139,20 +3153,21 @@ Combined Balance: <strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.hasF
                 <div class="copy-row">
                   <span class="copy-val">1 ${esc(unit)}</span>
                 </div>
-              </div>
+              </div>` : ''}
               <div class="form-row">
                 <input id="rg-new-handle" class="input flex-1" type="text" maxlength="32" value="${esc(pending.handle)}" placeholder="Change username (keeps same funded key)">
                 <button type="button" id="rg-chg-handle" class="btn btn-sm">Change Username</button>
               </div>
-              <div id="rg-status" class="status-wait">Waiting for 1 ${esc(unit)} transfer to confirm onchain...</div>
+              <div id="rg-status" class="status-wait">${canRevealFunding ? `Waiting for 1 ${esc(unit)} transfer to confirm onchain...` : 'Download your Key Backup first to reveal your funding address.'}</div>
               <div class="form-row">
-                <button type="button" id="rg-check" class="btn btn-primary">Check Now</button>
-                <button type="button" id="rg-export" class="btn">Export Key Backup</button>
+                ${canRevealFunding ? '<button type="button" id="rg-check" class="btn btn-primary">Check Now</button>' : ''}
+                <button type="button" id="rg-export" class="btn${canRevealFunding ? '' : ' btn-primary'}">Export Key Backup</button>
                 <button type="button" id="rg-reset" class="btn">Start Over</button>
               </div>
             </div>`;
 
-          $('rg-cp-addr').onclick = async () => { try { await navigator.clipboard.writeText(pending.address); } catch (_) {} $('rg-cp-addr').textContent = 'Copied'; };
+          const cpBtn = $('rg-cp-addr');
+          if (cpBtn) cpBtn.onclick = async () => { try { await navigator.clipboard.writeText(pending.address); } catch (_) {} cpBtn.textContent = 'Copied'; };
           $('rg-export').onclick = () => {
             const blob = new Blob([JSON.stringify({
               handle: pending.handle,
@@ -3166,8 +3181,9 @@ Combined Balance: <strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.hasF
             a.click();
             URL.revokeObjectURL(a.href);
             pending.backedUp = true;
-            savePendingReg(pending);
+            pending.persisted = savePendingReg(pending) || pending.persisted;
             setMsg('Key backup downloaded. Keep it safe until registration completes.', 'status-ok');
+            if (!canRevealFunding) draw();
           };
           $('rg-chg-handle').onclick = async () => {
             const nh = $('rg-new-handle').value.trim();
@@ -3176,15 +3192,25 @@ Combined Balance: <strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.hasF
             const ex = await findAccount(nh, true).catch(() => null);
             if (ex && ex.exists) return setMsg(`Username "${nh}" is already taken.`, 'status-err');
             pending.handle = nh;
-            savePendingReg(pending);
+            pending.persisted = savePendingReg(pending);
             setMsg(`Username updated to @${nh} (keeping the same funded keypair). Click Check Now to register.`, 'status-ok');
             draw();
           };
           $('rg-reset').onclick = async () => {
             const liveBal = await fetchBalance(pending.address, true).catch(() => null);
-            const curRaw = liveBal ? liveBal.raw : lastBalRaw;
-            if (curRaw > 0n && !pending.backedUp) {
-              return setMsg(`This pending address already holds ${fmtUnit(curRaw)}! Click "Export Key Backup" first (or change username above) so you do not lose access to your funds.`, 'status-err');
+            if (!liveBal) {
+              if (!pending.backedUp) {
+                return setMsg('Cannot verify zero balance because RPC is currently unavailable. Click "Export Key Backup" first so you cannot lose any funded balance.', 'status-err');
+              }
+            } else {
+              lastBalKnown = true;
+              lastBalRaw = liveBal.raw;
+              if (liveBal.raw > 0n && !pending.backedUp) {
+                return setMsg(`This pending address already holds ${fmtUnit(liveBal.raw)}! Click "Export Key Backup" first (or change username above) so you do not lose access to your funds.`, 'status-err');
+              }
+            }
+            if (!lastBalKnown && !pending.backedUp) {
+              return setMsg('Balance has not been confirmed as zero yet. Click "Export Key Backup" first.', 'status-err');
             }
             stopRegPoll();
             savePendingReg(null);
@@ -3194,11 +3220,18 @@ Combined Balance: <strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.hasF
 
           let busy = false;
           const pollFunding = async () => {
-            if (busy || !pending) return;
+            if (busy || !pending || !canRevealFunding) return;
             busy = true;
             try {
               const acctInfo = await rpcCall('octra_account', [pending.address, 10]).catch(() => null);
-              const balRaw = BigInt(bigStr(acctInfo?.balance_raw));
+              if (!acctInfo || typeof acctInfo !== 'object' || acctInfo.balance_raw === undefined) {
+                const sEl = $('rg-status');
+                if (sEl) sEl.textContent = 'Checking balance (RPC temporarily unavailable, retrying)...';
+                busy = false;
+                return;
+              }
+              const balRaw = BigInt(bigStr(acctInfo.balance_raw));
+              lastBalKnown = true;
               lastBalRaw = balRaw;
               const reqRaw = 10n ** BigInt(Math.max(0, num(st.cfg?.unit_decimals, 6)));
               if (balRaw < reqRaw) {
@@ -3272,9 +3305,12 @@ Combined Balance: <strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.hasF
             }
           };
 
-          $('rg-check').onclick = pollFunding;
-          pollFunding();
-          st.regPollTimer = setInterval(pollFunding, 3500);
+          const chkBtn = $('rg-check');
+          if (chkBtn) chkBtn.onclick = pollFunding;
+          if (canRevealFunding) {
+            pollFunding();
+            st.regPollTimer = setInterval(pollFunding, 3500);
+          }
         }
       }
     };

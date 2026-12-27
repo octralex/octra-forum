@@ -939,22 +939,29 @@ fn save_user(u: &mut User, addr: Sl, ep: u64) -> bool {
 }
 
 #[inline(never)]
-fn save_acct_kv(addr: Sl, handle: Sl, ma: Sl, ptx: Sl, vlt: Sl, check_old: bool) -> bool {
+fn save_acct_kv(addr: Sl, handle: Sl, ma: Sl, ptx: Sl, vlt: Sl, check_old: bool, force_takeover: bool) -> bool {
     let lh = norm_handle(handle);
     if sl_empty(lh) || is_reserved_name(handle) { err(121); return false; }
     let vlen = sl_len(vlt);
     if (!sl_empty(ma) && !is_valid_addr(ma)) || sl_len(ptx) > 96 || (vlen > 0 && (vlen < 16 || vlen > 320)) { err(118); return false; }
-    k_pref(b'h', lh);
-    let mut ok_k = false;
-    let ow = k_get_sl(&mut ok_k);
-    if ok_k && !sl_eq(ow, addr) { err(119); return false; }
+    if !force_takeover {
+        k_pref(b'h', lh);
+        let mut ok_k = false;
+        let ow = k_get_sl(&mut ok_k);
+        if ok_k && !sl_eq(ow, addr) { err(119); return false; }
+    }
     if check_old {
         k_pref(b'k', addr);
         if r_kv() {
             let old_h = r_bs();
             if r_ok() {
                 let old_lh = norm_handle(old_h);
-                if !sl_empty(old_lh) && !sl_eq(old_lh, lh) { k_pref(b'h', old_lh); k_del_tracked(); }
+                if !sl_empty(old_lh) && !sl_eq(old_lh, lh) {
+                    k_pref(b'h', old_lh);
+                    let mut ok_o = false;
+                    let cur_ow = k_get_sl(&mut ok_o);
+                    if ok_o && sl_eq(cur_ow, addr) { k_del_tracked(); }
+                }
             }
         }
     }
@@ -1309,6 +1316,12 @@ fn handle_update() {
             m.initialized = true; m.archived = false; m.shard_index = si;
             m.owner = caller; m.title = title; m.desc = desc;
             m.cats = cats; m.prev = prev; m.privacy_mode = pmode as u8; m.gated = gated; m.salt = salt;
+            if !sl_empty(prev) {
+                let p = pol_mut();
+                *p = EMPTY_POL;
+                p.flags = 4;
+                if !save_policy() { return; }
+            }
             load_user_into(caller, u); u.role = 2;
             if save_user(u, caller, ep) { emit_ev(c"ForumInit".as_ptr(), title); finish_bool(); }
         }
@@ -1321,7 +1334,7 @@ fn handle_update() {
             k_pref(b'k', caller);
             let is_upd = k_exists();
             if !enforce_policy(u, ep, if is_upd { 5 } else { 4 }, false) { return; }
-            if !save_acct_kv(caller, handle, main_addr, proof_tx, vault, is_upd) { return; }
+            if !save_acct_kv(caller, handle, main_addr, proof_tx, vault, is_upd, false) { return; }
             if sl_empty(u.name) { u.name = handle; }
             if save_user(u, caller, ep) { emit_ev(c"AccountRegistered".as_ptr(), handle); finish_bool(); }
         }
@@ -1339,6 +1352,8 @@ fn handle_update() {
 
         3 => {
             if !require_open(caller) { return; }
+            k_c(c"ix".as_ptr());
+            if k_exists() { return err(259); }
             let (cat, title, body, media) = (p_u32(0), p_t(1), p_t(2), p_ot(3));
             if !ok() || !enforce_policy(u, ep, 0, !sl_empty(media)) { return; }
             if cat >= cat_count() { return err(130); }
@@ -1633,18 +1648,36 @@ fn do_import_user(caller: Sl, ep: u64) {
     if sl_eq(addr, meta_mut().owner) { tu.role = 2; tu.banned = false; } else { tu.role = role; tu.banned = (rf & 4) != 0; }
     tu.rep = rep.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
     tu.posts = posts;
-    if !sl_empty(name) { tu.name = name; }
-    if !sl_empty(bio) { tu.bio = bio; }
+    tu.name = name;
+    tu.bio = bio;
+    k_pref(b'a', addr);
     if (rf & 8) != 0 {
-        k_pref(b'a', addr);
         if !k_put_sl(sl_of(&[1u8]), true) { return; }
+    } else {
+        k_del_tracked();
     }
     if !sl_empty(handle) {
         let mut pos = 0;
         let ma = trim(next_part(packed, &mut pos, b'\n'));
         let ptx = trim(next_part(packed, &mut pos, b'\n'));
         let vlt = if pos <= sl_len(packed) { trim(sl_sub(packed, pos, sl_len(packed))) } else { EMPTY };
-        if !save_acct_kv(addr, handle, ma, ptx, vlt, false) { return; }
+        if !save_acct_kv(addr, handle, ma, ptx, vlt, true, true) { return; }
+    } else {
+        k_pref(b'k', addr);
+        if r_kv() {
+            let old_h = r_bs();
+            if r_ok() {
+                let old_lh = norm_handle(old_h);
+                if !sl_empty(old_lh) {
+                    k_pref(b'h', old_lh);
+                    let mut ok_o = false;
+                    let cur_ow = k_get_sl(&mut ok_o);
+                    if ok_o && sl_eq(cur_ow, addr) { k_del_tracked(); }
+                }
+            }
+            k_pref(b'k', addr);
+            k_del_tracked();
+        }
     }
     if save_user(tu, addr, ep) { finish_bool(); }
 }
@@ -1655,6 +1688,7 @@ fn do_index_boards(caller: Sl) {
     let m = meta_mut();
     let start_tid = p_opt_u32(0, 1).max(1);
     let count = p_opt_u32(1, m.thread_count);
+    let snap_max: u32;
     if start_tid <= 1 {
         let mut c = 0u32;
         while c < 16 {
@@ -1665,8 +1699,16 @@ fn do_index_boards(caller: Sl) {
             k_num(b'C', c); k_del_tracked();
             c += 1;
         }
+        snap_max = m.thread_count;
+    } else {
+        k_c(c"ix".as_ptr());
+        if !r_kv() { return err(259); }
+        let sm = r_u32();
+        let next_expected = r_u32();
+        if !r_ok() || start_tid != next_expected { return err(259); }
+        snap_max = sm;
     }
-    let end_tid = start_tid.saturating_add(count).saturating_sub(1).min(m.thread_count);
+    let end_tid = start_tid.saturating_add(count).saturating_sub(1).min(snap_max);
     let mut added = 0u64;
     let mut tid = start_tid;
     while tid <= end_tid {
@@ -1675,6 +1717,13 @@ fn do_index_boards(caller: Sl) {
             added += 1;
         }
         tid += 1;
+    }
+    k_c(c"ix".as_ptr());
+    if end_tid < snap_max {
+        w_new(); w_u32(snap_max); w_u32(end_tid + 1);
+        if !k_put_w() { return; }
+    } else {
+        k_del_tracked();
     }
     if save_meta() { write_u64(added); }
 }
@@ -1933,7 +1982,7 @@ fn handle_query() {
             load_policy();
             let p = pol_mut();
             w_jopen();
-            w_js(c"version".as_ptr(), c_sl(c"forum-wasm/2.6".as_ptr()));
+            w_js(c"version".as_ptr(), c_sl(c"forum-wasm/2.7".as_ptr()));
             w_jb(c"initialized".as_ptr(), m.initialized); w_jb(c"archived".as_ptr(), m.archived);
             w_j32(c"shard_index".as_ptr(), m.shard_index);
             w_js(c"owner".as_ptr(), m.owner); w_js(c"title".as_ptr(), m.title); w_js(c"description".as_ptr(), m.desc);

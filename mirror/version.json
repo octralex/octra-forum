@@ -1,10 +1,10 @@
 {
-  "version": "0.3.25",
+  "version": "0.3.26",
   "updated": "2026-12-27",
-  "wasm_bytes": 26600,
-  "wasm_sha256": "53af75b71b14ef32e622ab6230754eeea0beeea8ee65c6abd3f070cfd1db857c",
+  "wasm_bytes": 26899,
+  "wasm_sha256": "667cd02b629dd47b42697fd2d72a2c2897a5db155bb01ab065ece6231239e36c",
   "assets": {
     "style_css": "d83d9fcc",
-    "app_js": "2744ff3d"
+    "app_js": "53883095"
   }
 }

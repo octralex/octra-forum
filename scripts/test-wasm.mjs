@@ -209,7 +209,7 @@ class MockHost {
   }
 }
 
-test('manifest includes v2.6 methods and binary stays ultra-compact', () => {
+test('manifest includes v2.7 methods and binary stays ultra-compact', () => {
   assert.ok(WASM_BYTES.length <= 28000, `wasm size ${WASM_BYTES.length} > 28000`);
   const m = new MockHost().manifest();
   const names = new Set(m.methods.map((x) => x.name));
@@ -566,6 +566,72 @@ test('E2E2 AAD interoperability and tamper rejection between CLI and WebCrypto',
     { name: 'AES-GCM', iv: raw.subarray(0, 12), additionalData: enc.encode(wrongAad) },
     webKey, raw.subarray(12)
   ));
+});
+
+test('R3-H1 & R3-H2: atomic successor read_only lock and exact rollover reconciliation (handle swap, revocation, cleared bio)', () => {
+  const h = new MockHost();
+  const PARENT = mkAddr(500);
+  // R3-H2: initializing a successor with non-empty prev_circle atomically enters read_only=true!
+  assert.equal(h.update(OWNER, 'init', ['Child', 'Desc', 'General', PARENT, 2, 0, 1, '']).code, 0);
+  const m = h.viewJson('get_meta');
+  assert.equal(m.version, 'forum-wasm/2.7');
+  assert.equal(m.read_only, true);
+  // Even an allowlisted user or ungated successor blocks writes with 250 immediately after init!
+  const hPub = new MockHost();
+  assert.equal(hPub.update(OWNER, 'init', ['PubChild', 'Desc', 'General', PARENT, 2, 0, 0, '']).code, 0);
+  assert.equal(hPub.viewJson('get_meta').read_only, true);
+  assert.equal(hPub.update(ALICE, 'register_account', ['squat', 'V2:' + 'A'.repeat(120), '', '']).code, 250);
+  assert.equal(hPub.update(ALICE, 'create_thread', [0, 'No', 'Blocked', '']).code, 250);
+
+  // Pass 1: Alice has handle name1, bio 'OldBio', allowlisted; Bob has no account yet, allowlisted
+  const vA = `${OWNER}\ntx1\nV2:${'A'.repeat(120)}`;
+  const vB = `${OWNER}\ntx2\nV2:${'B'.repeat(120)}`;
+  assert.equal(h.update(OWNER, 'import_user', [ALICE, 8, 5, 1, 'AliceOld', 'OldBio', 'name1', vA]).code, 0);
+  assert.equal(h.update(OWNER, 'import_user', [BOB, 8, 0, 0, 'BobOld', 'BobBio', '', '']).code, 0);
+  assert.equal(h.view('get_member', [ALICE]).value, true);
+  assert.equal(h.view('get_member', [BOB]).value, true);
+  assert.equal(h.viewJson('get_account', ['name1']).poster, ALICE);
+
+  // Mid-migration on parent: Alice renames name1->name2, clears bio, AND loses allowlist; Bob takes handle name1!
+  // Reconcile Bob BEFORE Alice (newest-first order, the exact stress case Claude flagged!):
+  assert.equal(h.update(OWNER, 'import_user', [BOB, 8, 1, 1, 'BobNew', '', 'name1', vB]).code, 0);
+  assert.equal(h.update(OWNER, 'import_user', [ALICE, 0, 6, 2, '', '', 'name2', vA]).code, 0);
+
+  // Exact parity verified: name1->Bob (not clobbered by Alice's cleanup!), name2->Alice, Alice bio cleared, Alice revoked!
+  assert.equal(h.viewJson('get_account', ['name1']).poster, BOB);
+  assert.equal(h.viewJson('get_account', ['name2']).poster, ALICE);
+  assert.equal(h.viewJson('get_account', [ALICE]).handle, 'name2');
+  assert.equal(h.viewJson('get_account', [BOB]).handle, 'name1');
+  assert.equal(h.view('get_member', [ALICE]).value, false);
+  assert.equal(h.view('get_member', [BOB]).value, true);
+  const uA = h.viewJson('get_user', [ALICE]);
+  assert.equal(uA.name, '');
+  assert.equal(uA.bio, '');
+  assert.equal(h.viewJson('get_user', [BOB]).bio, '');
+});
+
+test('R3-M1: chunked index_boards blocks concurrent create_thread (259) and prevents duplicate board entries', () => {
+  const h = new MockHost();
+  assert.equal(h.update(OWNER, 'init', ['Boards', '', 'General,Dev,Meta']).code, 0);
+  assert.equal(h.update(OWNER, 'create_thread', [0, 'T1', 'Body', '']).code, 0);
+  assert.equal(h.update(OWNER, 'create_thread', [2, 'T2', 'Body', '']).code, 0);
+  assert.equal(h.update(OWNER, 'create_thread', [2, 'T3', 'Body', '']).code, 0);
+  // Start chunked rebuild: chunk 1 indexes tids 1..2, leaving tid 3 pending
+  assert.equal(h.update(OWNER, 'set_config', ['Boards', '', 'General']).code, 0);
+  assert.equal(h.update(OWNER, 'index_boards', [1, 2]).code, 0);
+  // Concurrent create_thread (even by Owner!) blocked with 259 while rebuild is incomplete; out-of-order chunk also 259
+  assert.equal(h.update(OWNER, 'create_thread', [2, 'T4', 'MidRebuild', '']).code, 259);
+  assert.equal(h.update(OWNER, 'index_boards', [2, 2]).code, 259);
+  // Finish chunk 2 (tid 3): clears rebuild lock
+  assert.equal(h.update(OWNER, 'index_boards', [3, 2]).code, 0);
+  assert.equal(h.update(OWNER, 'set_config', ['Boards', '', 'General,Dev,Meta']).code, 0);
+  // Now new topic creation works normally with ZERO duplicates!
+  assert.equal(h.update(OWNER, 'create_thread', [2, 'T4', 'AfterRebuild', '']).code, 0);
+  const b = h.viewJson('get_boards').boards;
+  assert.equal(b[0].count, 1);
+  assert.equal(b[2].count, 3);
+  const metaThreads = h.viewJson('get_threads', [2, 1, 20]).threads;
+  assert.deepEqual(metaThreads.map((t) => t.tid), [4, 3, 2]);
 });
 
 test('CSP origins in mirror/_headers and mirror/index.html match mirror/forum.config.json', () => {

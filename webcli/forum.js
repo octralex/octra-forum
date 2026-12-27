@@ -14,8 +14,35 @@ const state = {
   replyOffset: 0,
   replyStack: [],
   wasmB64: '',
-  e2eKey: null
+  e2eKey: null,
+  e2eWarn: ''
 };
+
+function txHashOf(res) {
+  return res?.tx_hash || res?.hash || '';
+}
+
+async function requireCallReceipt(res, label) {
+  const h = txHashOf(res);
+  if (!h) throw new Error(`${label} did not return a transaction hash`);
+  const rcpt = await waitReceipt(h);
+  if (!rcpt.success) throw new Error(`${label} failed: ${rcpt.error || 'unknown'}`);
+  return rcpt;
+}
+
+async function validateE2eKey(circleId) {
+  state.e2eWarn = '';
+  if (!state.e2eKey) return '';
+  const sample = await viewCircle(circleId, 'get_threads', [-1, 1, 1]).catch(() => null);
+  const first = sample?.threads?.[0];
+  if (first && typeof first.title === 'string' && (first.title.startsWith('E2E1:') || first.title.startsWith('E2E2:'))) {
+    const check = await e2eDecrypt(first.title, circleId, first.author, 'title');
+    if (!check.ok) {
+      state.e2eWarn = 'passphrase did not decrypt existing topic #1 — enter the correct passphrase before posting';
+    }
+  }
+  return state.e2eWarn;
+}
 
 async function requireWalletSession() {
   const s = await apiJson('/api/wallet/session');
@@ -298,10 +325,11 @@ async function uploadCircleUi(circleId, pin, sealedOpts = null) {
       pin
     });
   }
-  const txHash = res?.tx_hash || res?.hash;
-  if (txHash) {
-    const st = await waitTxStatus(txHash, 18);
-    if (st && st.status !== 'confirmed') throw new Error(`UI upload failed: ${st.error || st.status}`);
+  const txHash = txHashOf(res);
+  if (!txHash) throw new Error('UI upload did not return a transaction hash');
+  const st = await waitTxStatus(txHash, 24);
+  if (!st || st.status !== 'confirmed') {
+    throw new Error(`UI upload not confirmed: ${st ? (st.error || st.status) : 'timed out waiting for confirmation'}`);
   }
 }
 
@@ -365,10 +393,7 @@ async function launchForum() {
     const salt = isEncrypted ? randHex(16) : '';
     setStatus('step 2/3: initializing forum metadata...');
     const initCall = await callCircle(circleId, 'init', [title, desc, cats, '', 1, pmode, gated, salt], '0', '10000', pin);
-    if (initCall.tx_hash) {
-      const ir = await waitReceipt(initCall.tx_hash);
-      if (!ir.success) throw new Error(`init failed: ${ir.error || 'unknown'}`);
-    }
+    await requireCallReceipt(initCall, 'init');
     const initMeta = await waitInitReady(circleId);
     if (!initMeta.initialized || initMeta.owner !== walletAddr) {
       throw new Error(`unexpected owner ${initMeta.owner} (expected ${walletAddr})`);
@@ -441,15 +466,19 @@ async function openForum(rootId) {
     state.thread = null;
     state.replyOffset = 0;
     state.e2eKey = null;
+    state.e2eWarn = '';
     $('e2e-bar').hidden = tip.meta.privacy_mode !== 1;
     if (tip.meta.privacy_mode === 1 && $('open-pass').value && tip.meta.salt) {
       state.e2eKey = await deriveE2eKey($('open-pass').value, tip.meta.salt);
+      await validateE2eKey(tip.circle);
     }
     $('forum-shell').hidden = false;
     $('tab-admin').hidden = false;
     renderHeader();
     await loadFeed();
-    setStatus(`connected to circle #${tip.meta.shard_index} (${tip.circle})`);
+    setStatus(state.e2eWarn
+      ? `connected to circle #${tip.meta.shard_index} (warning: ${state.e2eWarn})`
+      : `connected to circle #${tip.meta.shard_index} (${tip.circle})`, Boolean(state.e2eWarn));
   } catch (err) {
     setStatus(err.message || String(err), true);
   }
@@ -736,13 +765,18 @@ async function openThread(tid, offset = 0) {
     sb.textContent = 'post reply';
     sb.onclick = async () => {
       if (!ta.value.trim()) return;
-      if (state.meta.privacy_mode === 1 && !state.e2eKey) return setStatus('unlock passphrase before posting', true);
-      const payload = state.meta.privacy_mode === 1
-        ? await e2eEncrypt(ta.value.trim(), state.activeCircle, state.wallet, 'body')
-        : ta.value.trim();
-      await callCircle(state.activeCircle, 'create_reply', [th.tid, 0, payload, '']);
-      ta.value = '';
-      setStatus('reply submitted (refresh after epoch)');
+      try {
+        const walletAddr = await requireWalletSession();
+        if (state.meta.privacy_mode === 1 && (!state.e2eKey || state.e2eWarn)) {
+          return setStatus(state.e2eWarn || 'unlock passphrase before posting', true);
+        }
+        const payload = state.meta.privacy_mode === 1
+          ? await e2eEncrypt(ta.value.trim(), state.activeCircle, walletAddr, 'body')
+          : ta.value.trim();
+        await callCircle(state.activeCircle, 'create_reply', [th.tid, 0, payload, '']);
+        ta.value = '';
+        setStatus('reply submitted (refresh after epoch)');
+      } catch (err) { setStatus(err.message || String(err), true); }
     };
     form.append(ta, sb);
     box.append(form);
@@ -753,12 +787,25 @@ async function openThread(tid, offset = 0) {
 async function spawnSuccessor() {
   try {
     const walletAddr = await requireWalletSession();
-    const m = state.meta;
+    let parentCircle = state.activeCircle;
+    let m = await viewCircle(parentCircle, 'get_meta', []);
+    let nextId = ($('rollover-next')?.value || '').trim();
+    if (nextId && !CIRCLE_RE.test(nextId)) throw new Error('invalid resume child circle id');
+    // Support resuming after parent was already sealed to child
+    if (nextId && nextId === parentCircle && CIRCLE_RE.test(m.prev_circle || '')) {
+      parentCircle = m.prev_circle;
+      m = await viewCircle(parentCircle, 'get_meta', []);
+    } else if (!nextId && m.read_only && CIRCLE_RE.test(m.prev_circle || '')) {
+      const prevMeta = await viewCircle(m.prev_circle, 'get_meta', []);
+      if (prevMeta?.archived && prevMeta.next_circle === parentCircle && !prevMeta.read_only) {
+        nextId = parentCircle;
+        parentCircle = m.prev_circle;
+        m = prevMeta;
+      }
+    }
     if (m.owner !== walletAddr) {
       throw new Error(`only the circle owner (${m.owner}) can roll over to a successor circle`);
     }
-    const resumeId = ($('rollover-next')?.value || '').trim();
-    if (resumeId && !CIRCLE_RE.test(resumeId)) throw new Error('invalid resume child circle id');
     let sealedOpts = null;
     if (m.privacy_mode === 2) {
       const pass = prompt('Enter sealed circle passphrase to encrypt successor UI (OCRS1):');
@@ -766,62 +813,57 @@ async function spawnSuccessor() {
       sealedOpts = { passphrase: pass, keyId: 'k1', padding: '4k' };
     }
     const codeB64 = await loadWasmB64();
-    const pin = await askPin('staged circle rollover', `${resumeId ? `resumes rollover into ${resumeId}` : `spawns circle #${m.shard_index + 1}`}, locks child read-only, migrates users, seals parent, reconciles, and restores policy`);
+    const pin = await askPin('staged circle rollover', `${nextId ? `resumes rollover into ${nextId}` : `spawns circle #${m.shard_index + 1}`}, initializes atomically read-only, migrates users, seals parent, reconciles, and restores policy`);
     if (!pin) return;
 
-    let nextId = resumeId;
     if (!nextId) {
       setStatus('step 1/7: spawning successor circle onchain...');
-      const sp = await callCircle(state.activeCircle, 'spawn_next', [codeB64], '0', '10000', pin);
-      const spTx = sp.tx_hash || sp.hash;
-      if (!spTx) throw new Error('spawn_next did not return tx_hash');
-      const rcpt = await waitReceipt(spTx);
+      const sp = await callCircle(parentCircle, 'spawn_next', [codeB64], '0', '10000', pin);
+      const rcpt = await requireCallReceipt(sp, 'spawn_next');
       const evChild = Array.isArray(rcpt?.events)
         ? rcpt.events.find((e) => e?.event === 'ShardSpawned')?.values?.[0]
         : '';
       const spawned = CIRCLE_RE.test(evChild || '') ? evChild : (rcpt.return_value || '');
-      if (!rcpt.success || !CIRCLE_RE.test(spawned)) {
-        throw new Error(`spawn_next failed: ${rcpt.error || spawned || 'invalid child id'}`);
+      if (!CIRCLE_RE.test(spawned)) {
+        throw new Error(`spawn_next failed: ${spawned || 'invalid child id'}`);
       }
       nextId = spawned;
       if ($('rollover-next')) $('rollover-next').value = nextId;
     }
 
-    setStatus(`step 2/7: initializing circle #${m.shard_index + 1} (${nextId})...`);
+    setStatus(`step 2/7: initializing circle #${m.shard_index + 1} (${nextId}) atomically read-only...`);
     let childMeta = await viewCircle(nextId, 'get_meta', []).catch(() => null);
     if (!childMeta || !childMeta.initialized) {
       const initCall = await callCircle(nextId, 'init', [
         m.title,
         m.description,
         (m.categories || ['General']).join('\n'),
-        state.activeCircle,
+        parentCircle,
         m.shard_index + 1,
         Number(m.privacy_mode || 0),
         m.gated ? 1 : 0,
         m.salt || ''
       ], '0', '10000', pin);
-      if (initCall.tx_hash) {
-        const ir = await waitReceipt(initCall.tx_hash);
-        if (!ir.success) throw new Error(`init failed: ${ir.error || 'unknown'}`);
-      }
+      await requireCallReceipt(initCall, 'init');
       childMeta = await waitInitReady(nextId);
       if (Number(childMeta.user_count || 0) !== 1 || Number(childMeta.thread_count || 0) !== 0) {
         throw new Error('aborting rollover: unexpected activity detected on fresh child circle');
       }
     }
-    if (!childMeta.initialized || childMeta.owner !== walletAddr || childMeta.prev_circle !== state.activeCircle) {
+    if (!childMeta.initialized || childMeta.owner !== walletAddr || childMeta.prev_circle !== parentCircle) {
       throw new Error(`aborting rollover: child owner/prev mismatch (owner=${childMeta.owner}, prev=${childMeta.prev_circle})`);
     }
 
-    setStatus('step 3/7: locking child read-only during migration...');
-    const lockCall = await callCircle(nextId, 'set_policy', [
-      Number(m.reg_cooldown || 0), Number(m.post_cooldown || 0),
-      Number(m.min_rep_topic || 0), Number(m.min_rep_media || 0), Number(m.min_rep_vote || 0),
-      4, Number(m.max_media_kb || 60)
-    ], '0', '10000', pin);
-    if (lockCall.tx_hash) {
-      const lr = await waitReceipt(lockCall.tx_hash);
-      if (!lr.success) throw new Error(`read-only lock failed: ${lr.error || 'unknown'}`);
+    if (!childMeta.read_only) {
+      setStatus('step 3/7: locking child read-only during migration...');
+      const lockCall = await callCircle(nextId, 'set_policy', [
+        Number(m.reg_cooldown || 0), Number(m.post_cooldown || 0),
+        Number(m.min_rep_topic || 0), Number(m.min_rep_media || 0), Number(m.min_rep_vote || 0),
+        4, Number(m.max_media_kb || 60)
+      ], '0', '10000', pin);
+      await requireCallReceipt(lockCall, 'set_policy(lock)');
+      childMeta = await viewCircle(nextId, 'get_meta', []);
+      if (!childMeta.read_only) throw new Error('child failed to enter read_only migration lock');
     }
 
     if (m.privacy_mode === 0 || m.privacy_mode === 2) {
@@ -829,61 +871,70 @@ async function spawnSuccessor() {
       await uploadCircleUi(nextId, pin, sealedOpts);
     }
 
-    const migratePass = async (parentMeta, onlyChanged) => {
+    const checkUserParity = async (parentMeta, u, allowed, acc, handle) => {
+      const cu = await viewCircle(nextId, 'get_user', [u.addr]);
+      const cAllowed = parentMeta.gated ? Boolean(await viewCircle(nextId, 'get_member', [u.addr])) : false;
+      const cAccByAddr = await viewCircle(nextId, 'get_account', [u.addr]);
+      const cAccByHandle = handle ? await viewCircle(nextId, 'get_account', [handle]) : null;
+      return Boolean(
+        cu?.exists &&
+        cu.role === (u.addr === walletAddr ? 2 : Number(u.role || 0)) &&
+        cu.banned === (u.addr === walletAddr ? false : Boolean(u.banned)) &&
+        cu.rep === Number(u.rep || 0) &&
+        cu.posts === Number(u.posts || 0) &&
+        cu.name === (u.name || '') &&
+        cu.bio === (u.bio || '') &&
+        (!parentMeta.gated || cAllowed === allowed) &&
+        (handle
+          ? (cAccByAddr?.exists && cAccByAddr.handle === handle && (!acc?.vault || cAccByAddr.vault === acc.vault) && cAccByHandle?.exists && cAccByHandle.poster === u.addr)
+          : !cAccByAddr?.exists)
+      );
+    };
+
+    const migratePass = async (parentMeta, onlyChanged, verifyAfter) => {
       const totalUsers = Number(parentMeta.indexed_users || parentMeta.user_count || 0);
       const pages = Math.max(1, Math.ceil(totalUsers / 50));
+      const expected = [];
       for (let page = 1; page <= pages; page++) {
-        const pd = await viewCircle(state.activeCircle, 'get_users', [page, 50]);
+        const pd = await viewCircle(parentCircle, 'get_users', [page, 50]);
         for (const u of (pd.users || [])) {
           if (!CIRCLE_RE.test(u.addr || '')) continue;
-          const allowed = parentMeta.gated ? Boolean(await viewCircle(state.activeCircle, 'get_member', [u.addr])) : false;
-          const acc = await viewCircle(state.activeCircle, 'get_account', [u.addr]);
+          const allowed = parentMeta.gated ? Boolean(await viewCircle(parentCircle, 'get_member', [u.addr])) : false;
+          const acc = await viewCircle(parentCircle, 'get_account', [u.addr]);
           const rf = (Number(u.role || 0) & 3) | (u.banned ? 4 : 0) | (allowed ? 8 : 0);
           const handle = acc?.exists ? (acc.handle || '') : (u.handle || '');
           const packed = acc?.exists && acc.vault ? `${acc.main_addr || ''}\n${acc.proof_tx || ''}\n${acc.vault}` : '';
-          if (onlyChanged) {
-            const cu = await viewCircle(nextId, 'get_user', [u.addr]);
-            const cAllowed = parentMeta.gated ? Boolean(await viewCircle(nextId, 'get_member', [u.addr])) : false;
-            const cAcc = handle ? await viewCircle(nextId, 'get_account', [u.addr]) : null;
-            const same = Boolean(
-              cu?.exists &&
-              cu.role === (u.addr === walletAddr ? 2 : Number(u.role || 0)) &&
-              cu.banned === (u.addr === walletAddr ? false : Boolean(u.banned)) &&
-              cu.rep === Number(u.rep || 0) &&
-              cu.posts === Number(u.posts || 0) &&
-              cu.name === (u.name || '') &&
-              cu.bio === (u.bio || '') &&
-              (!parentMeta.gated || cAllowed === allowed) &&
-              (!handle || (cAcc?.exists && cAcc.handle === handle && (!acc?.vault || cAcc.vault === acc.vault)))
-            );
-            if (same) continue;
-          }
+          expected.push({ u, allowed, acc, handle });
+          if (onlyChanged && await checkUserParity(parentMeta, u, allowed, acc, handle)) continue;
           const imp = await callCircle(nextId, 'import_user', [
             u.addr, rf, Number(u.rep || 0), Number(u.posts || 0),
             u.name || '', u.bio || '', handle, packed
           ], '0', '10000', pin);
-          if (imp.tx_hash) {
-            const ir = await waitReceipt(imp.tx_hash);
-            if (!ir.success) throw new Error(`import_user failed for ${u.addr}: ${ir.error || 'unknown'}`);
+          await requireCallReceipt(imp, `import_user(${u.addr})`);
+        }
+      }
+      if (verifyAfter) {
+        for (const item of expected) {
+          if (!(await checkUserParity(parentMeta, item.u, item.allowed, item.acc, item.handle))) {
+            throw new Error(`post-reconcile parity mismatch for ${item.u.addr}`);
           }
         }
       }
     };
 
-    setStatus('step 5/7: migrating users, roles, bans, and vaults...');
-    await migratePass(m, false);
+    if (!m.archived || m.next_circle !== nextId) {
+      setStatus('step 5/7: migrating users, roles, bans, and vaults...');
+      await migratePass(m, false, false);
 
-    setStatus(`step 6/7: sealing parent circle to ${nextId} and reconciling final state...`);
-    const seal = await callCircle(state.activeCircle, 'seal_next', [nextId], '0', '10000', pin);
-    if (seal.tx_hash) {
-      const sr = await waitReceipt(seal.tx_hash);
-      if (!sr.success) throw new Error(`seal_next failed: ${sr.error || 'unknown'}`);
+      setStatus(`step 6/7: sealing parent circle to ${nextId} and reconciling final state...`);
+      const seal = await callCircle(parentCircle, 'seal_next', [nextId], '0', '10000', pin);
+      await requireCallReceipt(seal, 'seal_next');
     }
-    const parentFrozen = await viewCircle(state.activeCircle, 'get_meta', []);
+    const parentFrozen = await viewCircle(parentCircle, 'get_meta', []);
     if (!parentFrozen.archived || parentFrozen.next_circle !== nextId) {
       throw new Error('parent seal verification failed');
     }
-    await migratePass(parentFrozen, true);
+    await migratePass(parentFrozen, true, true);
 
     setStatus('step 7/7: restoring anti-spam policy and lifting read-only lock...');
     const pFlags = (parentFrozen.media_enabled === false ? 1 : 0) | (parentFrozen.reg_paused ? 2 : 0) | (parentFrozen.read_only ? 4 : 0);
@@ -892,12 +943,20 @@ async function spawnSuccessor() {
       Number(parentFrozen.min_rep_topic || 0), Number(parentFrozen.min_rep_media || 0), Number(parentFrozen.min_rep_vote || 0),
       pFlags, Number(parentFrozen.max_media_kb || 60)
     ], '0', '10000', pin);
-    if (polCall.tx_hash) {
-      const pr = await waitReceipt(polCall.tx_hash);
-      if (!pr.success) throw new Error(`set_policy failed: ${pr.error || 'unknown'}`);
-    }
+    await requireCallReceipt(polCall, 'set_policy(restore)');
     const polCheck = await viewCircle(nextId, 'get_meta', []);
-    if (polCheck.read_only !== parentFrozen.read_only || Number(polCheck.indexed_users || 0) < Number(parentFrozen.indexed_users || 0)) {
+    if (
+      polCheck.reg_cooldown !== parentFrozen.reg_cooldown ||
+      polCheck.post_cooldown !== parentFrozen.post_cooldown ||
+      polCheck.min_rep_topic !== parentFrozen.min_rep_topic ||
+      polCheck.min_rep_media !== parentFrozen.min_rep_media ||
+      polCheck.min_rep_vote !== parentFrozen.min_rep_vote ||
+      polCheck.media_enabled !== parentFrozen.media_enabled ||
+      polCheck.reg_paused !== parentFrozen.reg_paused ||
+      polCheck.read_only !== parentFrozen.read_only ||
+      polCheck.max_media_kb !== parentFrozen.max_media_kb ||
+      Number(polCheck.indexed_users || 0) < Number(parentFrozen.indexed_users || 0)
+    ) {
       throw new Error('final child policy/user verification failed');
     }
     if ($('rollover-next')) $('rollover-next').value = '';
@@ -944,22 +1003,16 @@ $('btn-unlock-e2e').onclick = async () => {
   if (!state.meta?.salt) return;
   const pass = $('open-pass').value;
   state.e2eKey = pass ? await deriveE2eKey(pass, state.meta.salt) : null;
-  let warn = '';
-  if (state.e2eKey) {
-    const sample = await viewCircle(state.activeCircle, 'get_threads', [-1, 1, 1]).catch(() => null);
-    const first = sample?.threads?.[0];
-    if (first && typeof first.title === 'string' && (first.title.startsWith('E2E1:') || first.title.startsWith('E2E2:'))) {
-      const check = await e2eDecrypt(first.title, state.activeCircle, first.author, 'title');
-      if (!check.ok) warn = ' (warning: did not decrypt existing topic #1 — check passphrase)';
-    }
-  }
+  const warn = await validateE2eKey(state.activeCircle);
   if (state.thread) await openThread(state.thread.tid, state.replyOffset);
   else await loadFeed();
-  setStatus(state.e2eKey ? `passphrase unlocked in memory${warn}` : 'passphrase cleared', Boolean(warn));
+  setStatus(state.e2eKey ? (warn ? `warning: ${warn}` : 'passphrase unlocked in memory') : 'passphrase cleared', Boolean(warn));
 };
 $('shard-select').onchange = async () => {
   state.activeCircle = $('shard-select').value;
   state.meta = state.shards.find((s) => s.circle === state.activeCircle).meta;
+  if (state.meta.privacy_mode === 1 && state.e2eKey) await validateE2eKey(state.activeCircle);
+  else state.e2eWarn = '';
   renderHeader();
   await loadFeed();
 };
@@ -967,11 +1020,14 @@ $('btn-new-thread').onclick = () => { $('compose-box').hidden = !$('compose-box'
 $('btn-cancel-thread').onclick = () => { $('compose-box').hidden = true; };
 $('btn-submit-thread').onclick = async () => {
   try {
-    if (state.meta.privacy_mode === 1 && !state.e2eKey) return setStatus('unlock passphrase before posting', true);
+    const walletAddr = await requireWalletSession();
+    if (state.meta.privacy_mode === 1 && (!state.e2eKey || state.e2eWarn)) {
+      return setStatus(state.e2eWarn || 'unlock passphrase before posting', true);
+    }
     const rawT = $('nt-title').value.trim();
     const rawB = $('nt-body').value.trim();
-    const title = state.meta.privacy_mode === 1 ? await e2eEncrypt(rawT, state.activeCircle, state.wallet, 'title') : rawT;
-    const body = state.meta.privacy_mode === 1 ? await e2eEncrypt(rawB, state.activeCircle, state.wallet, 'body') : rawB;
+    const title = state.meta.privacy_mode === 1 ? await e2eEncrypt(rawT, state.activeCircle, walletAddr, 'title') : rawT;
+    const body = state.meta.privacy_mode === 1 ? await e2eEncrypt(rawB, state.activeCircle, walletAddr, 'body') : rawB;
     await callCircle(state.activeCircle, 'create_thread', [
       Number($('nt-cat').value), title, body, $('nt-media').value.trim()
     ]);
