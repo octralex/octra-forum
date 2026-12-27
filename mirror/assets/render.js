@@ -30,25 +30,48 @@
     return "Newbie";
   }
 
-  function parseProfile(addr, raw) {
-    const p = raw ? String(raw).split("|") : [];
+  const UTF8_ENC = new TextEncoder();
+  const UTF8_DEC = new TextDecoder();
+
+  function splitByteLenField(rest, byteLen) {
+    const bytes = UTF8_ENC.encode(rest);
+    if (byteLen < 0 || byteLen > bytes.length) return [rest, ""];
+    const head = UTF8_DEC.decode(bytes.slice(0, byteLen));
+    let tailBytes = bytes.slice(byteLen);
+    if (tailBytes.length > 0 && tailBytes[0] === 124) tailBytes = tailBytes.slice(1);
+    return [head, UTF8_DEC.decode(tailBytes)];
+  }
+
+  function parseProfile(addr, raw, spec) {
     const pi = global.ForumRpc.parseIntSafe;
+    const s = String(raw || "");
+    const p = s ? s.split("|") : [];
     let name = shortAddr(addr), bio = "", payKey = "", role = "1", posts = 0, rep = 0, tips = 0, ban = 0;
-    if (p.length >= 9) {
-      name = p[0] || shortAddr(addr);
-      bio = p[1] || "";
-      payKey = p[2] || "";
+    if (p.length >= 6) {
       role = p[p.length - 5];
       posts = pi(p[p.length - 4], 0);
       rep = pi(p[p.length - 3], 0);
       tips = pi(p[p.length - 2], 0);
       ban = pi(p[p.length - 1], 0);
-    } else if (p.length >= 6) {
-      role = p[p.length - 5];
-      posts = pi(p[p.length - 4], 0);
-      rep = pi(p[p.length - 3], 0);
-      tips = pi(p[p.length - 2], 0);
-      ban = pi(p[p.length - 1], 0);
+      const prefix = p.slice(0, p.length - 5).join("|");
+      if (prefix && prefix !== "0") {
+        if (String(spec || "").startsWith("forum/1.1")) {
+          const i1 = prefix.indexOf("|");
+          const i2 = i1 >= 0 ? prefix.indexOf("|", i1 + 1) : -1;
+          const i3 = i2 >= 0 ? prefix.indexOf("|", i2 + 1) : -1;
+          if (i1 >= 0 && i2 > i1 && i3 > i2) {
+            payKey = prefix.slice(0, i1);
+            const nmLen = pi(prefix.slice(i2 + 1, i3), -1);
+            const [nm, b] = splitByteLenField(prefix.slice(i3 + 1), nmLen);
+            name = nm || shortAddr(addr);
+            bio = b;
+          }
+        } else if (p.length >= 9) {
+          name = p[0] || shortAddr(addr);
+          payKey = p[p.length - 7] || "";
+          bio = p.slice(1, p.length - 7).join("|");
+        }
+      }
     }
     return {
       address: addr,
@@ -60,7 +83,43 @@
       posts,
       rep,
       tips,
-      ban
+      ban,
+      hasProfile: name !== shortAddr(addr) || Boolean(bio) || Boolean(payKey)
+    };
+  }
+
+  function parseThread(raw, spec) {
+    const pi = global.ForumRpc.parseIntSafe;
+    const s = String(raw || "");
+    const p = s ? s.split("|") : [];
+    if (p.length < 12) return null;
+    const replies = pi(p[p.length - 4], 0);
+    const flags = pi(p[p.length - 3], 0);
+    const votes = pi(p[p.length - 2], 0);
+    const tips = pi(p[p.length - 1], 0);
+    const core = p.slice(0, p.length - 4);
+    let title = core[6] || "";
+    let body = core.slice(7).join("|");
+    if (String(spec || "").startsWith("forum/1.1") && core.length >= 8 && /^\d+$/.test(core[6])) {
+      const tiLen = pi(core[6], -1);
+      const rest = core.slice(7).join("|");
+      const [ti, bd] = splitByteLenField(rest, tiLen);
+      title = ti;
+      body = bd;
+    }
+    return {
+      id: core[0],
+      catId: core[1],
+      author: core[2],
+      epoch: core[3],
+      media: core[4],
+      tags: (core[5] || "").split(",").filter(Boolean),
+      title,
+      body,
+      replies,
+      flags,
+      votes,
+      tips
     };
   }
 
@@ -159,6 +218,7 @@
     fmtAmount,
     rankTitle,
     parseProfile,
+    parseThread,
     revokeMediaUrls,
     hydrateMediaImages,
     renderPostbit

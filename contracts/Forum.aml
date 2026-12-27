@@ -35,17 +35,17 @@ Program Forum {
   flags: map[int]string
   mlog: map[int]string
  }
- event ThreadCreated(tid: int, cid: int, author: address)
- event ReplyCreated(tid: int, seq: int, author: address)
- event Voted(tt: int, tid: int, seq: int, voter: address, d: int)
- event Tipped(tt: int, tid: int, seq: int, from_a: address, to_a: address, amt: int)
- event TargetFlagged(fid: int, tt: int, tid: int, seq: int, by: address)
- event ModAction(seq: int, actor: address, act: int, target: int)
+ event ThreadCreated(tid: int, cid: int, a: address)
+ event ReplyCreated(tid: int, sq: int, a: address)
+ event Voted(tt: int, tid: int, sq: int, v: address, d: int)
+ event Tipped(tt: int, tid: int, sq: int, f: address, t: address, amt: int)
+ event TargetFlagged(fid: int, tt: int, tid: int, sq: int, by: address)
+ event ModAction(sq: int, a: address, act: int, tgt: int)
  event ShardRolledOver(idx: int, nc: string, np: string)
  constructor() {
   self.owner = caller
   self.spawner = caller
-  self.spec = "forum/1.0"
+  self.spec = "forum/1.1"
   self.entries = 14
   self.shard_idx = 1
   self.roll_pct = 75
@@ -60,9 +60,7 @@ Program Forum {
   return r
  }
  fn ok_user(a: address) {
-  require(self.archived == 0, "arch")
-  let u = self.bans[a]
-  require(u == 0 || epoch >= u, "ban")
+  require(self.archived == 0 && (self.bans[a] == 0 || epoch >= self.bans[a]), "usr")
  }
  fn log_mod(a: address, act: int, tt: int, tgt: int, rsn: int) {
   self.mod_n += 1
@@ -104,7 +102,7 @@ Program Forum {
  fn set_profile(nm: string, bio: string, pk: string) {
   ok_user(caller)
   require(len(nm) >= 1 && len(nm) <= 32 && len(bio) <= 200 && len(pk) <= 96, "prof")
-  self.profs[caller] = nm + "|" + bio + "|" + pk + "|" + to_string(epoch)
+  self.profs[caller] = pk + "|" + to_string(epoch) + "|" + to_string(len(nm)) + "|" + nm + "|" + bio
   self.entries += 1
  }
  fn create_thread(cid: int, tg: string, ti: string, bd: string, md: string): int {
@@ -112,7 +110,7 @@ Program Forum {
   require(cid >= 1 && cid <= self.cats_n && len(ti) >= 3 && len(ti) <= 140 && len(bd) >= 1 && len(bd) <= 8192, "len")
   self.threads_n += 1
   let tid = self.threads_n
-  self.threads[tid] = to_string(tid) + "|" + to_string(cid) + "|" + to_string(caller) + "|" + to_string(epoch) + "|" + md + "|" + tg + "|" + ti + "|" + bd
+  self.threads[tid] = to_string(tid) + "|" + to_string(cid) + "|" + to_string(caller) + "|" + to_string(epoch) + "|" + md + "|" + tg + "|" + to_string(len(ti)) + "|" + ti + "|" + bd
   self.t_auth[tid] = caller
   self.u_pst[caller] += 1
   self.entries += 4
@@ -140,34 +138,39 @@ Program Forum {
   require(self.voted[vk] == 0, "dup")
   self.voted[vk] = d
   self.entries += 1
-  let a = self.t_auth[tid]
   if tt == 0 {
+   let a = self.t_auth[tid]
+   require(a != caller, "self")
    self.t_vot[tid] += d
+   self.u_rep[a] += d
   } else {
    let k = to_string(tid) + ":" + to_string(sq)
    require(sq >= 1 && sq <= self.t_rep[tid], "seq")
-   a = self.p_auth[k]
+   let a = self.p_auth[k]
+   require(a != caller, "self")
    self.p_vot[k] += d
+   self.u_rep[a] += d
   }
-  require(a != caller, "self")
-  self.u_rep[a] += d
   emit Voted(tt, tid, sq, caller, d)
  }
  payable fn tip(tt: int, tid: int, sq: int) {
   ok_user(caller)
   require(value > 0 && tid >= 1 && tid <= self.threads_n, "tip")
-  let a = self.t_auth[tid]
   if tt == 0 {
+   let a = self.t_auth[tid]
+   require(transfer(a, value), "xfer")
    self.t_tip[tid] += value
+   self.u_tip[a] += value
+   emit Tipped(0, tid, 0, caller, a, value)
   } else {
    let k = to_string(tid) + ":" + to_string(sq)
    require(sq >= 1 && sq <= self.t_rep[tid], "seq")
-   a = self.p_auth[k]
+   let a = self.p_auth[k]
+   require(transfer(a, value), "xfer")
    self.p_tip[k] += value
+   self.u_tip[a] += value
+   emit Tipped(1, tid, sq, caller, a, value)
   }
-  require(transfer(a, value), "xfer")
-  self.u_tip[a] += value
-  emit Tipped(tt, tid, sq, caller, a, value)
  }
  fn flag_target(tt: int, tid: int, sq: int, rsn: int): int {
   ok_user(caller)

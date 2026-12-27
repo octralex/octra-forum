@@ -108,7 +108,7 @@
     async call(method, params) {
       const body = JSON.stringify({ jsonrpc: "2.0", id: 1, method, params });
       let lastErr = null;
-      for (let attempt = 0; attempt < 2; attempt++) {
+      for (let attempt = 0; attempt < 3; attempt++) {
         const ctrl = new AbortController();
         const timer = setTimeout(() => ctrl.abort(), 12000);
         try {
@@ -125,8 +125,8 @@
           const data = await resp.json();
           if (data && data.error) {
             const code = data.error.code;
-            if ((code === -32012 || code === -32005) && attempt === 0) {
-              await new Promise((r) => setTimeout(r, 400));
+            if ((code === -32012 || code === -32005) && attempt < 2) {
+              await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
               continue;
             }
             throw new Error(data.error.message || "RPC error");
@@ -135,8 +135,8 @@
         } catch (err) {
           clearTimeout(timer);
           lastErr = err;
-          if (attempt === 0) {
-            await new Promise((r) => setTimeout(r, 300));
+          if (attempt < 2) {
+            await new Promise((r) => setTimeout(r, 350 * (attempt + 1)));
           }
         }
       }

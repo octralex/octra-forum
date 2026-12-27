@@ -1,6 +1,6 @@
 (function () {
   const { ForumRpcClient, isValidAddress, isSafeMediaPath, parseIntSafe } = window.ForumRpc;
-  const { esc, fmtAmount, parseProfile, revokeMediaUrls, hydrateMediaImages, renderPostbit } = window.ForumRender;
+  const { esc, fmtAmount, parseProfile, parseThread, revokeMediaUrls, hydrateMediaImages, renderPostbit } = window.ForumRender;
 
   const appEl = document.getElementById("app");
   const navEl = document.getElementById("forum-nav");
@@ -21,6 +21,7 @@
   let SHARDS = [];
   let ACTIVE_SHARD = null;
   let VIEW_SHARD = null;
+  let RENDER_SEQ = 0;
 
   function applyTheme(theme) {
     if (!theme || typeof theme !== "object") return;
@@ -107,22 +108,8 @@
     const items = [];
     for (const raw of raws) {
       if (!raw) continue;
-      const p = raw.split("|");
-      if (p.length < 12) continue;
-      const item = {
-        id: p[0],
-        catId: p[1],
-        author: p[2],
-        epoch: p[3],
-        media: p[4],
-        tags: (p[5] || "").split(",").filter(Boolean),
-        title: p[6],
-        body: p.slice(7, -4).join("|"),
-        replies: parseIntSafe(p[p.length - 4], 0),
-        flags: parseIntSafe(p[p.length - 3], 0),
-        votes: parseIntSafe(p[p.length - 2], 0),
-        tips: parseIntSafe(p[p.length - 1], 0)
-      };
+      const item = parseThread(raw, shard.meta.spec);
+      if (!item) continue;
       if (catFilter && item.catId !== catFilter) continue;
       if (q && !item.title.toLowerCase().includes(q) && !item.body.toLowerCase().includes(q) && !item.author.toLowerCase().includes(q)) continue;
       items.push(item);
@@ -132,7 +119,25 @@
 
   async function loadProfile(shard, addr) {
     const raw = await RPC.view(shard.program, "get_profile", [addr]);
-    return parseProfile(addr, raw);
+    const prof = parseProfile(addr, raw, shard.meta.spec);
+    if (!prof.hasProfile && SHARDS.length > 1) {
+      for (let i = SHARDS.length - 1; i >= 0; i--) {
+        const s = SHARDS[i];
+        if (s.program === shard.program) continue;
+        try {
+          const prevRaw = await RPC.view(s.program, "get_profile", [addr]);
+          const prev = parseProfile(addr, prevRaw, s.meta.spec);
+          if (prev.hasProfile) {
+            prof.name = prev.name;
+            prof.bio = prev.bio;
+            if (!prof.payKey) prof.payKey = prev.payKey;
+            prof.hasProfile = true;
+            break;
+          }
+        } catch (_) {}
+      }
+    }
+    return prof;
   }
 
   function renderChrome(shard, cats, activeKey, query) {
@@ -196,6 +201,7 @@
   }
 
   async function renderRoute() {
+    const seqId = ++RENDER_SEQ;
     revokeMediaUrls();
     copyBannerEl.classList.add("hidden");
     const { path: rawPath, query } = currentRoute();
@@ -305,23 +311,25 @@
           return;
         }
         const raw = await RPC.view(shard.program, "get_thread", [tid]);
-        const p = raw ? raw.split("|") : [];
-        if (p.length < 12) {
+        if (seqId !== RENDER_SEQ) return;
+        const item = parseThread(raw, shard.meta.spec);
+        if (!item) {
           appEl.innerHTML = '<div class="box">Topic not found.</div>';
           return;
         }
-        const cname = catMap[p[1]] || ("Category #" + p[1]);
-        const bodyText = p.slice(7, -4).join("|");
-        const repliesN = parseIntSafe(p[p.length - 4], 0);
-        const votes = parseIntSafe(p[p.length - 2], 0);
-        const tips = parseIntSafe(p[p.length - 1], 0);
-        document.title = p[6] + " · " + CFG.title;
+        const cname = catMap[item.catId] || ("Category #" + item.catId);
+        const bodyText = item.body;
+        const repliesN = item.replies;
+        const votes = item.votes;
+        const tips = item.tips;
+        document.title = item.title + " · " + CFG.title;
 
         const seqs = [];
         for (let s = 1; s <= Math.min(60, repliesN); s++) seqs.push(s);
         const replyRaws = await Promise.all(seqs.map((s) => RPC.view(shard.program, "get_post", [tid, s])));
+        if (seqId !== RENDER_SEQ) return;
         const parsedReplies = [];
-        const authors = new Set([p[2]]);
+        const authors = new Set([item.author]);
         for (const pr of replyRaws) {
           if (!pr) continue;
           const pp = pr.split("|");
@@ -344,17 +352,18 @@
           Promise.all(authorArr.map((a) => loadProfile(shard, a))),
           Promise.all(authorArr.map((a) => RPC.publicKey(a)))
         ]);
+        if (seqId !== RENDER_SEQ) return;
         const profMap = Object.fromEntries(authorArr.map((a, i) => [a, profList[i]]));
         const pkMap = Object.fromEntries(authorArr.map((a, i) => [a, pkList[i]]));
 
         const parts = [
           '<div class="cat-bar"><span><a data-nav="1" href="' + esc(pref || "/") + '">Index</a> &raquo; ' +
-          '<a data-nav="1" href="' + esc(pref + "/c/" + p[1]) + '">' + esc(cname) + '</a> &raquo; ' + esc(p[6]) + '</span>' +
+          '<a data-nav="1" href="' + esc(pref + "/c/" + item.catId) + '">' + esc(cname) + '</a> &raquo; ' + esc(item.title) + '</span>' +
           '<span>Topic #' + tid + ' · ' + repliesN + ' replies</span></div>',
           renderPostbit({
-            shard, cfg: CFG, ttype: 0, tid, seq: 0, author: p[2], epoch: p[3],
-            body: bodyText, media: p[4], votes, tips, parentSeq: "0",
-            profile: profMap[p[2]], pubkey: pkMap[p[2]], shardPrefix: pref
+            shard, cfg: CFG, ttype: 0, tid, seq: 0, author: item.author, epoch: item.epoch,
+            body: bodyText, media: item.media, votes, tips, parentSeq: "0",
+            profile: profMap[item.author], pubkey: pkMap[item.author], shardPrefix: pref
           })
         ];
         for (const r of parsedReplies) {

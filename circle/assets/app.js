@@ -51,10 +51,20 @@
     return (r && typeof r === "object" && "result" in r) ? String(r.result || "") : String(r || "");
   }
 
+  function hasBlockedHtml(s) {
+    return /<\s*\/?\s*[a-zA-Z]/.test(String(s || ""));
+  }
+
   async function exec(fn, args, amountRaw) {
     if (!bridge || typeof bridge.request !== "function") {
       alert("Open this Circle inside the client to sign transactions.");
       return;
+    }
+    for (const a of args || []) {
+      if (typeof a === "string" && hasBlockedHtml(a)) {
+        alert("HTML tags (such as <script> or <img>) are rejected by network transaction validation. Please remove angle-bracket tags before posting.");
+        return;
+      }
     }
     await bridge.request("octra_programExec", [{
       to: MANIFEST.program_address,
@@ -192,10 +202,10 @@
         '<button class="btn primary" id="n-post">Publish Topic</button></div>';
       document.getElementById("n-post").onclick = () => exec("create_thread", [
         Number(document.getElementById("n-cat").value || 1),
-        document.getElementById("n-tags").value.trim(),
+        document.getElementById("n-tags").value.trim().replace(/\|/g, ""),
         document.getElementById("n-title").value.trim(),
         document.getElementById("n-body").value,
-        document.getElementById("n-media").value.trim()
+        document.getElementById("n-media").value.trim().replace(/\|/g, "")
       ], 0);
       return;
     }
