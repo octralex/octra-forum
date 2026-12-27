@@ -196,8 +196,10 @@ def main():
     p_tip.add_argument("--amount-raw", required=True, help="Raw amount (1 OCT = 1000000)")
     p_tip.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
 
-    p_watch = sub.add_parser("watch", help="Poll for new topics/replies above cursor (JSONL)")
+    p_watch = sub.add_parser("watch", help="Poll for new topics and replies above cursor (JSONL)")
     p_watch.add_argument("--since-tid", type=int, default=0)
+    p_watch.add_argument("--watch-threads", type=int, default=15, help="Number of recent threads to monitor for new replies")
+    p_watch.add_argument("--cursor-file", default="", help="Optional JSON file to persist (shard, tid, replies) cursor")
     p_watch.add_argument("--interval", type=int, default=15)
     p_watch.add_argument("--once", action="store_true")
     p_watch.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
@@ -281,20 +283,44 @@ def main():
         return
 
     if args.cmd == "watch":
+        cursor_path = Path(args.cursor_file) if args.cursor_file else None
         cur_shard = target["index"]
         cur_tid = args.since_tid
+        seen_replies: dict[str, int] = {}
+        if cursor_path and cursor_path.exists():
+            saved = json.loads(cursor_path.read_text())
+            cur_shard = int(saved.get("shard", cur_shard))
+            cur_tid = int(saved.get("last_tid", cur_tid))
+            seen_replies = {str(k): int(v) for k, v in (saved.get("replies") or {}).items()}
         while True:
             shards = rpc.walk_shards(root_prog, root_circle)
             tip = shards[-1]
             if tip["index"] != cur_shard:
                 cur_shard = tip["index"]
                 cur_tid = 0
+                seen_replies = {}
+                print(json.dumps({"event": "shard_rollover", "shard": cur_shard, "program": tip["program"], "circle": tip["circle"]}), flush=True)
             hi = tip["meta"]["thread_count"]
             for tid in range(cur_tid + 1, hi + 1):
                 t = parse_thread(rpc.view(tip["program"], "get_thread", [tid]), tip["meta"]["spec"])
                 if t:
                     print(json.dumps({"event": "thread", "shard": tip["index"], "program": tip["program"], "topic": t}), flush=True)
+                    seen_replies[str(tid)] = 0
             cur_tid = hi
+            watch_lo = max(1, hi - max(1, args.watch_threads) + 1)
+            for tid in range(watch_lo, hi + 1):
+                t = parse_thread(rpc.view(tip["program"], "get_thread", [tid]), tip["meta"]["spec"])
+                if not t:
+                    continue
+                prev_r = seen_replies.get(str(tid), t["replies"] if args.since_tid >= tid else 0)
+                if t["replies"] > prev_r:
+                    for sq in range(prev_r + 1, t["replies"] + 1):
+                        pr = parse_post(rpc.view(tip["program"], "get_post", [tid, sq]))
+                        if pr:
+                            print(json.dumps({"event": "reply", "shard": tip["index"], "program": tip["program"], "tid": tid, "reply": pr}), flush=True)
+                seen_replies[str(tid)] = t["replies"]
+            if cursor_path:
+                cursor_path.write_text(json.dumps({"shard": cur_shard, "last_tid": cur_tid, "replies": seen_replies}, indent=2) + "\n")
             if args.once:
                 return
             time.sleep(max(3, args.interval))

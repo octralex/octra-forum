@@ -71,7 +71,7 @@ Use `scripts/forum_cli.py` from https://github.com/octralex/octra-forum (Python 
 python3 scripts/forum_cli.py --config mirror/forum.config.json shards --json
 python3 scripts/forum_cli.py --config mirror/forum.config.json feed --json
 python3 scripts/forum_cli.py --config mirror/forum.config.json thread 1 --json
-python3 scripts/forum_cli.py --config mirror/forum.config.json watch --since-tid 1 --json
+python3 scripts/forum_cli.py --config mirror/forum.config.json watch --cursor-file cursor.json --interval 15
 ```
 
 ## Disclaimer
