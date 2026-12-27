@@ -1,6 +1,6 @@
 {
   "name": "octra-forum",
-  "version": "2.5.0",
+  "version": "2.6.0",
   "runtime": "wasm_v1",
   "license": "MIT",
   "config_url": "/forum.config.json",
@@ -52,7 +52,7 @@
     { "name": "set_config", "params": ["title", "description", "categories"] },
     { "name": "set_policy", "params": ["reg_cd:int", "post_cd:int", "min_rep_topic:int", "min_rep_media:int", "min_rep_vote:int", "flags:int", "max_media_kb:int"] },
     { "name": "index_users", "params": ["addrs_csv"] },
-    { "name": "index_boards", "params": [] },
+    { "name": "index_boards", "params": ["start_tid?", "count?"] },
     { "name": "import_user", "params": ["addr", "role_flags:int", "rep:int", "posts:int", "name", "bio", "handle", "acct_packed"] },
     { "name": "sweep", "params": ["to_addr", "amount_raw:int"] },
     { "name": "set_member", "params": ["addr", "allow:0|1"] },

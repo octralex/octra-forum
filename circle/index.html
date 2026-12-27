@@ -76,7 +76,7 @@ img.media{max-width:100%;max-height:360px;border-radius:4px;border:1px solid var
 (() => {
   'use strict';
   const $ = (id) => document.getElementById(id);
-  const st = { meta: null, cat: -1, page: 1, openTid: 0, replyOffset: 0 };
+  const st = { meta: null, cat: -1, page: 1, openTid: 0, replyOffset: 0, replyStack: [] };
 
   const setStatus = (m) => { $('status').textContent = m; };
   const shortAddr = (a) => a && a.length > 14 ? `${a.slice(0, 8)}..${a.slice(-4)}` : (a || '');
@@ -203,7 +203,7 @@ img.media{max-width:100%;max-height:360px;border-radius:4px;border:1px solid var
     for (const t of d.threads) {
       const el = document.createElement('div');
       el.className = 'item';
-      el.onclick = () => openThread(t.tid, 0).catch((e) => setStatus(e.message));
+      el.onclick = () => { st.replyStack = []; openThread(t.tid, 0).catch((e) => setStatus(e.message)); };
       const ti = document.createElement('div');
       ti.className = 't-title';
       ti.textContent = `${t.pinned ? '[pin] ' : ''}${t.locked ? '[locked] ' : ''}${t.hidden ? '[hidden]' : t.title}`;
@@ -328,13 +328,19 @@ img.media{max-width:100%;max-height:360px;border-radius:4px;border:1px solid var
       if (offset > 0) {
         const prev = document.createElement('button');
         prev.type = 'button'; prev.textContent = 'prev replies';
-        prev.onclick = () => openThread(tid, Math.max(0, offset - 50)).catch((e) => setStatus(e.message));
+        prev.onclick = () => {
+          const prevOff = st.replyStack.length ? st.replyStack.pop() : Math.max(0, offset - 50);
+          openThread(tid, prevOff).catch((e) => setStatus(e.message));
+        };
         btns.append(prev);
       }
       if (rp.next_offset > 0) {
         const next = document.createElement('button');
         next.type = 'button'; next.textContent = 'more replies';
-        next.onclick = () => openThread(tid, rp.next_offset).catch((e) => setStatus(e.message));
+        next.onclick = () => {
+          st.replyStack.push(offset);
+          openThread(tid, rp.next_offset).catch((e) => setStatus(e.message));
+        };
         btns.append(next);
       }
       pg.append(lbl, btns);

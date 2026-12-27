@@ -1,7 +1,10 @@
 {
-  "version": "0.3.24",
+  "version": "0.3.25",
   "updated": "2026-12-27",
-  "commit": "6f56378",
-  "wasm_bytes": 30581,
-  "wasm_sha256": "255de8a429e07c81a9e5f45b41d7e90960e16ba8207ad4c668d25512375894fe"
+  "wasm_bytes": 26600,
+  "wasm_sha256": "53af75b71b14ef32e622ab6230754eeea0beeea8ee65c6abd3f070cfd1db857c",
+  "assets": {
+    "style_css": "d83d9fcc",
+    "app_js": "2744ff3d"
+  }
 }

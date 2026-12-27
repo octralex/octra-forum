@@ -209,8 +209,8 @@ class MockHost {
   }
 }
 
-test('manifest includes v2.5 methods and binary stays compact', () => {
-  assert.ok(WASM_BYTES.length <= 32000, `wasm size ${WASM_BYTES.length} > 32000`);
+test('manifest includes v2.6 methods and binary stays ultra-compact', () => {
+  assert.ok(WASM_BYTES.length <= 28000, `wasm size ${WASM_BYTES.length} > 28000`);
   const m = new MockHost().manifest();
   const names = new Set(m.methods.map((x) => x.name));
   for (const req of ['get_boards', 'import_user', 'sweep', 'index_boards', 'spawn_next', 'seal_next', 'set_policy']) {
@@ -230,13 +230,14 @@ test('C1 & H10 & L11: two-phase owner-only rollover, archived moderation, and co
   assert.equal(h.update(ADMIN, 'spawn_next', ['AAAA'.repeat(8)]).code, 190);
   assert.equal(h.update(ADMIN, 'seal_next', [CHILD]).code, 190);
 
-  // L11: invalid base64 rejected in spawn_next
-  assert.equal(h.update(OWNER, 'spawn_next', ['AAAA","injected":"x']).code, 241);
-
-  // C1: owner spawn_next returns CHILD WITHOUT archiving or linking parent
-  const sp = h.update(OWNER, 'spawn_next', ['AAAA'.repeat(8)]);
+  // N1: spawn_next rejects short payload (<16) and succeeds fast with real ~36KB base64 WASM payload
+  assert.equal(h.update(OWNER, 'spawn_next', ['short']).code, 241);
+  const realB64 = WASM_BYTES.toString('base64');
+  const t0 = Date.now();
+  const sp = h.update(OWNER, 'spawn_next', [realB64]);
   assert.equal(sp.code, 0);
   assert.equal(sp.value, CHILD);
+  assert.ok(Date.now() - t0 < 200, 'spawn_next took unexpectedly long');
   let meta = h.viewJson('get_meta');
   assert.equal(meta.archived, false);
   assert.equal(meta.next_circle, '');
@@ -280,6 +281,66 @@ test('C3 & H1(Codex): import_user migrates roles, bans, allowlist, rep, handles,
   assert.equal(h.viewJson('get_user', [BOB]).banned, true);
   // Hijacking migrated handle fails
   assert.equal(h.update(ADMIN, 'register_account', ['alice', 'V2:' + 'B'.repeat(120), '', '']).code, 119);
+
+  // N10: imported users have joined=0 so reg_cd NEVER locks them out after rollover
+  assert.equal(h.viewJson('get_user', [ALICE]).joined, 0);
+  assert.equal(h.update(OWNER, 'set_policy', [5000, 0, 0, 0, 0, 0, 60]).code, 0);
+  assert.equal(h.update(ALICE, 'create_thread', [0, 'Migrated', 'Still works!', '']).code, 0);
+});
+
+test('R2-H1: same-value legacy vote (1 -> 1 -> 1) persists V bucket and cannot double-vote', () => {
+  const h = new MockHost();
+  assert.equal(h.update(OWNER, 'init', ['Votes', '', 'General']).code, 0);
+  assert.equal(h.update(ALICE, 'create_thread', [0, 'Legacy', 'Post', '']).code, 0);
+  const legAddr = mkAddr(888);
+  const legBuf = Buffer.concat([Buffer.from([1, 0, 47, 0]), Buffer.from(legAddr, 'utf8'), Buffer.from([1])]);
+  h.kv.set('v0:1:0', legBuf);
+  // Repeat same vote 1 -> 1: migrates legacy v0:1:0 into sharded V bucket, diff=0, score stays 0
+  const r1 = h.update(legAddr, 'vote', [0, 1, 0, 1]);
+  assert.equal(r1.code, 0);
+  assert.equal(r1.value, 0);
+  assert.equal(h.kv.has('v0:1:0'), false);
+  assert.equal(h.view('get_vote', [0, 1, 0, legAddr]).value, 1);
+  // Repeating again must still return diff=0 (no +1 double-vote!)
+  const r2 = h.update(legAddr, 'vote', [0, 1, 0, 1]);
+  assert.equal(r2.code, 0);
+  assert.equal(r2.value, 0);
+  assert.equal(h.viewJson('get_thread', [1]).score, 0);
+  assert.equal(h.viewJson('get_user', [ALICE]).rep, 0);
+});
+
+test('Codex H1/N2 & L2: membership-only users indexed for rollover; non-owner admin cannot demote peer admin', () => {
+  const h = new MockHost();
+  assert.equal(h.update(OWNER, 'init', ['Gated', '', 'General', '', 1, 0, 1, '']).code, 0);
+  const ADMIN2 = mkAddr(77);
+  const MEMBER_ONLY = mkAddr(78);
+  assert.equal(h.update(OWNER, 'set_role', [ADMIN, 2]).code, 0);
+  assert.equal(h.update(OWNER, 'set_role', [ADMIN2, 2]).code, 0);
+  // L2: Admin cannot demote peer Admin, Owner can
+  assert.equal(h.update(ADMIN, 'set_role', [ADMIN2, 0]).code, 201);
+  assert.equal(h.update(OWNER, 'set_role', [ADMIN2, 1]).code, 0);
+  // Codex H1: set_member(MEMBER_ONLY, 1) indexes user in get_users even before they post
+  assert.equal(h.update(OWNER, 'set_member', [MEMBER_ONLY, 1]).code, 0);
+  const users = h.viewJson('get_users', [1, 50]).users;
+  assert.ok(users.some((u) => u.addr === MEMBER_ONLY), 'membership-only user missing from get_users');
+});
+
+test('Codex H3 & N9: index_boards clears removed+restored boards and supports chunked reindex', () => {
+  const h = new MockHost();
+  assert.equal(h.update(OWNER, 'init', ['Boards', '', 'General,Dev,Meta']).code, 0);
+  assert.equal(h.update(OWNER, 'create_thread', [0, 'T1', 'Body', '']).code, 0);
+  assert.equal(h.update(OWNER, 'create_thread', [2, 'T2', 'Body', '']).code, 0);
+  assert.equal(h.update(OWNER, 'create_thread', [2, 'T3', 'Body', '']).code, 0);
+  // Shrink categories to 1, reindex (must clear board 2 even though cat_count=1!), then restore 3 boards and chunk-reindex
+  assert.equal(h.update(OWNER, 'set_config', ['Boards', '', 'General']).code, 0);
+  assert.equal(h.update(OWNER, 'index_boards', [1, 2]).code, 0);
+  assert.equal(h.update(OWNER, 'index_boards', [3, 2]).code, 0);
+  assert.equal(h.update(OWNER, 'set_config', ['Boards', '', 'General,Dev,Meta']).code, 0);
+  const b = h.viewJson('get_boards').boards;
+  assert.equal(b[0].count, 1);
+  assert.equal(b[2].count, 2);
+  const metaThreads = h.viewJson('get_threads', [2, 1, 20]).threads;
+  assert.deepEqual(metaThreads.map((t) => t.tid), [3, 2]);
 });
 
 test('H1: private mode 1 rejects plaintext threads, replies, edits, and raster media', () => {
@@ -329,13 +390,15 @@ test('H2: reg_paused, reg_cd, and post_cd block unseen callers without breaking 
   assert.equal(h.update(ALICE, 'create_reply', [2, 0, 'Allowed', '']).code, 0);
 });
 
-test('M5: reserved names, leetspeak, and zero-width chars blocked', () => {
+test('M5: reserved names, leetspeak, Cyrillic homoglyphs, and invisible chars blocked', () => {
   const h = new MockHost();
   assert.equal(h.update(OWNER, 'init', ['Forum', '', 'General']).code, 0);
-  for (const bad of ['octra', 'Octra_Labs', '0ctra', 'Octra Team', 'lambda0xe', 'octralex', 'Octra!']) {
+  for (const bad of ['octra', 'Octra_Labs', '0ctra', 'Octra Team', 'lambda0xe', 'octralex', 'Octra!', 'Оctra', 'оctrа', 'octrаlеx']) {
     assert.equal(h.update(ALICE, 'set_profile', [bad, '']).code, 121, `should reject ${bad}`);
   }
   assert.equal(h.update(ALICE, 'set_profile', ['Ali\u200bce', '']).code, 120);
+  assert.equal(h.update(ALICE, 'set_profile', ['Ali\u00adce', '']).code, 120);
+  assert.equal(h.update(ALICE, 'set_profile', ['Ali\u2060ce', '']).code, 120);
   assert.equal(h.update(ALICE, 'set_profile', ['Alice', 'Clean bio']).code, 0);
 });
 

@@ -376,6 +376,7 @@ export class Signer {
       if (rcpt && typeof rcpt.success === 'boolean') {
         out.receipt_success = rcpt.success;
         out.receipt_return = rcpt.return_value;
+        out.receipt_events = Array.isArray(rcpt.events) ? rcpt.events : [];
         out.receipt_effort = rcpt.effort;
         out.receipt_error = rcpt.error;
         out.ok = rcpt.success === true;
@@ -440,6 +441,9 @@ export class Signer {
   }
 
   async uploadDir(circleId, dirPath, sealedOpts = null) {
+    if (!fs.existsSync(dirPath) || !fs.statSync(dirPath).isDirectory()) {
+      return { ok: false, error: `ui directory not found: ${dirPath}`, uploaded: [] };
+    }
     const results = [];
     const walk = (cur) => {
       for (const entry of fs.readdirSync(cur, { withFileTypes: true })) {
@@ -453,6 +457,9 @@ export class Signer {
       }
     };
     walk(dirPath);
+    if (!results.length) {
+      return { ok: false, error: `ui directory is empty: ${dirPath}`, uploaded: [] };
+    }
     const uploaded = [];
     for (const [rel, full] of results) {
       const r = sealedOpts
@@ -526,6 +533,15 @@ function decryptThreadObj(circle, t, key) {
     title: e2eDecrypt(t.title, key, e2eAad(circle, t.author, 'title')),
     body: e2eDecrypt(t.body, key, e2eAad(circle, t.author, 'body'))
   };
+}
+
+function receiptEventVal(res, eventName) {
+  const ev = Array.isArray(res?.receipt_events)
+    ? res.receipt_events.find((e) => e?.event === eventName)
+    : null;
+  const v = ev?.values?.[0];
+  if (typeof v === 'string' && v) return v;
+  return typeof res?.receipt_return === 'string' ? res.receipt_return : '';
 }
 
 function print(data) {
@@ -609,14 +625,12 @@ global flags: --rpc <url> --circle <oct...> --config <path> --wallet <path> --ac
     let ui = null;
     if (opts.ui !== 'none' && !isEncrypted) {
       const uiDir = opts.ui && opts.ui !== true ? opts.ui : path.join(ROOT, 'circle');
-      if (fs.existsSync(uiDir)) {
-        ui = await signer.uploadDir(
-          dep.circle_id,
-          uiDir,
-          isSealed ? { passphrase: pass, keyId: opts['key-id'] || 'k1', padding: opts.padding || '4k' } : null
-        );
-        if (!ui.ok) { print({ ok: false, stage: 'ui', circle_id: dep.circle_id, ui }); process.exit(1); }
-      }
+      ui = await signer.uploadDir(
+        dep.circle_id,
+        uiDir,
+        isSealed ? { passphrase: pass, keyId: opts['key-id'] || 'k1', padding: opts.padding || '4k' } : null
+      );
+      if (!ui.ok) { print({ ok: false, stage: 'ui', circle_id: dep.circle_id, ui }); process.exit(1); }
     }
     print({
       ok: true,
@@ -778,10 +792,24 @@ global flags: --rpc <url> --circle <oct...> --config <path> --wallet <path> --ac
     const body = key ? e2eEncrypt(opts.body || '', key, e2eAad(target, signer.address, 'body')) : (opts.body || '');
     runAndExit(await signer.circleCall(target, 'create_reply', [Number(pos[1]), Number(opts.parent || 0), body, opts.media || ''], ou));
   } else if (cmd === 'edit') {
+    const tt = Number(pos[1]);
+    const tid = Number(pos[2]);
+    const seq = Number(pos[3] || 0);
     const key = await getE2eKey(true);
-    const title = opts.title ? (key ? e2eEncrypt(opts.title, key, e2eAad(target, signer.address, 'title')) : opts.title) : '';
-    const body = key ? e2eEncrypt(opts.body || '', key, e2eAad(target, signer.address, 'body')) : (opts.body || '');
-    runAndExit(await signer.circleCall(target, 'edit_post', [Number(pos[1]), Number(pos[2]), Number(pos[3] || 0), title, body, opts.media || ''], ou));
+    let existing = null;
+    if (tt === 0) {
+      existing = await rpc.viewJson(target, 'get_thread', [tid], signer);
+      if (!existing) throw new Error(`topic #${tid} not found`);
+    } else if (tt === 1 && seq > 0) {
+      const rp = await rpc.viewJson(target, 'get_replies', [tid, Math.max(0, seq - 1), 1], signer);
+      existing = (rp?.replies || []).find((r) => r.seq === seq) || null;
+      if (!existing) throw new Error(`reply #${tid}:${seq} not found`);
+    }
+    const aadAuthor = existing?.author || signer.address;
+    const media = opts.media !== undefined ? (opts.media === true ? '' : opts.media) : (existing?.media || '');
+    const title = opts.title ? (key ? e2eEncrypt(opts.title, key, e2eAad(target, aadAuthor, 'title')) : opts.title) : '';
+    const body = key ? e2eEncrypt(opts.body || '', key, e2eAad(target, aadAuthor, 'body')) : (opts.body || '');
+    runAndExit(await signer.circleCall(target, 'edit_post', [tt, tid, seq, title, body, media], ou));
   } else if (cmd === 'vote') {
     runAndExit(await signer.circleCall(target, 'vote', [Number(pos[1]), Number(pos[2]), Number(pos[3]), Number(pos[4])], ou));
   } else if (cmd === 'tip') {
@@ -805,7 +833,10 @@ global flags: --rpc <url> --circle <oct...> --config <path> --wallet <path> --ac
   } else if (cmd === 'index-users') {
     runAndExit(await signer.circleCall(target, 'index_users', [pos[1] || ''], ou));
   } else if (cmd === 'index-boards') {
-    runAndExit(await signer.circleCall(target, 'index_boards', [], ou));
+    const p = [];
+    if (pos[1] !== undefined) p.push(Number(pos[1]));
+    if (pos[2] !== undefined) p.push(Number(pos[2]));
+    runAndExit(await signer.circleCall(target, 'index_boards', p, ou));
   } else if (cmd === 'sweep') {
     runAndExit(await signer.circleCall(target, 'sweep', [pos[1], Number(parseOctRaw(opts.amount || '0'))], ou));
   } else if (cmd === 'seal-next') {
@@ -834,24 +865,33 @@ global flags: --rpc <url> --circle <oct...> --config <path> --wallet <path> --ac
     const file = pos[1];
     const meta = await rpc.viewJson(target, 'get_meta', [], signer);
     const maxKb = Number(meta.max_media_kb || 60);
-    const ct = MIME[path.extname(file).toLowerCase()] || 'image/png';
-    const b64 = fs.readFileSync(file).toString('base64');
+    let raw = fs.readFileSync(file);
+    let ct = MIME[path.extname(file).toLowerCase()] || 'image/png';
+    if (meta.privacy_mode === 1) {
+      const key = await getE2eKey(true);
+      const nonce = crypto.randomBytes(12);
+      const c = crypto.createCipheriv('aes-256-gcm', key, nonce);
+      raw = Buffer.concat([nonce, c.update(raw), c.final(), c.getAuthTag()]);
+      ct = 'application/octet-stream';
+    }
+    const b64 = raw.toString('base64');
     if (b64.length > maxKb * 1000) throw new Error(`base64 size ${b64.length} exceeds ${maxKb * 1000} byte onchain media limit`);
     const r = await signer.circleCall(target, 'put_media', [ct, b64], ou);
-    if (!r.ok || typeof r.receipt_return !== 'string' || !/^\/kv\/\d+$/.test(r.receipt_return)) {
-      print({ ...r, ok: false, error: 'missing /kv/<id> receipt return_value' });
+    const mediaPath = receiptEventVal(r, 'MediaAdded');
+    if (!r.ok || !/^\/kv\/\d+$/.test(mediaPath)) {
+      print({ ...r, ok: false, error: 'missing MediaAdded /kv/<id> event in receipt' });
       process.exit(1);
     }
-    print({ ...r, path: r.receipt_return });
+    print({ ...r, path: mediaPath });
   } else if (cmd === 'upload-sealed') {
     if (!pass) throw new Error('passphrase required (OCTRA_FORUM_PASSPHRASE or --passphrase)');
     runAndExit(await signer.uploadSealedAsset(target, pos[1], pos[2], pass, opts['key-id'] || 'k1', opts.padding || '4k'));
   } else if (cmd === 'rollover') {
     const meta = await rpc.viewJson(target, 'get_meta', [], signer);
     const storageCost = Number(meta.kv_entries || 0) * 32 + Math.ceil(Number(meta.kv_bytes || 0) / 16);
-    const maxCost = Number(opts['max-storage-cost'] || 14000);
-    const maxBytes = Number(opts['max-bytes'] || 180000);
-    const maxEntries = Number(opts['max-entries'] || 400);
+    const maxCost = Number(opts['max-storage-cost'] || 11000);
+    const maxBytes = Number(opts['max-bytes'] || 150000);
+    const maxEntries = Number(opts['max-entries'] || 350);
     if (!opts.force && !opts.next && storageCost < maxCost && meta.kv_bytes < maxBytes && meta.kv_entries < maxEntries) {
       print({ ok: true, action: 'noop', circle: target, storage_cost: storageCost, kv_entries: meta.kv_entries, kv_bytes: meta.kv_bytes });
       return;
@@ -868,11 +908,12 @@ global flags: --rpc <url> --circle <oct...> --config <path> --wallet <path> --ac
       const codeB64 = fs.readFileSync(wasmPath).toString('base64');
       const sp = await signer.circleCall(target, 'spawn_next', [codeB64], ou);
       report.stages.spawn = sp;
-      if (!sp.ok || !CIRCLE_RE.test(sp.receipt_return || '')) {
+      const spawned = receiptEventVal(sp, 'ShardSpawned');
+      if (!sp.ok || !CIRCLE_RE.test(spawned)) {
         print(report);
         process.exit(1);
       }
-      nextId = sp.receipt_return;
+      nextId = spawned;
     }
     if (!CIRCLE_RE.test(nextId)) throw new Error(`invalid successor circle id: ${nextId}`);
     report.next_circle = nextId;
@@ -893,6 +934,11 @@ global flags: --rpc <url> --circle <oct...> --config <path> --wallet <path> --ac
       report.stages.init = init;
       if (!init.ok) { print(report); process.exit(1); }
       childMeta = await rpc.viewJson(nextId, 'get_meta', [], signer);
+      if (Number(childMeta.user_count || 0) !== 1 || Number(childMeta.thread_count || 0) !== 0) {
+        report.stages.verify_init = { ok: false, error: 'unexpected activity on fresh child circle', childMeta };
+        print(report);
+        process.exit(1);
+      }
     } else {
       report.stages.init = { ok: true, skipped: 'already_initialized' };
     }
@@ -902,93 +948,124 @@ global flags: --rpc <url> --circle <oct...> --config <path> --wallet <path> --ac
       process.exit(1);
     }
 
-    // Stage 3: restore full anti-spam policy and verify read-back
-    const pFlags = (meta.media_enabled === false ? 1 : 0) | (meta.reg_paused ? 2 : 0) | (meta.read_only ? 4 : 0);
-    const polRes = await signer.circleCall(nextId, 'set_policy', [
+    // Stage 3: lock child in read_only mode (flags=4) during migration so nobody can squat handles or bypass bans
+    const lockRes = await signer.circleCall(nextId, 'set_policy', [
       Number(meta.reg_cooldown || 0),
       Number(meta.post_cooldown || 0),
       Number(meta.min_rep_topic || 0),
       Number(meta.min_rep_media || 0),
       Number(meta.min_rep_vote || 0),
-      pFlags,
+      4,
       Number(meta.max_media_kb || 60)
+    ], ou);
+    report.stages.lock_child = lockRes;
+    if (!lockRes.ok) { print(report); process.exit(1); }
+
+    // Stage 4: upload onchain UI assets (skip plaintext UI for mode-1 E2E circles; fail if dir missing/empty)
+    if (opts.ui !== 'none' && Number(meta.privacy_mode || 0) !== 1) {
+      const uiDir = opts.ui && opts.ui !== true ? opts.ui : path.join(ROOT, 'circle');
+      const sOpts = meta.privacy_mode === 2
+        ? (pass ? { passphrase: pass, keyId: opts['key-id'] || 'k1', padding: opts.padding || '4k' } : null)
+        : null;
+      if (meta.privacy_mode === 2 && !sOpts) {
+        report.stages.ui = { ok: false, error: 'passphrase required to upload sealed UI' };
+        print(report);
+        process.exit(1);
+      }
+      const ui = await signer.uploadDir(nextId, uiDir, sOpts);
+      report.stages.ui = ui;
+      if (!ui.ok) { print(report); process.exit(1); }
+    }
+
+    const migrateAllUsers = async (parentMeta, onlyChanged = false) => {
+      const migrated = [];
+      const totalUsers = Number(parentMeta.indexed_users || parentMeta.user_count || 0);
+      const pages = Math.max(1, Math.ceil(totalUsers / 50));
+      for (let page = 1; page <= pages; page++) {
+        const pageData = await rpc.viewJson(target, 'get_users', [page, 50], signer);
+        for (const u of (pageData.users || [])) {
+          if (!CIRCLE_RE.test(u.addr || '')) continue;
+          const allowed = parentMeta.gated ? Boolean(await rpc.viewJson(target, 'get_member', [u.addr], signer)) : false;
+          const acc = await rpc.viewJson(target, 'get_account', [u.addr], signer);
+          const rf = (Number(u.role || 0) & 3) | (u.banned ? 4 : 0) | (allowed ? 8 : 0);
+          const handle = acc?.exists ? (acc.handle || '') : (u.handle || '');
+          const packed = acc?.exists && acc.vault ? `${acc.main_addr || ''}\n${acc.proof_tx || ''}\n${acc.vault}` : '';
+          if (onlyChanged) {
+            const cu = await rpc.viewJson(nextId, 'get_user', [u.addr], signer);
+            const cAllowed = parentMeta.gated ? Boolean(await rpc.viewJson(nextId, 'get_member', [u.addr], signer)) : false;
+            const cAcc = handle ? await rpc.viewJson(nextId, 'get_account', [u.addr], signer) : null;
+            const same = Boolean(
+              cu?.exists &&
+              cu.role === (u.addr === signer.address ? 2 : Number(u.role || 0)) &&
+              cu.banned === (u.addr === signer.address ? false : Boolean(u.banned)) &&
+              cu.rep === Number(u.rep || 0) &&
+              cu.posts === Number(u.posts || 0) &&
+              cu.name === (u.name || '') &&
+              cu.bio === (u.bio || '') &&
+              (!parentMeta.gated || cAllowed === allowed) &&
+              (!handle || (cAcc?.exists && cAcc.handle === handle && (!acc?.vault || cAcc.vault === acc.vault)))
+            );
+            if (same) { migrated.push({ addr: u.addr, synced: true }); continue; }
+          }
+          const imp = await signer.circleCall(nextId, 'import_user', [
+            u.addr, rf, Number(u.rep || 0), Number(u.posts || 0),
+            u.name || '', u.bio || '', handle, packed
+          ], ou);
+          migrated.push({ addr: u.addr, ok: imp.ok, tx_hash: imp.tx_hash, error: imp.receipt_error || imp.tx_error });
+          if (!imp.ok) return { ok: false, migrated };
+        }
+      }
+      return { ok: true, count: migrated.length, migrated };
+    };
+
+    // Stage 5: initial user migration while parent is still live (minimizes downtime)
+    const mig1 = await migrateAllUsers(meta, false);
+    report.stages.migrate_users = { ok: mig1.ok, count: mig1.count || mig1.migrated.length };
+    if (!mig1.ok) { report.stages.migrate_users = mig1; print(report); process.exit(1); }
+
+    // Stage 6: seal and archive parent BEFORE lifting child read_only so parent state freezes cleanly
+    const seal = await signer.circleCall(target, 'seal_next', [nextId], ou);
+    report.stages.seal = seal;
+    if (!seal.ok) { print(report); process.exit(1); }
+    const parentFrozen = await rpc.viewJson(target, 'get_meta', [], signer);
+    if (!parentFrozen.archived || parentFrozen.next_circle !== nextId) {
+      report.stages.verify_seal = { ok: false, archived: parentFrozen.archived, next_circle: parentFrozen.next_circle };
+      print(report);
+      process.exit(1);
+    }
+
+    // Stage 7: final reconciliation pass from frozen parent (captures any user/role/ban changes during Stage 5)
+    const mig2 = await migrateAllUsers(parentFrozen, true);
+    report.stages.reconcile_users = { ok: mig2.ok, count: mig2.count || mig2.migrated.length };
+    if (!mig2.ok) { report.stages.reconcile_users = mig2; print(report); process.exit(1); }
+
+    // Stage 8: lift read_only by restoring exact frozen parent policy and verify read-back
+    const pFlags = (parentFrozen.media_enabled === false ? 1 : 0) | (parentFrozen.reg_paused ? 2 : 0) | (parentFrozen.read_only ? 4 : 0);
+    const polRes = await signer.circleCall(nextId, 'set_policy', [
+      Number(parentFrozen.reg_cooldown || 0),
+      Number(parentFrozen.post_cooldown || 0),
+      Number(parentFrozen.min_rep_topic || 0),
+      Number(parentFrozen.min_rep_media || 0),
+      Number(parentFrozen.min_rep_vote || 0),
+      pFlags,
+      Number(parentFrozen.max_media_kb || 60)
     ], ou);
     report.stages.policy = polRes;
     if (!polRes.ok) { print(report); process.exit(1); }
     const polCheck = await rpc.viewJson(nextId, 'get_meta', [], signer);
     if (
-      polCheck.reg_cooldown !== meta.reg_cooldown ||
-      polCheck.post_cooldown !== meta.post_cooldown ||
-      polCheck.min_rep_topic !== meta.min_rep_topic ||
-      polCheck.min_rep_media !== meta.min_rep_media ||
-      polCheck.min_rep_vote !== meta.min_rep_vote ||
-      polCheck.media_enabled !== meta.media_enabled ||
-      polCheck.reg_paused !== meta.reg_paused ||
-      polCheck.read_only !== meta.read_only ||
-      polCheck.max_media_kb !== meta.max_media_kb
+      polCheck.reg_cooldown !== parentFrozen.reg_cooldown ||
+      polCheck.post_cooldown !== parentFrozen.post_cooldown ||
+      polCheck.min_rep_topic !== parentFrozen.min_rep_topic ||
+      polCheck.min_rep_media !== parentFrozen.min_rep_media ||
+      polCheck.min_rep_vote !== parentFrozen.min_rep_vote ||
+      polCheck.media_enabled !== parentFrozen.media_enabled ||
+      polCheck.reg_paused !== parentFrozen.reg_paused ||
+      polCheck.read_only !== parentFrozen.read_only ||
+      polCheck.max_media_kb !== parentFrozen.max_media_kb ||
+      Number(polCheck.indexed_users || 0) < Number(parentFrozen.indexed_users || 0)
     ) {
-      report.stages.verify_policy = { ok: false, expected: meta, actual: polCheck };
-      print(report);
-      process.exit(1);
-    }
-
-    // Stage 4: migrate all users (roles, bans, allowlist, rep, posts, profiles, handles, vaults)
-    const migrated = [];
-    const totalUsers = Number(meta.indexed_users || meta.user_count || 0);
-    const pages = Math.max(1, Math.ceil(totalUsers / 50));
-    for (let page = 1; page <= pages; page++) {
-      const pageData = await rpc.viewJson(target, 'get_users', [page, 50], signer);
-      for (const u of (pageData.users || [])) {
-        if (!CIRCLE_RE.test(u.addr || '')) continue;
-        const existingChild = await rpc.viewJson(nextId, 'get_user', [u.addr], signer).catch(() => null);
-        if (existingChild && existingChild.exists && u.addr !== signer.address) {
-          migrated.push({ addr: u.addr, skipped: true });
-          continue;
-        }
-        const allowed = meta.gated ? Boolean(await rpc.viewJson(target, 'get_member', [u.addr], signer).catch(() => false)) : false;
-        const acc = await rpc.viewJson(target, 'get_account', [u.addr], signer).catch(() => null);
-        const rf = (Number(u.role || 0) & 3) | (u.banned ? 4 : 0) | (allowed ? 8 : 0);
-        const handle = acc?.exists ? (acc.handle || '') : (u.handle || '');
-        const packed = acc?.exists && acc.vault ? `${acc.main_addr || ''}\n${acc.proof_tx || ''}\n${acc.vault}` : '';
-        const imp = await signer.circleCall(nextId, 'import_user', [
-          u.addr, rf, Number(u.rep || 0), Number(u.posts || 0),
-          u.name || '', u.bio || '', handle, packed
-        ], ou);
-        migrated.push({ addr: u.addr, ok: imp.ok, tx_hash: imp.tx_hash, error: imp.receipt_error || imp.tx_error });
-        if (!imp.ok) {
-          report.stages.migrate_users = { ok: false, migrated };
-          print(report);
-          process.exit(1);
-        }
-      }
-    }
-    report.stages.migrate_users = { ok: true, count: migrated.length };
-
-    // Stage 5: upload onchain UI assets (skip plaintext UI for mode-1 E2E circles)
-    if (opts.ui !== 'none' && Number(meta.privacy_mode || 0) !== 1) {
-      const uiDir = opts.ui && opts.ui !== true ? opts.ui : path.join(ROOT, 'circle');
-      if (fs.existsSync(uiDir)) {
-        const sOpts = meta.privacy_mode === 2
-          ? (pass ? { passphrase: pass, keyId: opts['key-id'] || 'k1', padding: opts.padding || '4k' } : null)
-          : null;
-        if (meta.privacy_mode === 2 && !sOpts) {
-          report.stages.ui = { ok: false, error: 'passphrase required to upload sealed UI' };
-          print(report);
-          process.exit(1);
-        }
-        const ui = await signer.uploadDir(nextId, uiDir, sOpts);
-        report.stages.ui = ui;
-        if (!ui.ok) { print(report); process.exit(1); }
-      }
-    }
-
-    // Stage 6: seal and archive parent ONLY after child is 100% verified
-    const seal = await signer.circleCall(target, 'seal_next', [nextId], ou);
-    report.stages.seal = seal;
-    if (!seal.ok) { print(report); process.exit(1); }
-    const parentAfter = await rpc.viewJson(target, 'get_meta', [], signer);
-    if (!parentAfter.archived || parentAfter.next_circle !== nextId) {
-      report.stages.verify_seal = { ok: false, archived: parentAfter.archived, next_circle: parentAfter.next_circle };
+      report.stages.verify_policy = { ok: false, expected: parentFrozen, actual: polCheck };
       print(report);
       process.exit(1);
     }

@@ -6,7 +6,14 @@
     'octra', 'octralabs', 'octralex', 'lambdaoxe',
     'octrateam', 'octraadmin', 'octraofficial', 'octrasupport'
   ]);
-  const normReserved = (s) => String(s || '').toLowerCase()
+  const CYR_MAP = {
+    'а':'a','в':'b','е':'e','м':'m','о':'o','р':'p','с':'c','т':'t','х':'x',
+    'А':'a','В':'b','Е':'e','М':'m','О':'o','Р':'p','С':'c','Т':'t','Х':'x'
+  };
+  const normReserved = (s) => String(s || '')
+    .replace(/[\u00ad\u200b-\u200f\u202a-\u202e\u2060\ufeff]/g, '')
+    .replace(/[авеморстхАВЕМОРСТХ]/g, (ch) => CYR_MAP[ch] || ch)
+    .toLowerCase()
     .replace(/0/g, 'o').replace(/1/g, 'l').replace(/3/g, 'e').replace(/4/g, 'a').replace(/5/g, 's')
     .replace(/[^a-z0-9]+/g, '');
   const isReservedName = (s) => RESERVED_NAMES.has(normReserved(s));
@@ -477,13 +484,25 @@
   }
 
   function loadPendingReg() {
-    try { return JSON.parse(sessionStorage.getItem(pendingKey()) || 'null'); } catch (_) { return null; }
+    try {
+      const k = pendingKey();
+      const raw = localStorage.getItem(k) || sessionStorage.getItem(k);
+      if (!raw) return null;
+      const obj = JSON.parse(raw);
+      if (obj && !localStorage.getItem(k)) {
+        localStorage.setItem(k, raw);
+        sessionStorage.removeItem(k);
+      }
+      return obj;
+    } catch (_) { return null; }
   }
 
   function savePendingReg(obj) {
     try {
-      if (!obj) sessionStorage.removeItem(pendingKey());
-      else sessionStorage.setItem(pendingKey(), JSON.stringify(obj));
+      const k = pendingKey();
+      sessionStorage.removeItem(k);
+      if (!obj) localStorage.removeItem(k);
+      else localStorage.setItem(k, JSON.stringify(obj));
     } catch (_) {}
   }
 
@@ -626,6 +645,7 @@
           const ctrl = new AbortController();
           const timer = setTimeout(() => ctrl.abort(), 15000);
           let res;
+          let data;
           try {
             res = await fetch(urls[idx], {
               method: 'POST',
@@ -633,31 +653,39 @@
               body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
               signal: ctrl.signal
             });
+            if (res.status === 429 || res.status >= 500) {
+              lastErr = new Error(`rpc http ${res.status}`);
+              if (i + 1 < maxAttempts) {
+                const ra = Number(res.headers.get('retry-after') || 0);
+                const delay = ra > 0 ? Math.min(ra * 1000, 8000) : Math.min(4000, (350 * (2 ** i)) + Math.floor(Math.random() * 200));
+                await wait(delay);
+                continue;
+              }
+              throw lastErr;
+            }
+            if (!res.ok) {
+              const perm = new Error(`rpc http ${res.status}`);
+              perm.permanent = true;
+              throw perm;
+            }
+            data = await res.json();
           } finally {
             clearTimeout(timer);
           }
-          if (res.status === 429 || res.status >= 500) {
-            lastErr = new Error(`rpc http ${res.status}`);
-            if (i + 1 < maxAttempts) {
-              const ra = Number(res.headers.get('retry-after') || 0);
-              const delay = ra > 0 ? Math.min(ra * 1000, 8000) : Math.min(4000, (350 * (2 ** i)) + Math.floor(Math.random() * 200));
-              await wait(delay);
-              continue;
-            }
-            throw lastErr;
-          }
-          const data = await res.json();
           if (data.error) {
             const code = data.error.code;
             if ((code === -32012 || code === -32005) && i + 1 < maxAttempts) {
               await wait(350 * (2 ** i) + Math.floor(Math.random() * 150));
               continue;
             }
-            throw new Error(formatRpcError(data.error, 'rpc error'));
+            const perm = new Error(formatRpcError(data.error, 'rpc error'));
+            perm.permanent = true;
+            throw perm;
           }
           st.rpcIdx = idx;
           return data.result;
         } catch (err) {
+          if (err?.permanent) throw err;
           lastErr = err?.name === 'AbortError' ? new Error('rpc request timed out') : err;
           if (i + 1 < maxAttempts) {
             await wait(300 * (2 ** i) + Math.floor(Math.random() * 150));
@@ -843,7 +871,7 @@
   async function hydrateBalances(rootEl, includeFunders = true) {
     const nodes = Array.from(rootEl.querySelectorAll('[data-bal]'));
     const addrs = [...new Set(nodes.map((n) => n.getAttribute('data-bal')).filter((a) => CIRCLE_RE.test(a)))];
-    for (const addr of addrs) {
+    await Promise.all(addrs.map(async (addr) => {
       const info = await resolveHolderInfo(addr, false, includeFunders);
       const txt = fmtUnit(info.totalRaw, true);
       for (const el of nodes) {
@@ -858,7 +886,7 @@
           el.classList.remove('hidden');
         }
       }
-    }
+    }));
   }
 
   async function refreshAccountContext() {
@@ -1076,10 +1104,14 @@
     const txHash = await submitSignedTx(st.account, circle, '0', 10000, 'circle_call', 'put_media', JSON.stringify([ct, b64]));
     flashBanner('tx-banner', `Confirming onchain image (${txHash.slice(0, 12)}...)...`);
     const { receipt } = await waitTxConfirmed(txHash, 'circle_call');
-    if (typeof receipt?.return_value === 'string' && /^\/kv\/\d+$/.test(receipt.return_value)) {
-      return receipt.return_value;
-    }
-    throw new Error('Image uploaded but receipt did not return a /kv/<id> path.');
+    const evPath = Array.isArray(receipt?.events)
+      ? receipt.events.find((e) => e?.event === 'MediaAdded')?.values?.[0]
+      : '';
+    const mediaPath = typeof evPath === 'string' && /^\/kv\/\d+$/.test(evPath)
+      ? evPath
+      : (typeof receipt?.return_value === 'string' && /^\/kv\/\d+$/.test(receipt.return_value) ? receipt.return_value : '');
+    if (mediaPath) return mediaPath;
+    throw new Error('Image uploaded but receipt did not include a MediaAdded /kv/<id> event.');
   }
 
   function wireImagePicker(ids, textareaId, maxMediaKb = 60, isE2e = false) {
@@ -1429,7 +1461,9 @@
         if (m.privacy_mode !== 1 && (utf8Len(rawTitle) > 140 || utf8Len(rawBody) > 4096)) {
           return flashBanner('tx-banner', 'Title (max 140 UTF-8 bytes) or body (max 4096 UTF-8 bytes) is too long.', 'err');
         }
-        if (m.privacy_mode === 1 && !st.e2eKey) return flashBanner('tx-banner', 'Unlock the forum passphrase first.', 'err');
+        if (m.privacy_mode === 1 && (!st.e2eKey || st.e2eWarn)) {
+          return flashBanner('tx-banner', st.e2eWarn ? 'Passphrase did not decrypt existing topics — unlock with the correct passphrase before posting.' : 'Unlock the forum passphrase first.', 'err');
+        }
         try {
           sBtn.disabled = true;
           let media = '';
@@ -1573,7 +1607,7 @@
       </div>`;
 
     wireFeedComposer(route);
-    await hydrateBalances(app, true);
+    await hydrateBalances(app, false);
   }
 
   async function renderThread(route, tid) {
@@ -1683,9 +1717,13 @@
 
     if (offset > 0 || rpNext > 0) {
       const base = `${route.prefix}/t/${tid}`;
+      const rawStack = (route.sp.get('stack') || '').split(',').map((x) => num(x, -1)).filter((x) => x >= 0);
+      const prevOff = rawStack.length ? rawStack[rawStack.length - 1] : Math.max(0, offset - 50);
+      const prevStack = rawStack.length > 1 ? rawStack.slice(0, -1).join(',') : '';
+      const nextStack = [...rawStack, offset].slice(-64).join(',');
       html += `<div class="pager"><span>Showing replies ${offset + 1}-${offset + replies.length} of ${rpTotal}</span><div>
-        ${offset > 0 ? `<a class="btn" href="${esc(routeHref(base, { offset: Math.max(0, offset - 50) }))}">Prev</a>` : ''}
-        ${rpNext > 0 ? `<a class="btn" href="${esc(routeHref(base, { offset: rpNext }))}">Next</a>` : ''}
+        ${offset > 0 ? `<a class="btn" href="${esc(routeHref(base, prevOff > 0 ? { offset: prevOff, stack: prevStack } : {}))}">Prev</a>` : ''}
+        ${rpNext > 0 ? `<a class="btn" href="${esc(routeHref(base, { offset: rpNext, stack: nextStack }))}">Next</a>` : ''}
       </div></div>`;
     }
 
@@ -1773,6 +1811,7 @@
           if (!okConfirm) return;
           if (boxEl) boxEl.querySelectorAll('button').forEach((b) => { b.disabled = true; });
           if (msgEl) msgEl.textContent = `Sending ${fmtUnit(micro)} tip onchain (waiting for epoch)...`;
+          const preNonce = bal.nonce;
           try {
             await executeCircleCall('tip', [
               num(btn.getAttribute('data-tt')),
@@ -1780,9 +1819,16 @@
               num(btn.getAttribute('data-seq'))
             ], micro, '10000');
           } catch (err) {
+            let warn = err.message || String(err);
+            if (!err?.permanent) {
+              const afterBal = await fetchBalance(st.account.address, true).catch(() => null);
+              if (afterBal && afterBal.nonce > preNonce) {
+                warn = 'Network response was lost, but your account nonce advanced — the tip may already have been submitted onchain. Refresh and check your balance before retrying.';
+              }
+            }
             if (boxEl) boxEl.querySelectorAll('button').forEach((b) => { b.disabled = false; });
-            if (msgEl) msgEl.textContent = err.message || String(err);
-            throw err;
+            if (msgEl) msgEl.textContent = warn;
+            throw new Error(warn);
           }
         } else if (act === 'reply-to') {
           setReplyParent(num(btn.getAttribute('data-seq')));
@@ -1804,7 +1850,9 @@
               return flashBanner('tx-banner', `Edited text exceeds maximum UTF-8 byte length (${maxB} bytes).`, 'err');
             }
           }
-          if (m.privacy_mode === 1 && !st.e2eKey) return flashBanner('tx-banner', 'Unlock passphrase first.', 'err');
+          if (m.privacy_mode === 1 && (!st.e2eKey || st.e2eWarn)) {
+            return flashBanner('tx-banner', st.e2eWarn ? 'Passphrase did not decrypt existing topics — unlock with the correct passphrase before editing.' : 'Unlock passphrase first.', 'err');
+          }
           const postMeta = postMap.get(editSave);
           const aadAuthor = postMeta?.author || st.account.address;
           const title = rawTitle && m.privacy_mode === 1 ? await e2eEncrypt(rawTitle, route.active.circle, aadAuthor, 'title') : rawTitle;
@@ -1850,7 +1898,9 @@
         if (m.privacy_mode !== 1 && utf8Len(rawBody) > 2048) {
           return flashBanner('tx-banner', 'Reply exceeds 2048 UTF-8 byte limit.', 'err');
         }
-        if (m.privacy_mode === 1 && !st.e2eKey) return flashBanner('tx-banner', 'Unlock passphrase first.', 'err');
+        if (m.privacy_mode === 1 && (!st.e2eKey || st.e2eWarn)) {
+          return flashBanner('tx-banner', st.e2eWarn ? 'Passphrase did not decrypt existing topics — unlock with the correct passphrase before replying.' : 'Unlock passphrase first.', 'err');
+        }
         try {
           rpSubmit.disabled = true;
           let media = '';
@@ -1884,14 +1934,16 @@
     let posts = 0;
     let tipsIn = 0n;
     let tipsOut = 0n;
+    // Take authoritative profile/role/ban/rep/posts from the newest circle where u.exists
+    // (since rollover migrates rep & posts forward), while summing tips across all circles.
     for (const u of results) {
       if (!u || !u.exists) continue;
       if (u.name) name = u.name;
       if (u.bio) bio = u.bio;
-      role = Math.max(role, u.role);
-      banned = banned || u.banned;
-      rep += u.rep;
-      posts += u.posts;
+      role = u.role;
+      banned = u.banned;
+      rep = u.rep;
+      posts = u.posts;
       tipsIn += BigInt(u.tips_in);
       tipsOut += BigInt(u.tips_out);
     }
@@ -2028,7 +2080,7 @@
       <div class="cat-bar"><span>Search: ${esc(q)}</span><span>${hits.length} matches (latest ${list.length} topics in Circle #${route.active.index})</span></div>
       <table class="board"><thead><tr><th class="num">ID</th><th>Topic</th><th class="num">Replies</th><th class="num">Score</th><th class="num">Epoch</th></tr></thead>
       <tbody>${await renderThreadRows(hits, cats, route.prefix, route.active.circle, route.active.meta.privacy_mode)}</tbody></table>`;
-    await hydrateBalances($('app'), true);
+    await hydrateBalances($('app'), false);
   }
 
   async function renderUsers(route) {
@@ -2449,8 +2501,8 @@
         <table class="board">
           <thead><tr><th>Layer</th><th>Technology</th><th>Role</th></tr></thead>
           <tbody>
-            <tr><td><strong>Onchain Program</strong></td><td><code>wasm_v1</code> WebAssembly (<code>#![no_std]</code> Rust → <code>wasm32-unknown-unknown</code>, Binaryen <code>wasm-opt -Oz</code>, zero crates)</td><td>Enforces board rules, indexed boards, anti-spam cooldowns, reputation gates, roles, hash-sharded voting, encrypted account vaults, native tipping, media storage, and staged linked-circle rollover (~30 KB binary ${wasmSha}).</td></tr>
-            <tr><td><strong>Linked Circles</strong></td><td>Owner-triggered two-phase rollover (<code>spawn_next</code> → <code>init</code> → <code>set_policy</code> → <code>import_user</code> → <code>seal_next</code>)</td><td>Preserves policies, roles, bans, allowlists, and account vaults across successor circles (<code>prev_circle</code> / <code>next_circle</code>) without premature archival.</td></tr>
+            <tr><td><strong>Onchain Program</strong></td><td><code>wasm_v1</code> WebAssembly (<code>#![no_std]</code> Rust → <code>wasm32-unknown-unknown</code>, Binaryen <code>wasm-opt -Oz</code>, zero crates)</td><td>Enforces board rules, indexed boards, anti-spam cooldowns, reputation gates, roles, hash-sharded voting, encrypted account vaults, native tipping, media storage, and staged linked-circle rollover (~26.6 KB binary ${wasmSha}).</td></tr>
+            <tr><td><strong>Linked Circles</strong></td><td>Owner-triggered staged rollover (<code>spawn_next</code> → <code>init</code> → <code>read_only</code> → <code>import_user</code> → <code>seal_next</code> → reconcile → <code>set_policy</code>)</td><td>Freezes the child during migration, seals parent before lifting read-only, and reconciles final state so roles, bans, allowlists, handles, and vaults carry over cleanly.</td></tr>
             <tr><td><strong>Account Vaults &amp; Signing</strong></td><td>Browser WebCrypto API (<code>Ed25519</code>, <code>PBKDF2-SHA256</code> 600k iterations <code>V2:</code>, <code>AES-256-GCM</code>)</td><td>Encrypts per-user signing keys client-side and persists ciphertext onchain so accounts work across devices without downloads.</td></tr>
             <tr><td><strong>Native Media &amp; Privacy</strong></td><td>In-Circle KV (<code>put_media</code> / <code>get_media</code>), HTML5 <code>&lt;canvas&gt;</code> WebP/JPEG encoder, Blob URLs</td><td>Compresses uploaded or pasted images to the configured onchain ceiling and strips EXIF, GPS, and camera metadata client-side.</td></tr>
             <tr><td><strong>Privacy Modes</strong></td><td>Public (<code>0</code>), Passphrase-Encrypted E2E (<code>1</code>, <code>E2E2:</code> AES-256-GCM with AAD), Passphrase-Sealed (<code>2</code>, native <code>sealed_read</code> <code>OCRS1</code> assets)</td><td>Note: Mode 1 enforces ciphertext onchain for posts and media; Mode 2 encrypts Circle assets via <code>OCRS1</code> while transaction call parameters remain visible onchain unless encrypted client-side.</td></tr>
@@ -2561,7 +2613,7 @@
         <label class="check-row" id="ln-ui-wrap"><input id="ln-ui" type="checkbox" checked> Upload built-in onchain Circle UI (/index.html)</label>
         <div class="form-row">
           <button type="button" id="ln-go" class="btn btn-primary">${eff ? 'Deploy Forum Onchain' : 'Sign In to Deploy'}</button>
-          <span class="muted">Deploys compact ~30 KB wasm_v1 program (~0.66 ${esc(unit)} deploy + init + UI).</span>
+          <span class="muted">Deploys compact ~26.6 KB wasm_v1 program (~0.58 ${esc(unit)} deploy + init + UI).</span>
         </div>
         <div id="ln-out" class="code-box" hidden></div>
         <div id="ln-cfg-wrap" class="form-grid" hidden>
@@ -3071,9 +3123,10 @@ Combined Balance: <strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.hasF
             }
           };
         } else {
+          let lastBalRaw = 0n;
           pane.innerHTML = `
             <div class="form-grid">
-              <div class="muted">From a self-custody wallet you control, send <strong>1 ${esc(unit)}</strong> to your new forum account below. Your 1 ${esc(unit)} stays yours for posting fees, tips, or withdrawal anytime.</div>
+              <div class="muted">From a self-custody wallet you control, send <strong>1 ${esc(unit)}</strong> to your new forum account below. Your key is saved in this browser until registration confirms onchain.</div>
               <div>
                 <div class="field-label">1. Recipient Address</div>
                 <div class="copy-row">
@@ -3082,20 +3135,62 @@ Combined Balance: <strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.hasF
                 </div>
               </div>
               <div>
-                <div class="field-label">2. Amount</div>
+                <div class="field-label">2. Amount &amp; Username (@${esc(pending.handle)})</div>
                 <div class="copy-row">
                   <span class="copy-val">1 ${esc(unit)}</span>
                 </div>
               </div>
+              <div class="form-row">
+                <input id="rg-new-handle" class="input flex-1" type="text" maxlength="32" value="${esc(pending.handle)}" placeholder="Change username (keeps same funded key)">
+                <button type="button" id="rg-chg-handle" class="btn btn-sm">Change Username</button>
+              </div>
               <div id="rg-status" class="status-wait">Waiting for 1 ${esc(unit)} transfer to confirm onchain...</div>
               <div class="form-row">
                 <button type="button" id="rg-check" class="btn btn-primary">Check Now</button>
+                <button type="button" id="rg-export" class="btn">Export Key Backup</button>
                 <button type="button" id="rg-reset" class="btn">Start Over</button>
               </div>
             </div>`;
 
           $('rg-cp-addr').onclick = async () => { try { await navigator.clipboard.writeText(pending.address); } catch (_) {} $('rg-cp-addr').textContent = 'Copied'; };
-          $('rg-reset').onclick = () => { stopRegPoll(); savePendingReg(null); pending = null; draw(); };
+          $('rg-export').onclick = () => {
+            const blob = new Blob([JSON.stringify({
+              handle: pending.handle,
+              address: pending.address,
+              private_key: pending.privB64,
+              public_key: pending.pubB64
+            }, null, 2)], { type: 'application/json' });
+            const a = document.createElement('a');
+            a.href = URL.createObjectURL(blob);
+            a.download = `forum-pending-${pending.handle || pending.address.slice(0, 10)}.json`;
+            a.click();
+            URL.revokeObjectURL(a.href);
+            pending.backedUp = true;
+            savePendingReg(pending);
+            setMsg('Key backup downloaded. Keep it safe until registration completes.', 'status-ok');
+          };
+          $('rg-chg-handle').onclick = async () => {
+            const nh = $('rg-new-handle').value.trim();
+            if (!HANDLE_RE.test(nh)) return setMsg('Username must be 3–32 chars (letters, numbers, _ or -).', 'status-err');
+            if (isReservedName(nh)) return setMsg('This username is reserved and cannot be used.', 'status-err');
+            const ex = await findAccount(nh, true).catch(() => null);
+            if (ex && ex.exists) return setMsg(`Username "${nh}" is already taken.`, 'status-err');
+            pending.handle = nh;
+            savePendingReg(pending);
+            setMsg(`Username updated to @${nh} (keeping the same funded keypair). Click Check Now to register.`, 'status-ok');
+            draw();
+          };
+          $('rg-reset').onclick = async () => {
+            const liveBal = await fetchBalance(pending.address, true).catch(() => null);
+            const curRaw = liveBal ? liveBal.raw : lastBalRaw;
+            if (curRaw > 0n && !pending.backedUp) {
+              return setMsg(`This pending address already holds ${fmtUnit(curRaw)}! Click "Export Key Backup" first (or change username above) so you do not lose access to your funds.`, 'status-err');
+            }
+            stopRegPoll();
+            savePendingReg(null);
+            pending = null;
+            draw();
+          };
 
           let busy = false;
           const pollFunding = async () => {
@@ -3104,6 +3199,7 @@ Combined Balance: <strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.hasF
             try {
               const acctInfo = await rpcCall('octra_account', [pending.address, 10]).catch(() => null);
               const balRaw = BigInt(bigStr(acctInfo?.balance_raw));
+              lastBalRaw = balRaw;
               const reqRaw = 10n ** BigInt(Math.max(0, num(st.cfg?.unit_decimals, 6)));
               if (balRaw < reqRaw) {
                 const sEl = $('rg-status');

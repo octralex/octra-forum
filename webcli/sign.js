@@ -190,7 +190,10 @@
           params: [p.title, p.desc || '', p.cats || 'General', '', 1, Number(p.privacy_mode || 0), p.gated ? 1 : 0, p.salt || ''],
           amount: '0', ou: '10000', pin
         });
-        if (!p.sealed) await waitInit(cid);
+        const initMeta = await waitInit(cid);
+        if (!initMeta?.initialized || initMeta.owner !== walletAddr) {
+          throw new Error(`circle init ownership verification failed (owner=${initMeta?.owner || 'unknown'})`);
+        }
         let uiTx = '';
         if (p.ui_plain_b64) {
           setStatus('step 3/3: uploading onchain circle UI...');

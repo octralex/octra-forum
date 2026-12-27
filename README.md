@@ -10,14 +10,14 @@ Minimalist, open-source, linked-circle discussion forum built as a single `wasm_
 - **Staged two-phase linked-circle rollover**: owner-only `spawn_next` → `init` (verified) → `set_policy` → `import_user` (migrates roles, bans, allowlists, profiles, handles, and vaults) → `seal_next` (archives parent only after successor is verified; resumable via `--next`)
 - **Onchain anti-spam & moderation**: configurable registration/post cooldowns, reputation minimums, read-only & registration-pause switches, logged moderator edits, and archived-circle hide/ban moderation
 - **Native tipping**: `tip` validates and executes `oct_transfer` atomically before mutating tip totals, with explicit client-side confirmation
-- **Zero dependencies**: `#![no_std]` Rust WASM program (0 crates, ~30 KB), static browser web client (0 build tools, 0 backend), Node 20+ ESM CLI (0 npm packages), and built-in `node:test` WASM test suite (`scripts/test-wasm.mjs`)
+- **Zero dependencies**: `#![no_std]` Rust WASM program (0 crates, ~26.6 KB), static browser web client (0 build tools, 0 backend), Node 20+ ESM CLI (0 npm packages), and built-in `node:test` WASM test suite (`scripts/test-wasm.mjs`)
 - **Agent friendly**: direct `circle_view` JSON-RPC reads (`get_boards`, `get_threads`, bounded `get_replies`), `/llms.txt`, `/agent.json`, and `/version.json`
 
 ## Repository Layout
 
 ```
 program/    wasm_v1 forum program (#![no_std] Rust, 0 crates, Cargo.lock pinned)
-dist/       Prebuilt forum.wasm artifact (~30 KB)
+dist/       Prebuilt forum.wasm artifact (~26.6 KB)
 mirror/     Stateless interactive web client and mirror (root-path static host / Cloudflare Pages)
 circle/     Self-contained onchain Circle UI (oct://<circle_id>/index.html)
 webcli/     Optional drop-in webcli App (forum.html / forum.js / sign.html / sign.js)

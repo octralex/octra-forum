@@ -12,9 +12,18 @@ const state = {
   page: 1,
   thread: null,
   replyOffset: 0,
+  replyStack: [],
   wasmB64: '',
   e2eKey: null
 };
+
+async function requireWalletSession() {
+  const s = await apiJson('/api/wallet/session');
+  state.wallet = s.address || '';
+  $('wallet-badge').textContent = state.wallet ? shortAddr(state.wallet) : 'locked';
+  if (!CIRCLE_RE.test(state.wallet)) throw new Error('unlock your wallet in the main webcli tab first');
+  return state.wallet;
+}
 
 function setStatus(msg, isErr = false) {
   const el = $('status');
@@ -242,12 +251,29 @@ async function waitReceipt(txHash, tries = 24) {
   throw new Error(`receipt unavailable for ${txHash}`);
 }
 
+async function waitTxStatus(txHash, tries = 24) {
+  for (let i = 0; i < tries; i++) {
+    await new Promise((r) => setTimeout(r, 2500));
+    try {
+      const tx = await apiJson(`/api/tx/status?tx_hash=${encodeURIComponent(txHash)}`);
+      if (tx && tx.status && tx.status !== 'pending') return tx;
+    } catch (_) {
+      try {
+        const r = await apiJson(`/api/program/receipt?tx_hash=${encodeURIComponent(txHash)}`);
+        if (r && typeof r.success === 'boolean') return { status: r.success ? 'confirmed' : 'rejected', error: r.error };
+      } catch (_) {}
+    }
+  }
+  return null;
+}
+
 async function uploadCircleUi(circleId, pin, sealedOpts = null) {
   const bytes = await loadCircleHtmlBytes();
-  if (!bytes) return;
+  if (!bytes || !bytes.length) throw new Error('circle/index.html not found; cannot upload onchain UI');
+  let res;
   if (sealedOpts) {
     const enc = await encryptSealedBytes(circleId, sealedOpts.keyId, sealedOpts.passphrase, bytes, sealedOpts.padding);
-    await apiJson('/api/circle/asset_encrypted', {
+    res = await apiJson('/api/circle/asset_encrypted', {
       circle_id: circleId,
       path: '/index.html',
       content_type: 'text/html',
@@ -262,7 +288,7 @@ async function uploadCircleUi(circleId, pin, sealedOpts = null) {
     });
   } else {
     const b64 = bytesToB64(bytes);
-    await apiJson('/api/circle/asset_plain', {
+    res = await apiJson('/api/circle/asset_plain', {
       circle_id: circleId,
       path: '/index.html',
       content_type: 'text/html',
@@ -271,6 +297,11 @@ async function uploadCircleUi(circleId, pin, sealedOpts = null) {
       ou: assetOu(b64.length),
       pin
     });
+  }
+  const txHash = res?.tx_hash || res?.hash;
+  if (txHash) {
+    const st = await waitTxStatus(txHash, 18);
+    if (st && st.status !== 'confirmed') throw new Error(`UI upload failed: ${st.error || st.status}`);
   }
 }
 
@@ -301,6 +332,7 @@ async function launchForum() {
   if ((isSealed || isEncrypted) && !pass) return setStatus('passphrase is required for private/sealed mode', true);
 
   try {
+    const walletAddr = await requireWalletSession();
     setStatus('loading forum.wasm...');
     const codeB64 = await loadWasmB64();
     const deployOu = String(Math.max(200000, codeB64.length * 16 + 4096));
@@ -332,10 +364,14 @@ async function launchForum() {
     const gated = isSealed ? 1 : (isEncrypted && $('l-gated').checked ? 1 : 0);
     const salt = isEncrypted ? randHex(16) : '';
     setStatus('step 2/3: initializing forum metadata...');
-    await callCircle(circleId, 'init', [title, desc, cats, '', 1, pmode, gated, salt], '0', '10000', pin);
+    const initCall = await callCircle(circleId, 'init', [title, desc, cats, '', 1, pmode, gated, salt], '0', '10000', pin);
+    if (initCall.tx_hash) {
+      const ir = await waitReceipt(initCall.tx_hash);
+      if (!ir.success) throw new Error(`init failed: ${ir.error || 'unknown'}`);
+    }
     const initMeta = await waitInitReady(circleId);
-    if (state.wallet && initMeta.owner !== state.wallet) {
-      throw new Error(`unexpected owner ${initMeta.owner} (expected ${state.wallet})`);
+    if (!initMeta.initialized || initMeta.owner !== walletAddr) {
+      throw new Error(`unexpected owner ${initMeta.owner} (expected ${walletAddr})`);
     }
 
     if (withUi && !isEncrypted) {
@@ -391,6 +427,9 @@ async function openForum(rootId) {
       const meta = await viewCircle(cur, 'get_meta', []);
       shards.push({ circle: cur, meta });
       cur = meta.next_circle || '';
+    }
+    if (cur && !seen.has(cur)) {
+      throw new Error('linked circle chain exceeded 64 hops');
     }
     state.rootCircle = rootId;
     state.shards = shards;
@@ -469,7 +508,7 @@ async function loadFeed() {
     const dec = t.hidden ? { text: '[hidden]', ok: true } : await e2eDecrypt(t.title, state.activeCircle, t.author, 'title');
     const row = document.createElement('div');
     row.className = 'f-thread';
-    row.onclick = () => openThread(t.tid, 0);
+    row.onclick = () => { state.replyStack = []; openThread(t.tid, 0); };
     const title = document.createElement('div');
     title.className = 'f-title';
     title.textContent = `${t.pinned ? '[pin] ' : ''}${t.locked ? '[locked] ' : ''}${t.hidden ? '[hidden] ' : ''}${dec.text}`;
@@ -665,13 +704,19 @@ async function openThread(tid, offset = 0) {
     if (offset > 0) {
       const bPrev = document.createElement('button');
       bPrev.className = 'f-btn'; bPrev.textContent = 'prev replies';
-      bPrev.onclick = () => openThread(tid, Math.max(0, offset - 50));
+      bPrev.onclick = () => {
+        const prevOff = state.replyStack.length ? state.replyStack.pop() : Math.max(0, offset - 50);
+        openThread(tid, prevOff);
+      };
       btns.append(bPrev);
     }
     if (rp.next_offset > 0) {
       const bNext = document.createElement('button');
       bNext.className = 'f-btn'; bNext.textContent = 'more replies';
-      bNext.onclick = () => openThread(tid, rp.next_offset);
+      bNext.onclick = () => {
+        state.replyStack.push(offset);
+        openThread(tid, rp.next_offset);
+      };
       btns.append(bNext);
     }
     pg.append(lbl, btns);
@@ -707,87 +752,155 @@ async function openThread(tid, offset = 0) {
 
 async function spawnSuccessor() {
   try {
+    const walletAddr = await requireWalletSession();
     const m = state.meta;
-    if (state.wallet && m.owner !== state.wallet) {
-      throw new Error('only the circle owner can roll over to a successor circle');
+    if (m.owner !== walletAddr) {
+      throw new Error(`only the circle owner (${m.owner}) can roll over to a successor circle`);
+    }
+    const resumeId = ($('rollover-next')?.value || '').trim();
+    if (resumeId && !CIRCLE_RE.test(resumeId)) throw new Error('invalid resume child circle id');
+    let sealedOpts = null;
+    if (m.privacy_mode === 2) {
+      const pass = prompt('Enter sealed circle passphrase to encrypt successor UI (OCRS1):');
+      if (!pass) throw new Error('passphrase required to upload sealed UI during rollover');
+      sealedOpts = { passphrase: pass, keyId: 'k1', padding: '4k' };
     }
     const codeB64 = await loadWasmB64();
-    const pin = await askPin('staged circle rollover', `spawns circle #${m.shard_index + 1}, restores policy & users, then seals circle #${m.shard_index}`);
+    const pin = await askPin('staged circle rollover', `${resumeId ? `resumes rollover into ${resumeId}` : `spawns circle #${m.shard_index + 1}`}, locks child read-only, migrates users, seals parent, reconciles, and restores policy`);
     if (!pin) return;
 
-    setStatus('step 1/5: spawning successor circle onchain...');
-    const sp = await callCircle(state.activeCircle, 'spawn_next', [codeB64], '0', '10000', pin);
-    const spTx = sp.tx_hash || sp.hash;
-    if (!spTx) throw new Error('spawn_next did not return tx_hash');
-    const rcpt = await waitReceipt(spTx);
-    if (!rcpt.success || !CIRCLE_RE.test(rcpt.return_value || '')) {
-      throw new Error(`spawn_next failed: ${rcpt.error || rcpt.return_value || 'invalid child id'}`);
-    }
-    const nextId = rcpt.return_value;
-
-    setStatus(`step 2/5: initializing circle #${m.shard_index + 1} (${nextId})...`);
-    await callCircle(nextId, 'init', [
-      m.title,
-      m.description,
-      (m.categories || ['General']).join('\n'),
-      state.activeCircle,
-      m.shard_index + 1,
-      Number(m.privacy_mode || 0),
-      m.gated ? 1 : 0,
-      m.salt || ''
-    ], '0', '10000', pin);
-    const childMeta = await waitInitReady(nextId);
-    if (state.wallet && childMeta.owner !== state.wallet) {
-      throw new Error(`aborting rollover: child owner mismatch (${childMeta.owner})`);
+    let nextId = resumeId;
+    if (!nextId) {
+      setStatus('step 1/7: spawning successor circle onchain...');
+      const sp = await callCircle(state.activeCircle, 'spawn_next', [codeB64], '0', '10000', pin);
+      const spTx = sp.tx_hash || sp.hash;
+      if (!spTx) throw new Error('spawn_next did not return tx_hash');
+      const rcpt = await waitReceipt(spTx);
+      const evChild = Array.isArray(rcpt?.events)
+        ? rcpt.events.find((e) => e?.event === 'ShardSpawned')?.values?.[0]
+        : '';
+      const spawned = CIRCLE_RE.test(evChild || '') ? evChild : (rcpt.return_value || '');
+      if (!rcpt.success || !CIRCLE_RE.test(spawned)) {
+        throw new Error(`spawn_next failed: ${rcpt.error || spawned || 'invalid child id'}`);
+      }
+      nextId = spawned;
+      if ($('rollover-next')) $('rollover-next').value = nextId;
     }
 
-    setStatus('step 3/5: restoring anti-spam policy...');
-    const pFlags = (m.media_enabled === false ? 1 : 0) | (m.reg_paused ? 2 : 0) | (m.read_only ? 4 : 0);
-    const polCall = await callCircle(nextId, 'set_policy', [
-      Number(m.reg_cooldown || 0),
-      Number(m.post_cooldown || 0),
-      Number(m.min_rep_topic || 0),
-      Number(m.min_rep_media || 0),
-      Number(m.min_rep_vote || 0),
-      pFlags,
-      Number(m.max_media_kb || 60)
-    ], '0', '10000', pin);
-    if (polCall.tx_hash) {
-      const pr = await waitReceipt(polCall.tx_hash);
-      if (!pr.success) throw new Error(`set_policy failed: ${pr.error || 'unknown'}`);
-    }
-
-    setStatus('step 4/5: migrating users and roles...');
-    const totalUsers = Number(m.indexed_users || m.user_count || 0);
-    const pages = Math.max(1, Math.ceil(totalUsers / 50));
-    for (let page = 1; page <= pages; page++) {
-      const pd = await viewCircle(state.activeCircle, 'get_users', [page, 50]);
-      for (const u of (pd.users || [])) {
-        if (!CIRCLE_RE.test(u.addr || '')) continue;
-        const allowed = m.gated ? Boolean(await viewCircle(state.activeCircle, 'get_member', [u.addr]).catch(() => false)) : false;
-        const acc = await viewCircle(state.activeCircle, 'get_account', [u.addr]).catch(() => null);
-        const rf = (Number(u.role || 0) & 3) | (u.banned ? 4 : 0) | (allowed ? 8 : 0);
-        const handle = acc?.exists ? (acc.handle || '') : (u.handle || '');
-        const packed = acc?.exists && acc.vault ? `${acc.main_addr || ''}\n${acc.proof_tx || ''}\n${acc.vault}` : '';
-        const imp = await callCircle(nextId, 'import_user', [
-          u.addr, rf, Number(u.rep || 0), Number(u.posts || 0),
-          u.name || '', u.bio || '', handle, packed
-        ], '0', '10000', pin);
-        if (imp.tx_hash) {
-          const ir = await waitReceipt(imp.tx_hash);
-          if (!ir.success) throw new Error(`import_user failed for ${u.addr}: ${ir.error || 'unknown'}`);
-        }
+    setStatus(`step 2/7: initializing circle #${m.shard_index + 1} (${nextId})...`);
+    let childMeta = await viewCircle(nextId, 'get_meta', []).catch(() => null);
+    if (!childMeta || !childMeta.initialized) {
+      const initCall = await callCircle(nextId, 'init', [
+        m.title,
+        m.description,
+        (m.categories || ['General']).join('\n'),
+        state.activeCircle,
+        m.shard_index + 1,
+        Number(m.privacy_mode || 0),
+        m.gated ? 1 : 0,
+        m.salt || ''
+      ], '0', '10000', pin);
+      if (initCall.tx_hash) {
+        const ir = await waitReceipt(initCall.tx_hash);
+        if (!ir.success) throw new Error(`init failed: ${ir.error || 'unknown'}`);
+      }
+      childMeta = await waitInitReady(nextId);
+      if (Number(childMeta.user_count || 0) !== 1 || Number(childMeta.thread_count || 0) !== 0) {
+        throw new Error('aborting rollover: unexpected activity detected on fresh child circle');
       }
     }
+    if (!childMeta.initialized || childMeta.owner !== walletAddr || childMeta.prev_circle !== state.activeCircle) {
+      throw new Error(`aborting rollover: child owner/prev mismatch (owner=${childMeta.owner}, prev=${childMeta.prev_circle})`);
+    }
 
-    if (m.privacy_mode === 0) await uploadCircleUi(nextId, pin);
+    setStatus('step 3/7: locking child read-only during migration...');
+    const lockCall = await callCircle(nextId, 'set_policy', [
+      Number(m.reg_cooldown || 0), Number(m.post_cooldown || 0),
+      Number(m.min_rep_topic || 0), Number(m.min_rep_media || 0), Number(m.min_rep_vote || 0),
+      4, Number(m.max_media_kb || 60)
+    ], '0', '10000', pin);
+    if (lockCall.tx_hash) {
+      const lr = await waitReceipt(lockCall.tx_hash);
+      if (!lr.success) throw new Error(`read-only lock failed: ${lr.error || 'unknown'}`);
+    }
 
-    setStatus(`step 5/5: sealing parent circle to ${nextId}...`);
+    if (m.privacy_mode === 0 || m.privacy_mode === 2) {
+      setStatus('step 4/7: uploading onchain circle UI...');
+      await uploadCircleUi(nextId, pin, sealedOpts);
+    }
+
+    const migratePass = async (parentMeta, onlyChanged) => {
+      const totalUsers = Number(parentMeta.indexed_users || parentMeta.user_count || 0);
+      const pages = Math.max(1, Math.ceil(totalUsers / 50));
+      for (let page = 1; page <= pages; page++) {
+        const pd = await viewCircle(state.activeCircle, 'get_users', [page, 50]);
+        for (const u of (pd.users || [])) {
+          if (!CIRCLE_RE.test(u.addr || '')) continue;
+          const allowed = parentMeta.gated ? Boolean(await viewCircle(state.activeCircle, 'get_member', [u.addr])) : false;
+          const acc = await viewCircle(state.activeCircle, 'get_account', [u.addr]);
+          const rf = (Number(u.role || 0) & 3) | (u.banned ? 4 : 0) | (allowed ? 8 : 0);
+          const handle = acc?.exists ? (acc.handle || '') : (u.handle || '');
+          const packed = acc?.exists && acc.vault ? `${acc.main_addr || ''}\n${acc.proof_tx || ''}\n${acc.vault}` : '';
+          if (onlyChanged) {
+            const cu = await viewCircle(nextId, 'get_user', [u.addr]);
+            const cAllowed = parentMeta.gated ? Boolean(await viewCircle(nextId, 'get_member', [u.addr])) : false;
+            const cAcc = handle ? await viewCircle(nextId, 'get_account', [u.addr]) : null;
+            const same = Boolean(
+              cu?.exists &&
+              cu.role === (u.addr === walletAddr ? 2 : Number(u.role || 0)) &&
+              cu.banned === (u.addr === walletAddr ? false : Boolean(u.banned)) &&
+              cu.rep === Number(u.rep || 0) &&
+              cu.posts === Number(u.posts || 0) &&
+              cu.name === (u.name || '') &&
+              cu.bio === (u.bio || '') &&
+              (!parentMeta.gated || cAllowed === allowed) &&
+              (!handle || (cAcc?.exists && cAcc.handle === handle && (!acc?.vault || cAcc.vault === acc.vault)))
+            );
+            if (same) continue;
+          }
+          const imp = await callCircle(nextId, 'import_user', [
+            u.addr, rf, Number(u.rep || 0), Number(u.posts || 0),
+            u.name || '', u.bio || '', handle, packed
+          ], '0', '10000', pin);
+          if (imp.tx_hash) {
+            const ir = await waitReceipt(imp.tx_hash);
+            if (!ir.success) throw new Error(`import_user failed for ${u.addr}: ${ir.error || 'unknown'}`);
+          }
+        }
+      }
+    };
+
+    setStatus('step 5/7: migrating users, roles, bans, and vaults...');
+    await migratePass(m, false);
+
+    setStatus(`step 6/7: sealing parent circle to ${nextId} and reconciling final state...`);
     const seal = await callCircle(state.activeCircle, 'seal_next', [nextId], '0', '10000', pin);
     if (seal.tx_hash) {
       const sr = await waitReceipt(seal.tx_hash);
       if (!sr.success) throw new Error(`seal_next failed: ${sr.error || 'unknown'}`);
     }
+    const parentFrozen = await viewCircle(state.activeCircle, 'get_meta', []);
+    if (!parentFrozen.archived || parentFrozen.next_circle !== nextId) {
+      throw new Error('parent seal verification failed');
+    }
+    await migratePass(parentFrozen, true);
+
+    setStatus('step 7/7: restoring anti-spam policy and lifting read-only lock...');
+    const pFlags = (parentFrozen.media_enabled === false ? 1 : 0) | (parentFrozen.reg_paused ? 2 : 0) | (parentFrozen.read_only ? 4 : 0);
+    const polCall = await callCircle(nextId, 'set_policy', [
+      Number(parentFrozen.reg_cooldown || 0), Number(parentFrozen.post_cooldown || 0),
+      Number(parentFrozen.min_rep_topic || 0), Number(parentFrozen.min_rep_media || 0), Number(parentFrozen.min_rep_vote || 0),
+      pFlags, Number(parentFrozen.max_media_kb || 60)
+    ], '0', '10000', pin);
+    if (polCall.tx_hash) {
+      const pr = await waitReceipt(polCall.tx_hash);
+      if (!pr.success) throw new Error(`set_policy failed: ${pr.error || 'unknown'}`);
+    }
+    const polCheck = await viewCircle(nextId, 'get_meta', []);
+    if (polCheck.read_only !== parentFrozen.read_only || Number(polCheck.indexed_users || 0) < Number(parentFrozen.indexed_users || 0)) {
+      throw new Error('final child policy/user verification failed');
+    }
+    if ($('rollover-next')) $('rollover-next').value = '';
     await openForum(state.rootCircle);
     setStatus(`rolled over cleanly to ${nextId}`);
   } catch (err) {
