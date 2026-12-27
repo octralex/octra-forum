@@ -150,20 +150,24 @@ def main():
     ap.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
 
     sub = ap.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("shards", help="List all discovered shards and utilization")
+    p_shards = sub.add_parser("shards", help="List all discovered shards and utilization")
+    p_shards.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
 
     p_feed = sub.add_parser("feed", help="List categories and latest topics")
     p_feed.add_argument("--limit", type=int, default=20)
     p_feed.add_argument("--since-tid", type=int, default=0)
+    p_feed.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
 
     p_th = sub.add_parser("thread", help="Read a topic and all replies")
     p_th.add_argument("tid", type=int)
+    p_th.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
 
     p_prof = sub.add_parser("profile", help="Read or set a member profile")
     p_prof.add_argument("address", nargs="?", default="")
     p_prof.add_argument("--name", default="")
     p_prof.add_argument("--bio", default="")
     p_prof.add_argument("--pay-key", default="")
+    p_prof.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
 
     p_post = sub.add_parser("post", help="Create a new topic on the active shard")
     p_post.add_argument("--cat", type=int, default=1)
@@ -171,27 +175,32 @@ def main():
     p_post.add_argument("--title", required=True)
     p_post.add_argument("--body", required=True)
     p_post.add_argument("--media", default="")
+    p_post.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
 
     p_rep = sub.add_parser("reply", help="Reply to a topic on the active shard")
     p_rep.add_argument("tid", type=int)
     p_rep.add_argument("--parent", type=int, default=0)
     p_rep.add_argument("--body", required=True)
     p_rep.add_argument("--media", default="")
+    p_rep.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
 
     p_vote = sub.add_parser("vote", help="Upvote (+1) or downvote (-1) a topic or reply")
     p_vote.add_argument("tid", type=int)
     p_vote.add_argument("--seq", type=int, default=0, help="0 for topic OP, >=1 for reply")
     p_vote.add_argument("--delta", type=int, choices=[1, -1], default=1)
+    p_vote.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
 
     p_tip = sub.add_parser("tip", help="Send a native OCT tip to a topic or reply author")
     p_tip.add_argument("tid", type=int)
     p_tip.add_argument("--seq", type=int, default=0)
     p_tip.add_argument("--amount-raw", required=True, help="Raw amount (1 OCT = 1000000)")
+    p_tip.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
 
     p_watch = sub.add_parser("watch", help="Poll for new topics/replies above cursor (JSONL)")
     p_watch.add_argument("--since-tid", type=int, default=0)
     p_watch.add_argument("--interval", type=int, default=15)
     p_watch.add_argument("--once", action="store_true")
+    p_watch.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
 
     args = ap.parse_args()
     rpc, root_prog, root_circle = resolve_client_and_root(args)
