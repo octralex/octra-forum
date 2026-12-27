@@ -207,10 +207,19 @@ export class Signer {
     if (!txHash) return { ok: false, stage: 'submit', result: sub.result, elapsed_ms: Date.now() - t0 };
 
     let last = {};
-    for (let i = 0; i < 30; i++) {
+    let rcpt = null;
+    for (let i = 0; i < 45; i++) {
       await sleep(3000);
       last = (await this.rpc.call('octra_transaction', [txHash])).result || {};
       if (last.status && last.status !== 'pending') break;
+      if (opType === 'circle_call' && i >= 2) {
+        const r = (await this.rpc.call('contract_receipt', [txHash])).result;
+        if (r && typeof r === 'object' && 'success' in r) {
+          rcpt = r;
+          last = { status: 'confirmed', epoch: r.epoch };
+          break;
+        }
+      }
     }
     const out = {
       ok: last.status === 'confirmed',
@@ -224,7 +233,7 @@ export class Signer {
       elapsed_ms: Date.now() - t0
     };
     if (opType === 'circle_call' && out.ok) {
-      const rcpt = (await this.rpc.call('contract_receipt', [txHash])).result;
+      rcpt = rcpt || (await this.rpc.call('contract_receipt', [txHash])).result;
       if (rcpt && typeof rcpt === 'object') {
         out.receipt_success = rcpt.success;
         out.receipt_return = rcpt.return_value;
