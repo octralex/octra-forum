@@ -3,6 +3,10 @@
   const CIRCLE_RE = /^oct[1-9A-HJ-NP-Za-km-z]{44}$/;
   const ROLE = ['Member', 'Moderator', 'Admin'];
   const FLAG_ST = ['Open', 'Resolved', 'Dismissed'];
+  const B58 = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+  const PKCS8_PREFIX = Uint8Array.from([0x30,0x2e,0x02,0x01,0x00,0x30,0x05,0x06,0x03,0x2b,0x65,0x70,0x04,0x22,0x04,0x20]);
+  const PAD_BYTES = { '4k': 4096, '16k': 16384, '32k': 32768, '128k': 131072 };
+  const STORAGE_KEY = 'octra_forum_wallet_v1';
   const $ = (id) => document.getElementById(id);
 
   const st = {
@@ -14,7 +18,22 @@
     shardIdx: 1,
     active: null,
     assetCache: new Map(),
-    viewCache: new Map()
+    viewCache: new Map(),
+    balCache: new Map(),
+    e2eKey: null,
+    e2eCircle: '',
+    userRole: 0,
+    replyParent: 0,
+    wallet: {
+      mode: 'none',
+      webcliUrl: 'http://127.0.0.1:8420',
+      address: '',
+      mainAddress: '',
+      privB64: '',
+      pubB64: '',
+      cryptoKey: null,
+      persist: false
+    }
   };
 
   const esc = (s) => String(s ?? '')
@@ -22,16 +41,226 @@
     .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 
   const shortAddr = (a) => a && a.length > 16 ? `${a.slice(0, 9)}...${a.slice(-5)}` : (a || '');
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
-  function fmtUnit(raw) {
+  function bytesToB64(bytes) {
+    let bin = '';
+    for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+    return btoa(bin);
+  }
+
+  function b64ToBytes(b64) {
+    return Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+  }
+
+  function b58Encode(bytes) {
+    let hex = '';
+    for (const b of bytes) hex += b.toString(16).padStart(2, '0');
+    let n = BigInt('0x' + (hex || '0'));
+    const out = [];
+    while (n > 0n) { out.push(B58[Number(n % 58n)]); n /= 58n; }
+    for (const b of bytes) { if (b === 0) out.push(B58[0]); else break; }
+    return out.reverse().join('');
+  }
+
+  function randHex(len) {
+    const b = crypto.getRandomValues(new Uint8Array(len));
+    return Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
+  }
+
+  async function sha256(bytes) {
+    return new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+  }
+
+  async function h256(tag, parts) {
+    const enc = new TextEncoder();
+    const chunks = [enc.encode(tag), new Uint8Array([0])];
+    for (const p of parts) {
+      const buf = p instanceof Uint8Array ? p : enc.encode(p);
+      const len = new Uint8Array(4);
+      new DataView(len.buffer).setUint32(0, buf.length, false);
+      chunks.push(len, buf);
+    }
+    const total = chunks.reduce((a, c) => a + c.length, 0);
+    const merged = new Uint8Array(total);
+    let off = 0;
+    for (const c of chunks) { merged.set(c, off); off += c.length; }
+    return sha256(merged);
+  }
+
+  async function deriveCircleId(deployer, nonce, deployBody) {
+    const ph = Array.from(await h256('octra:circle_deploy_payload:v1', [deployBody]), (b) => b.toString(16).padStart(2, '0')).join('');
+    const nb = new Uint8Array(8);
+    new DataView(nb.buffer).setBigUint64(0, BigInt(nonce), false);
+    const seed = await h256('octra:circle_deploy_id:v1', [deployer, nb, ph]);
+    let b58 = b58Encode(seed) || '1'.repeat(44);
+    while (b58.length < 44) b58 += b58;
+    return 'oct' + b58.slice(0, 44);
+  }
+
+  async function deriveAddressFromPub(pub32) {
+    const h = await sha256(pub32);
+    return 'oct' + b58Encode(h).padStart(44, '1');
+  }
+
+  async function importEd25519Key(privB64) {
+    const raw = b64ToBytes(privB64);
+    if (raw.length !== 32) throw new Error('private_key must be 32 raw bytes base64');
+    const der = new Uint8Array(PKCS8_PREFIX.length + 32);
+    der.set(PKCS8_PREFIX, 0);
+    der.set(raw, PKCS8_PREFIX.length);
+    return crypto.subtle.importKey('pkcs8', der, 'Ed25519', true, ['sign']);
+  }
+
+  async function generateBrowserKey() {
+    if (!crypto?.subtle) throw new Error('WebCrypto unavailable');
+    const kp = await crypto.subtle.generateKey('Ed25519', true, ['sign', 'verify']);
+    const pkcs8 = new Uint8Array(await crypto.subtle.exportKey('pkcs8', kp.privateKey));
+    const pubRaw = new Uint8Array(await crypto.subtle.exportKey('raw', kp.publicKey));
+    const privRaw = pkcs8.subarray(pkcs8.length - 32);
+    const address = await deriveAddressFromPub(pubRaw);
+    return {
+      address,
+      privB64: bytesToB64(privRaw),
+      pubB64: bytesToB64(pubRaw),
+      cryptoKey: kp.privateKey
+    };
+  }
+
+  async function deriveE2eKey(passphrase, salt) {
+    const enc = new TextEncoder();
+    const mat = await crypto.subtle.importKey('raw', enc.encode(passphrase), 'PBKDF2', false, ['deriveKey']);
+    return crypto.subtle.deriveKey(
+      { name: 'PBKDF2', salt: enc.encode(`octra:forum:e2e:v1:${salt}`), iterations: 120000, hash: 'SHA-256' },
+      mat, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']
+    );
+  }
+
+  async function e2eEncrypt(text) {
+    if (!st.e2eKey || !text) return text;
+    const nonce = crypto.getRandomValues(new Uint8Array(12));
+    const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv: nonce }, st.e2eKey, new TextEncoder().encode(text)));
+    const out = new Uint8Array(12 + ct.length);
+    out.set(nonce, 0);
+    out.set(ct, 12);
+    return 'E2E1:' + bytesToB64(out);
+  }
+
+  async function e2eDecrypt(val) {
+    if (typeof val !== 'string' || !val.startsWith('E2E1:')) return val;
+    if (!st.e2eKey) return '[encrypted - enter passphrase above]';
+    try {
+      const raw = b64ToBytes(val.slice(5));
+      const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: raw.subarray(0, 12) }, st.e2eKey, raw.subarray(12));
+      return new TextDecoder().decode(plain);
+    } catch (_) {
+      return '[encrypted - wrong passphrase]';
+    }
+  }
+
+  async function encryptSealedBytes(circleId, keyId, passphrase, plainBytes, paddingClass) {
+    const enc = new TextEncoder();
+    const mat = await crypto.subtle.importKey('raw', enc.encode(passphrase), 'PBKDF2', false, ['deriveKey']);
+    const aesKey = await crypto.subtle.deriveKey(
+      { name: 'PBKDF2', salt: enc.encode(`octra:circle:sealed_read:v1:${circleId}:${keyId}`), iterations: 120000, hash: 'SHA-256' },
+      mat, { name: 'AES-GCM', length: 256 }, false, ['encrypt']
+    );
+    const bare = new Uint8Array(4 + plainBytes.length);
+    new DataView(bare.buffer).setUint32(0, plainBytes.length, false);
+    bare.set(plainBytes, 4);
+    const target = PAD_BYTES[paddingClass] || 0;
+    let frame = bare;
+    if (target) {
+      const aligned = Math.ceil(bare.length / target) * target;
+      if (aligned > bare.length) {
+        const pad = crypto.getRandomValues(new Uint8Array(aligned - bare.length));
+        frame = new Uint8Array(aligned);
+        frame.set(bare, 0);
+        frame.set(pad, bare.length);
+      }
+    }
+    const nonce = crypto.getRandomValues(new Uint8Array(12));
+    const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv: nonce }, aesKey, frame));
+    const magic = enc.encode('OCRS1');
+    const env = new Uint8Array(magic.length + nonce.length + ct.length);
+    env.set(magic, 0); env.set(nonce, magic.length); env.set(ct, magic.length + nonce.length);
+    const dSalt = JSON.stringify(['octra:circle:sealed_digest', circleId, keyId]).replace(/\u007f/g, '\\u007f');
+    const hmacKey = await crypto.subtle.deriveKey(
+      { name: 'PBKDF2', salt: enc.encode(dSalt), iterations: 120000, hash: 'SHA-256' },
+      mat, { name: 'HMAC', hash: 'SHA-256', length: 256 }, false, ['sign']
+    );
+    const dig = new Uint8Array(await crypto.subtle.sign('HMAC', hmacKey, plainBytes));
+    const hex = Array.from(dig, (b) => b.toString(16).padStart(2, '0')).join('');
+    return { ciphertext_b64: bytesToB64(env), plaintext_hash: hex };
+  }
+
+  function assetOu(b64Len) {
+    const raw = Math.ceil(b64Len / 4) * 3;
+    for (const [lim, ou] of [[4096, 5000], [16384, 10000], [32768, 20000], [131072, 40000], [524288, 80000]]) {
+      if (raw <= lim) return ou;
+    }
+    return 160000;
+  }
+
+  function parseOctRaw(val) {
+    const s = String(val || '').trim();
+    if (!/^\d+(\.\d+)?$/.test(s)) return null;
+    const [w, f = ''] = s.split('.');
+    return (BigInt(w || '0') * 1000000n + BigInt(f.padEnd(6, '0').slice(0, 6))).toString();
+  }
+
+  function fmtUnit(raw, compact = false) {
     const dec = Number(st.cfg?.unit_decimals ?? 6);
     const unit = st.cfg?.unit || 'OCT';
     const v = BigInt(raw || 0);
     if (v === 0n) return `0 ${unit}`;
     const s = v.toString().padStart(dec + 1, '0');
     const whole = s.slice(0, -dec);
-    const frac = s.slice(-dec).replace(/0+$/, '');
+    let frac = s.slice(-dec).replace(/0+$/, '');
+    if (compact && frac.length > 2) frac = frac.slice(0, 2).replace(/0+$/, '');
     return `${frac ? `${whole}.${frac}` : whole} ${unit}`;
+  }
+
+  function effectiveAddr() {
+    if (st.wallet.mode === 'local') return st.wallet.mainAddress || st.wallet.address;
+    if (st.wallet.mode === 'webcli') return st.wallet.address;
+    return '';
+  }
+
+  function saveWalletState() {
+    try {
+      const payload = {
+        mode: st.wallet.mode,
+        webcliUrl: st.wallet.webcliUrl,
+        address: st.wallet.address,
+        persist: st.wallet.persist
+      };
+      if (st.wallet.mode === 'local' && st.wallet.persist) {
+        payload.privB64 = st.wallet.privB64;
+        payload.pubB64 = st.wallet.pubB64;
+      }
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+    } catch (_) {}
+  }
+
+  async function restoreWalletState() {
+    st.wallet.webcliUrl = st.cfg.default_webcli_url || 'http://127.0.0.1:8420';
+    try {
+      const raw = JSON.parse(localStorage.getItem(STORAGE_KEY) || 'null');
+      if (!raw) return;
+      if (raw.webcliUrl) st.wallet.webcliUrl = raw.webcliUrl;
+      if (raw.mode === 'webcli' && CIRCLE_RE.test(raw.address || '')) {
+        st.wallet.mode = 'webcli';
+        st.wallet.address = raw.address;
+      } else if (raw.mode === 'local' && raw.privB64 && raw.pubB64 && CIRCLE_RE.test(raw.address || '')) {
+        st.wallet.cryptoKey = await importEd25519Key(raw.privB64);
+        st.wallet.mode = 'local';
+        st.wallet.address = raw.address;
+        st.wallet.privB64 = raw.privB64;
+        st.wallet.pubB64 = raw.pubB64;
+        st.wallet.persist = true;
+      }
+    } catch (_) {}
   }
 
   function qs(extra = {}) {
@@ -70,17 +299,218 @@
     throw lastErr || new Error('rpc unavailable');
   }
 
-  async function view(circle, method, params = []) {
+  async function view(circle, method, params = [], fresh = false) {
     const key = `${circle}:${method}:${JSON.stringify(params)}`;
     const now = Date.now();
     const hit = st.viewCache.get(key);
     const ttl = Number(st.cfg?.cache_ttl_ms || 15000);
-    if (hit && now - hit.ts < ttl) return hit.val;
+    if (!fresh && hit && now - hit.ts < ttl) return hit.val;
     const r = await rpcCall('circle_view', [circle, method, params]);
     const raw = r && typeof r === 'object' && 'result' in r ? r.result : r;
     const val = typeof raw === 'string' ? JSON.parse(raw) : raw;
     st.viewCache.set(key, { ts: now, val });
     return val;
+  }
+
+  async function fetchBalance(addr, fresh = false) {
+    if (!CIRCLE_RE.test(addr || '')) return null;
+    const now = Date.now();
+    const hit = st.balCache.get(addr);
+    if (!fresh && hit && now - hit.ts < 30000) return hit.val;
+    try {
+      const r = await rpcCall('octra_balance', [addr]);
+      const val = {
+        raw: BigInt(r?.balance_raw || 0),
+        nonce: Math.max(Number(r?.nonce || 0), Number(r?.pending_nonce || 0))
+      };
+      st.balCache.set(addr, { ts: now, val });
+      return val;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  async function hydrateBalances(rootEl) {
+    const nodes = Array.from(rootEl.querySelectorAll('[data-bal]'));
+    const addrs = [...new Set(nodes.map((n) => n.getAttribute('data-bal')).filter((a) => CIRCLE_RE.test(a)))];
+    await Promise.all(addrs.map(async (addr) => {
+      const b = await fetchBalance(addr);
+      if (!b) return;
+      const txt = fmtUnit(b.raw, true);
+      for (const el of nodes) {
+        if (el.getAttribute('data-bal') === addr) {
+          el.textContent = el.hasAttribute('data-bal-prefix') ? `${el.getAttribute('data-bal-prefix')}${txt}` : txt;
+          el.classList.remove('hidden');
+        }
+      }
+    }));
+  }
+
+  async function refreshIdentityContext() {
+    st.wallet.mainAddress = '';
+    st.userRole = 0;
+    if (st.wallet.mode === 'local' && st.active && CIRCLE_RE.test(st.wallet.address)) {
+      try {
+        const d = await view(st.active.circle, 'get_delegate', [st.wallet.address], true);
+        if (d && CIRCLE_RE.test(d.main || '')) st.wallet.mainAddress = d.main;
+      } catch (_) {}
+    }
+    const eff = effectiveAddr();
+    if (eff && st.active) {
+      try {
+        const u = await view(st.active.circle, 'get_user', [eff], true);
+        st.userRole = u?.role || 0;
+      } catch (_) {}
+    }
+    updateWalletButton();
+  }
+
+  async function updateWalletButton() {
+    const btn = $('wallet-btn');
+    const eff = effectiveAddr();
+    if (!eff) {
+      btn.textContent = 'Connect Wallet';
+      btn.classList.remove('connected');
+      return;
+    }
+    btn.classList.add('connected');
+    const tag = st.wallet.mode === 'webcli' ? 'webcli' : (st.wallet.mainAddress ? 'linked' : 'key');
+    const b = await fetchBalance(eff);
+    const balStr = b ? ` | ${fmtUnit(b.raw, true)}` : '';
+    btn.textContent = `${shortAddr(eff)}${balStr} [${tag}]`;
+  }
+
+  function flashBanner(id, text, kind = '') {
+    const el = $(id);
+    if (!text) { el.className = 'banner hidden'; el.textContent = ''; return; }
+    el.className = `banner${kind ? ` ${kind}` : ''}`;
+    el.textContent = text;
+  }
+
+  function webcliPopup(action, payload = {}) {
+    const base = (st.wallet.webcliUrl || 'http://127.0.0.1:8420').replace(/\/+$/, '');
+    let webcliOrigin;
+    try { webcliOrigin = new URL(base).origin; } catch (_) { return Promise.reject(new Error('invalid webcli url')); }
+    const id = randHex(8);
+    const url = `${base}/sign.html#${encodeURIComponent(location.origin)}`;
+    const pop = window.open(url, 'octra_webcli_sign', 'width=480,height=660');
+    if (!pop) return Promise.reject(new Error('popup blocked by browser - allow popups for this site'));
+
+    return new Promise((resolve, reject) => {
+      let ready = false;
+      let done = false;
+      const cleanup = () => {
+        done = true;
+        window.removeEventListener('message', onMsg);
+        clearInterval(closeWatch);
+        clearTimeout(readyTimer);
+      };
+      const onMsg = (e) => {
+        if (e.origin !== webcliOrigin || e.source !== pop || !e.data) return;
+        if (e.data.type === 'octra.webcli.ready' && !ready) {
+          ready = true;
+          clearTimeout(readyTimer);
+          pop.postMessage({ type: 'octra.webcli.req', id, action, payload }, webcliOrigin);
+        } else if (e.data.type === 'octra.webcli.reply' && (!e.data.id || e.data.id === id)) {
+          cleanup();
+          if (e.data.ok) resolve(e.data);
+          else reject(new Error(e.data.error || 'webcli rejected request'));
+        }
+      };
+      const readyTimer = setTimeout(() => {
+        if (!ready && !done) {
+          cleanup();
+          try { pop.close(); } catch (_) {}
+          reject(new Error(`could not reach ${base}/sign.html - copy webcli/sign.html into webcli/static/ or use the Delegated Browser Key tab`));
+        }
+      }, 6000);
+      const closeWatch = setInterval(() => {
+        if (pop.closed && !done) {
+          cleanup();
+          reject(new Error('webcli popup closed'));
+        }
+      }, 400);
+      window.addEventListener('message', onMsg);
+    });
+  }
+
+  function canonicalTx(tx) {
+    let s = `{"from":${JSON.stringify(tx.from)},"to_":${JSON.stringify(tx.to_)},"amount":${JSON.stringify(tx.amount)},"nonce":${tx.nonce},"ou":${JSON.stringify(tx.ou)},"timestamp":${tx.timestamp},"op_type":${JSON.stringify(tx.op_type || 'standard')}`;
+    if (tx.encrypted_data) s += `,"encrypted_data":${JSON.stringify(tx.encrypted_data)}`;
+    if (tx.message) s += `,"message":${JSON.stringify(tx.message)}`;
+    return s + '}';
+  }
+
+  async function waitTxConfirmed(txHash, opType = 'circle_call') {
+    for (let i = 0; i < 40; i++) {
+      await wait(2800);
+      const tx = await rpcCall('octra_transaction', [txHash]).catch(() => null);
+      if (tx && tx.status && tx.status !== 'pending') {
+        if (tx.status !== 'confirmed') throw new Error(tx.error || `tx ${tx.status}`);
+        if (opType === 'circle_call') {
+          const rcpt = await rpcCall('contract_receipt', [txHash]).catch(() => null);
+          if (rcpt && rcpt.success === false) throw new Error(rcpt.error || 'program execution failed');
+        }
+        return tx;
+      }
+      if (opType === 'circle_call' && i >= 2) {
+        const rcpt = await rpcCall('contract_receipt', [txHash]).catch(() => null);
+        if (rcpt && typeof rcpt === 'object' && 'success' in rcpt) {
+          if (rcpt.success === false) throw new Error(rcpt.error || 'program execution failed');
+          return { status: 'confirmed', epoch: rcpt.epoch };
+        }
+      }
+    }
+    throw new Error(`submitted (${txHash.slice(0, 12)}...), still pending confirmation`);
+  }
+
+  async function submitLocalTx(to, amountRaw, ou, opType, encryptedData = null, message = null, nonceOverride = null) {
+    if (!st.wallet.cryptoKey || !st.wallet.address) throw new Error('no local signing key loaded');
+    const bal = await fetchBalance(st.wallet.address, true);
+    const nonce = nonceOverride ?? ((bal?.nonce || 0) + 1);
+    const tx = {
+      from: st.wallet.address,
+      to_: to,
+      amount: String(amountRaw),
+      nonce,
+      ou: String(ou),
+      timestamp: Date.now() / 1000,
+      op_type: opType
+    };
+    if (encryptedData) tx.encrypted_data = encryptedData;
+    if (message) tx.message = message;
+    const sigBuf = new Uint8Array(await crypto.subtle.sign('Ed25519', st.wallet.cryptoKey, new TextEncoder().encode(canonicalTx(tx))));
+    const env = { ...tx, signature: bytesToB64(sigBuf), public_key: st.wallet.pubB64 };
+    const sub = await rpcCall('octra_submit', [env]);
+    const txHash = sub?.tx_hash || sub?.hash;
+    if (!txHash) throw new Error('submit failed');
+    return txHash;
+  }
+
+  async function executeCircleCall(method, params, amountRaw = '0', ou = '10000', targetCircle = null) {
+    const cid = targetCircle || st.active?.circle;
+    if (!cid) throw new Error('no active circle');
+    if (st.wallet.mode === 'none') {
+      openWalletModal();
+      throw new Error('connect a wallet first');
+    }
+    flashBanner('tx-banner', `Signing ${method}...`);
+    let txHash = '';
+    if (st.wallet.mode === 'webcli') {
+      const r = await webcliPopup('circle_call', { circle_id: cid, method, params, amount_raw: String(amountRaw), ou: String(ou) });
+      txHash = r.tx_hash || '';
+    } else {
+      txHash = await submitLocalTx(cid, amountRaw, ou, 'circle_call', method, JSON.stringify(params));
+    }
+    flashBanner('tx-banner', `${method} submitted (${txHash ? txHash.slice(0, 12) : 'ok'}...), confirming on-chain...`);
+    if (txHash) await waitTxConfirmed(txHash, 'circle_call');
+    st.viewCache.clear();
+    st.balCache.clear();
+    await walkShards();
+    await refreshIdentityContext();
+    flashBanner('tx-banner', `${method} confirmed on-chain.`, 'ok');
+    setTimeout(() => flashBanner('tx-banner', ''), 5000);
+    await render();
   }
 
   async function fetchAssetUrl(circle, mediaPath) {
@@ -98,7 +528,7 @@
       const a = await rpcCall('circle_asset', [cid, p]);
       const b64 = a?.body_b64 || a?.data_b64 || a?.content_b64;
       if (!b64) return '';
-      const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+      const bytes = b64ToBytes(b64);
       const ct = /^image\/(svg\+xml|png|jpeg|webp|gif)$/i.test(a.content_type || '') ? a.content_type : 'application/octet-stream';
       const url = URL.createObjectURL(new Blob([bytes], { type: ct }));
       st.assetCache.set(key, url);
@@ -113,10 +543,7 @@
     await Promise.all(Array.from(slots).map(async (el) => {
       const path = el.getAttribute('data-media');
       const url = await fetchAssetUrl(circle, path);
-      if (!url) {
-        el.textContent = `[media unavailable: ${path}]`;
-        return;
-      }
+      if (!url) { el.textContent = `[media unavailable: ${path}]`; return; }
       const img = document.createElement('img');
       img.className = 'post-media';
       img.src = url;
@@ -148,29 +575,51 @@
     if (t.page_bg) root.setProperty('--page-bg', t.page_bg);
   }
 
-  function flashBanner(id, text) {
-    const el = $(id);
-    if (!text) { el.classList.add('hidden'); el.textContent = ''; return; }
-    el.textContent = text;
-    el.classList.remove('hidden');
-  }
-
   function parseRoute() {
     let p = location.pathname || '/';
     const sp = new URLSearchParams(location.search);
     const page = Math.max(1, Number(sp.get('page') || 1) || 1);
     let shardIdx = st.shards.length ? st.shards[st.shards.length - 1].index : 1;
     const sm = p.match(/^\/s\/(\d+)(\/.*)?$/);
-    if (sm) {
-      shardIdx = Number(sm[1]);
-      p = sm[2] || '/';
-    }
+    if (sm) { shardIdx = Number(sm[1]); p = sm[2] || '/'; }
     const tip = st.shards[st.shards.length - 1];
     const active = st.shards.find((s) => s.index === shardIdx) || tip;
     st.active = active;
     st.shardIdx = active.index;
     const prefix = active.index === tip.index ? '' : `/s/${active.index}`;
     return { p, sp, page, active, tip, prefix };
+  }
+
+  function renderE2eBanner(route) {
+    const m = route.active.meta;
+    const el = $('e2e-banner');
+    if (m.privacy_mode !== 1) {
+      el.className = 'banner hidden';
+      el.replaceChildren();
+      return;
+    }
+    if (st.e2eCircle !== route.active.circle) {
+      st.e2eKey = null;
+      st.e2eCircle = route.active.circle;
+    }
+    el.className = st.e2eKey ? 'banner ok' : 'banner';
+    el.innerHTML = st.e2eKey
+      ? `<span>Passphrase-encrypted private forum unlocked in memory.</span><button type="button" id="e2e-lock-btn" class="btn btn-sm">Lock</button>`
+      : `<span>This is a passphrase-encrypted private forum. Enter the shared passphrase to read and post (stays in memory only).</span>
+         <span class="form-row"><input id="e2e-pass-in" class="input input-inline" type="password" placeholder="shared passphrase"><button type="button" id="e2e-unlock-btn" class="btn btn-primary btn-sm">Unlock</button></span>`;
+    const uBtn = $('e2e-unlock-btn');
+    if (uBtn) {
+      const unlock = async () => {
+        const pw = $('e2e-pass-in').value;
+        if (!pw || !m.salt) return;
+        st.e2eKey = await deriveE2eKey(pw, m.salt);
+        render();
+      };
+      uBtn.onclick = unlock;
+      $('e2e-pass-in').onkeydown = (e) => { if (e.key === 'Enter') unlock(); };
+    }
+    const lBtn = $('e2e-lock-btn');
+    if (lBtn) lBtn.onclick = () => { st.e2eKey = null; render(); };
   }
 
   function renderChrome(route) {
@@ -185,7 +634,8 @@
     const links = [
       ['Index', routeHref(`${route.prefix}/`), route.p === '/'],
       ['Shards', routeHref('/shards'), route.p === '/shards'],
-      ['Moderation', routeHref(`${route.prefix}/mod`), route.p === '/mod']
+      ['Moderation', routeHref(`${route.prefix}/mod`), route.p === '/mod'],
+      ['Launch Forum', routeHref('/launch'), route.p === '/launch']
     ];
     let navHtml = '<div class="nav-links">';
     for (const [label, href, act] of links) {
@@ -209,20 +659,22 @@
     if (picker) {
       picker.onchange = () => {
         const idx = Number(picker.value);
-        const dest = idx === route.tip.index ? routeHref('/') : routeHref(`/s/${idx}/`);
-        navTo(dest);
+        navTo(idx === route.tip.index ? routeHref('/') : routeHref(`/s/${idx}/`));
       };
     }
 
     const totalThreads = st.shards.reduce((a, s) => a + (s.meta.thread_count || 0), 0);
     const totalPosts = st.shards.reduce((a, s) => a + (s.meta.post_count || 0), 0);
+    const modeBadge = m.privacy_mode === 1 ? ' | Private E2E' : (m.privacy_mode === 2 ? ' | Sealed' : '');
     $('stats-strip').innerHTML =
-      `<span>Shard #${route.active.index}/${st.shards.length} | ${totalThreads} threads | ${totalPosts} replies | ${m.user_count || 0} users | epoch ${m.epoch || 0}</span>` +
+      `<span>Shard #${route.active.index}/${st.shards.length} | ${totalThreads} threads | ${totalPosts} replies | ${m.user_count || 0} users | epoch ${m.epoch || 0}${modeBadge}</span>` +
       `<span class="mono">${esc(st.cfg.network || 'octra')} | ${esc(shortAddr(route.active.circle))}</span>`;
 
-    const disc = st.cfg.disclaimer || 'Open-source read-only mirror provided as is with no warranty or operator liability.';
-    const src = st.cfg.source_url ? ` <a href="${esc(st.cfg.source_url)}" target="_blank" rel="noopener noreferrer">Source</a>` : '';
+    const disc = st.cfg.disclaimer || 'Open-source client and mirror provided as is with no warranty or operator liability.';
+    const src = st.cfg.source_url ? `<a href="${esc(st.cfg.source_url)}" target="_blank" rel="noopener noreferrer">Source</a>` : '';
     $('mirror-notice').innerHTML = `<span>${esc(disc)}</span><span>${src} | <a href="/llms.txt">llms.txt</a> | <a href="/agent.json">agent.json</a></span>`;
+
+    renderE2eBanner(route);
 
     if (m.archived && m.next_circle) {
       flashBanner('shard-banner', `Viewing archived shard #${route.active.index}. New posts go to active shard #${route.tip.index} (${route.tip.circle}).`);
@@ -231,32 +683,35 @@
     }
 
     $('forum-footer').innerHTML =
-      `Stateless static mirror reading <span class="mono">${esc(route.active.circle)}</span> directly via JSON-RPC` +
+      `Stateless Octra-native web app talking directly to <span class="mono">${esc(route.active.circle)}</span> via JSON-RPC` +
       (st.cfg.source_url ? ` | <a href="${esc(st.cfg.source_url)}" target="_blank" rel="noopener noreferrer">MIT Open Source</a>` : '');
   }
 
-  function renderThreadRows(threads, cats, prefix) {
+  async function renderThreadRows(threads, cats, prefix) {
     if (!threads.length) return '<tr><td colspan="5" class="muted">No threads found.</td></tr>';
-    return threads.map((t) => {
+    const rows = [];
+    for (const t of threads) {
+      const decTitle = t.hidden ? '[hidden]' : await e2eDecrypt(t.title);
       const badges = [
         t.pinned ? '<span class="badge ok">PIN</span>' : '',
         t.locked ? '<span class="badge arch">LOCKED</span>' : '',
         t.hidden ? '<span class="badge err">HIDDEN</span>' : '',
         t.media ? '<span class="badge img">IMG</span>' : '',
-        t.tips > 0 ? `<span class="badge tip">${esc(fmtUnit(t.tips))}</span>` : ''
+        t.tips > 0 ? `<span class="badge tip">${esc(fmtUnit(t.tips, true))}</span>` : ''
       ].join('');
       const author = t.author_name ? esc(t.author_name) : `<span class="mono">${esc(shortAddr(t.author))}</span>`;
-      return `<tr>
+      rows.push(`<tr>
         <td class="num muted">#${t.tid}</td>
         <td>
-          <div class="topic-title"><a href="${esc(routeHref(`${prefix}/t/${t.tid}`))}">${esc(t.hidden ? '[hidden]' : t.title)}</a>${badges}</div>
-          <div class="topic-sub">${esc(cats[t.cat] || 'General')} | by <a href="${esc(routeHref(`/u/${t.author}`))}">${author}</a></div>
+          <div class="topic-title"><a href="${esc(routeHref(`${prefix}/t/${t.tid}`))}">${esc(decTitle)}</a>${badges}</div>
+          <div class="topic-sub">${esc(cats[t.cat] || 'General')} | by <a href="${esc(routeHref(`/u/${t.author}`))}">${author}</a> <span class="badge bal hidden" data-bal="${esc(t.author)}"></span></div>
         </td>
         <td class="num">${t.replies}</td>
         <td class="num">${t.score}</td>
         <td class="num muted">${t.created}</td>
-      </tr>`;
-    }).join('');
+      </tr>`);
+    }
+    return rows.join('');
   }
 
   async function renderFeed(route, cat = -1) {
@@ -266,11 +721,35 @@
     const heading = cat < 0 ? 'Latest Topics' : (cats[cat] || `Category #${cat}`);
     const totalPages = Math.max(1, Math.ceil((data.total || 0) / 20));
     const base = cat < 0 ? `${route.prefix}/` : `${route.prefix}/c/${cat}`;
+    const eff = effectiveAddr();
+    const canPost = !route.active.meta.archived;
+    const rowsHtml = await renderThreadRows(data.threads, cats, route.prefix);
+    const catOpts = cats.map((c, i) => `<option value="${i}"${cat === i ? ' selected' : ''}>${esc(c)}</option>`).join('');
+
     app.innerHTML = `
-      <div class="cat-bar"><span>${esc(heading)}</span><span>${data.total} topics</span></div>
+      <div class="cat-bar">
+        <span>${esc(heading)} (${data.total})</span>
+        <div class="cat-bar-right">
+          ${eff ? `<a class="btn btn-sm" href="${esc(routeHref(`/u/${eff}`))}">My Profile</a>` : ''}
+          ${canPost ? `<button type="button" id="toggle-compose" class="btn btn-accent btn-sm">+ New Topic</button>` : ''}
+        </div>
+      </div>
+      <div id="compose-panel" class="box form-grid" hidden>
+        <div class="form-row">
+          <select id="nt-cat" class="input input-inline">${catOpts}</select>
+          <input id="nt-title" class="input" style="flex:1" type="text" maxlength="140" placeholder="Topic title">
+        </div>
+        <textarea id="nt-body" class="input" rows="5" maxlength="4096" placeholder="Write your post (plain text or markdown, no raw HTML tags)..."></textarea>
+        <input id="nt-media" class="input" type="text" maxlength="256" placeholder="Optional on-chain media path (/media/image.svg or oct://.../media/...)">
+        <div class="form-row">
+          <button type="button" id="nt-submit" class="btn btn-primary">Publish Topic</button>
+          <button type="button" id="nt-cancel" class="btn">Cancel</button>
+          <span class="muted">${eff ? `Posting as ${shortAddr(eff)}` : 'Connect wallet to publish'}</span>
+        </div>
+      </div>
       <table class="board">
         <thead><tr><th class="num">ID</th><th>Topic</th><th class="num">Replies</th><th class="num">Score</th><th class="num">Epoch</th></tr></thead>
-        <tbody>${renderThreadRows(data.threads, cats, route.prefix)}</tbody>
+        <tbody>${rowsHtml}</tbody>
       </table>
       <div class="pager">
         <span>Page ${route.page} of ${totalPages}</span>
@@ -279,50 +758,127 @@
           ${route.page < totalPages ? `<a class="btn" href="${esc(routeHref(base, { page: route.page + 1 }))}">Next</a>` : ''}
         </div>
       </div>`;
+
+    const tBtn = $('toggle-compose');
+    if (tBtn) {
+      tBtn.onclick = () => {
+        if (!effectiveAddr()) return openWalletModal();
+        $('compose-panel').hidden = !$('compose-panel').hidden;
+        if (!$('compose-panel').hidden) $('nt-title').focus();
+      };
+    }
+    const cBtn = $('nt-cancel');
+    if (cBtn) cBtn.onclick = () => { $('compose-panel').hidden = true; };
+    const sBtn = $('nt-submit');
+    if (sBtn) {
+      sBtn.onclick = async () => {
+        const rawTitle = $('nt-title').value.trim();
+        const rawBody = $('nt-body').value.trim();
+        const media = $('nt-media').value.trim();
+        if (!rawTitle || !rawBody) return flashBanner('tx-banner', 'Title and body are required.', 'err');
+        if (route.active.meta.privacy_mode === 1 && !st.e2eKey) return flashBanner('tx-banner', 'Unlock the forum passphrase first.', 'err');
+        try {
+          sBtn.disabled = true;
+          const title = route.active.meta.privacy_mode === 1 ? await e2eEncrypt(rawTitle) : rawTitle;
+          const body = route.active.meta.privacy_mode === 1 ? await e2eEncrypt(rawBody) : rawBody;
+          await executeCircleCall('create_thread', [Number($('nt-cat').value), title, body, media]);
+        } catch (err) {
+          flashBanner('tx-banner', err.message || String(err), 'err');
+          sBtn.disabled = false;
+        }
+      };
+    }
+    await hydrateBalances(app);
   }
 
   async function renderThread(route, tid) {
     const app = $('app');
     const th = await view(route.active.circle, 'get_thread', [tid]);
-    if (!th) {
-      app.innerHTML = '<div class="box">Thread not found on this shard.</div>';
-      return;
-    }
+    if (!th) { app.innerHTML = '<div class="box">Thread not found on this shard.</div>'; return; }
     const offset = (route.page - 1) * 50;
     const rp = await view(route.active.circle, 'get_replies', [tid, offset, 50]);
     const cats = route.active.meta.categories || [];
+    const eff = effectiveAddr();
+    const isMod = st.userRole >= 1 && (st.wallet.mode === 'webcli' || !st.wallet.mainAddress);
+    const writable = !route.active.meta.archived;
+    const decThTitle = th.hidden ? '[hidden]' : await e2eDecrypt(th.title);
+    const decThBody = th.hidden ? '[hidden by moderator]' : await e2eDecrypt(th.body);
 
-    const postCard = (headLeft, headRight, author, name, role, score, tips, body, hidden, media) => `
-      <table class="post-table">
-        <tr class="post-head"><td colspan="2"><div class="post-head-flex"><span>${headLeft}</span><span>${headRight}</span></div></td></tr>
+    const buildPost = (opts) => {
+      const canEdit = writable && eff && (eff === opts.author || isMod) && (!th.locked || isMod);
+      return `
+      <table class="post-table${opts.nested ? ' nested-reply' : ''}" data-post-key="${opts.tt}:${opts.tid}:${opts.seq}">
+        <tr class="post-head"><td colspan="2"><div class="post-head-flex"><span>${esc(opts.headLeft)}</span><span>${esc(opts.headRight)}</span></div></td></tr>
         <tr>
           <td class="post-author">
-            <a class="uname" href="${esc(routeHref(`/u/${author}`))}">${esc(name || shortAddr(author))}</a>
-            <div class="rank">${esc(ROLE[role] || 'Member')}</div>
-            <div class="stat">Score: ${score}</div>
-            <div class="stat">Tips: ${esc(fmtUnit(tips))}</div>
-            <div class="addr">${esc(author)}</div>
+            <a class="uname" href="${esc(routeHref(`/u/${opts.author}`))}">${esc(opts.name || shortAddr(opts.author))}</a>
+            <div class="rank">${esc(ROLE[opts.role] || 'Member')}</div>
+            <div class="stat"><span class="badge bal hidden" data-bal="${esc(opts.author)}" data-bal-prefix="Balance: "></span></div>
+            <div class="stat">Score: ${opts.score}</div>
+            <div class="stat">Tips: ${esc(fmtUnit(opts.tips))}</div>
+            <div class="addr">${esc(opts.author)}</div>
           </td>
           <td class="post-body-cell">
-            <div class="post-text">${esc(hidden ? '[hidden by moderator]' : body)}</div>
-            ${!hidden && media ? `<div data-media="${esc(media)}" class="muted">Loading on-chain media...</div>` : ''}
+            <div class="post-text">${esc(opts.body)}</div>
+            ${!opts.hidden && opts.media ? `<div data-media="${esc(opts.media)}" class="muted">Loading on-chain media...</div>` : ''}
+            ${writable ? `
+            <div class="post-actions">
+              <button type="button" class="btn btn-sm" data-act="vote" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}" data-delta="1">Upvote</button>
+              <button type="button" class="btn btn-sm" data-act="vote" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}" data-delta="-1">Downvote</button>
+              <button type="button" class="btn btn-sm" data-act="tip-toggle" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}">Tip OCT</button>
+              ${opts.tt === 1 && !th.locked ? `<button type="button" class="btn btn-sm" data-act="reply-to" data-seq="${opts.seq}">Reply</button>` : ''}
+              ${canEdit ? `<button type="button" class="btn btn-sm" data-act="edit-toggle" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}">Edit</button>` : ''}
+              <button type="button" class="btn btn-sm" data-act="flag" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}">Flag</button>
+              ${isMod && opts.tt === 0 ? `<button type="button" class="btn btn-sm" data-act="mod" data-mact="${th.pinned ? 'unpin' : 'pin'}" data-a1="${th.tid}" data-a2="0">${th.pinned ? 'Unpin' : 'Pin'}</button>` : ''}
+              ${isMod && opts.tt === 0 ? `<button type="button" class="btn btn-sm" data-act="mod" data-mact="${th.locked ? 'unlock' : 'lock'}" data-a1="${th.tid}" data-a2="0">${th.locked ? 'Unlock' : 'Lock'}</button>` : ''}
+              ${isMod ? `<button type="button" class="btn btn-sm btn-danger" data-act="mod" data-mact="${opts.hidden ? 'unhide' : 'hide'}" data-a1="${opts.tid}" data-a2="${opts.seq}">${opts.hidden ? 'Unhide' : 'Hide'}</button>` : ''}
+            </div>
+            <div class="inline-edit" data-tip-box="${opts.tt}:${opts.tid}:${opts.seq}" hidden>
+              <div class="form-row">
+                <button type="button" class="btn btn-sm" data-tip-send="0.05" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}">0.05 OCT</button>
+                <button type="button" class="btn btn-sm" data-tip-send="0.1" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}">0.1 OCT</button>
+                <button type="button" class="btn btn-sm" data-tip-send="0.5" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}">0.5 OCT</button>
+                <input type="text" class="input input-inline" placeholder="Custom OCT" data-tip-custom="${opts.tt}:${opts.tid}:${opts.seq}">
+                <button type="button" class="btn btn-primary btn-sm" data-tip-custom-go="${opts.tt}:${opts.tid}:${opts.seq}" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}">Send Tip</button>
+              </div>
+            </div>
+            ${canEdit ? `
+            <div class="inline-edit form-grid" data-edit-box="${opts.tt}:${opts.tid}:${opts.seq}" hidden>
+              ${opts.tt === 0 ? `<input type="text" class="input" data-edit-title value="${esc(opts.rawTitle || '')}">` : ''}
+              <textarea class="input" rows="4" data-edit-body>${esc(opts.rawBody || '')}</textarea>
+              <input type="text" class="input" data-edit-media value="${esc(opts.media || '')}" placeholder="optional /media/... path">
+              <div class="form-row">
+                <button type="button" class="btn btn-primary btn-sm" data-edit-save="${opts.tt}:${opts.tid}:${opts.seq}" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}">Save Edit</button>
+              </div>
+            </div>` : ''}
+            ` : ''}
           </td>
         </tr>
       </table>`;
+    };
 
-    let html = `<div class="cat-bar"><span>#${th.tid} ${esc(th.hidden ? '[hidden]' : th.title)}</span><span>${esc(cats[th.cat] || 'General')}</span></div>`;
-    html += postCard(
-      `OP #${th.tid} | epoch ${th.created}${th.edited ? ` (edited ${th.edited})` : ''}`,
-      `${th.pinned ? '[PIN] ' : ''}${th.locked ? '[LOCKED]' : ''}`,
-      th.author, th.author_name, th.author_role, th.score, th.tips, th.body, th.hidden, th.media
-    );
+    let html = `<div class="cat-bar"><span>#${th.tid} ${esc(decThTitle)}</span><span>${esc(cats[th.cat] || 'General')}</span></div>`;
+    html += buildPost({
+      tt: 0, tid: th.tid, seq: 0, nested: false,
+      headLeft: `OP #${th.tid} | epoch ${th.created}${th.edited ? ` (edited ${th.edited})` : ''}`,
+      headRight: `${th.pinned ? '[PIN] ' : ''}${th.locked ? '[LOCKED]' : ''}`,
+      author: th.author, name: th.author_name, role: th.author_role,
+      score: th.score, tips: th.tips, body: decThBody, rawTitle: decThTitle, rawBody: decThBody,
+      hidden: th.hidden, media: th.media
+    });
+
     for (const r of rp.replies) {
-      html += postCard(
-        `Reply #${r.seq}${r.parent ? ` -> #${r.parent}` : ''} | epoch ${r.created}${r.edited ? ` (edited ${r.edited})` : ''}`,
-        `Score ${r.score}`,
-        r.author, r.author_name, r.author_role, r.score, r.tips, r.body, r.hidden, r.media
-      );
+      const decBody = r.hidden ? '[hidden by moderator]' : await e2eDecrypt(r.body);
+      html += buildPost({
+        tt: 1, tid: th.tid, seq: r.seq, nested: r.parent > 0,
+        headLeft: `Reply #${r.seq}${r.parent ? ` -> #${r.parent}` : ''} | epoch ${r.created}${r.edited ? ` (edited ${r.edited})` : ''}`,
+        headRight: `Score ${r.score}`,
+        author: r.author, name: r.author_name, role: r.author_role,
+        score: r.score, tips: r.tips, body: decBody, rawBody: decBody,
+        hidden: r.hidden, media: r.media
+      });
     }
+
     const totalPages = Math.max(1, Math.ceil((rp.total || 0) / 50));
     if (totalPages > 1) {
       const base = `${route.prefix}/t/${tid}`;
@@ -331,14 +887,145 @@
         ${route.page < totalPages ? `<a class="btn" href="${esc(routeHref(base, { page: route.page + 1 }))}">Next</a>` : ''}
       </div></div>`;
     }
-    html += `<div class="box muted">Read-only mirror. Reply, vote, or tip using <span class="mono">oct://${esc(route.active.circle)}/index.html</span> in Octra webcli or <span class="mono">cli/forum.mjs</span>.</div>`;
+
+    if (writable && !th.locked) {
+      html += `
+        <div class="box form-grid" id="reply-box">
+          <div class="form-row">
+            <strong>Post a Reply</strong>
+            <span id="reply-parent-tag" class="badge ok" hidden></span>
+            <button type="button" id="reply-parent-clear" class="btn btn-sm" hidden>Clear parent</button>
+          </div>
+          <textarea id="rp-body" class="input" rows="4" maxlength="2048" placeholder="Write a reply..."></textarea>
+          <input id="rp-media" class="input" type="text" maxlength="256" placeholder="Optional media path (/media/...)">
+          <div class="form-row">
+            <button type="button" id="rp-submit" class="btn btn-primary">${eff ? 'Post Reply' : 'Connect Wallet to Reply'}</button>
+            <span class="muted">${eff ? `Replying as ${shortAddr(eff)}` : 'Sign directly via webcli or linked browser posting key.'}</span>
+          </div>
+        </div>`;
+    }
     app.innerHTML = html;
-    await hydrateMedia(app, route.active.circle);
+
+    const setReplyParent = (seq) => {
+      st.replyParent = seq;
+      const tag = $('reply-parent-tag');
+      const clr = $('reply-parent-clear');
+      if (!tag) return;
+      if (seq > 0) {
+        tag.textContent = `Replying to #${seq}`;
+        tag.hidden = false;
+        clr.hidden = false;
+      } else {
+        tag.hidden = true;
+        clr.hidden = true;
+      }
+    };
+    const clrBtn = $('reply-parent-clear');
+    if (clrBtn) clrBtn.onclick = () => setReplyParent(0);
+
+    app.onclick = async (e) => {
+      const btn = e.target.closest('button');
+      if (!btn) return;
+      const act = btn.getAttribute('data-act');
+      const tipVal = btn.getAttribute('data-tip-send');
+      const tipCustomGo = btn.getAttribute('data-tip-custom-go');
+      const editSave = btn.getAttribute('data-edit-save');
+      try {
+        if (act === 'vote') {
+          await executeCircleCall('vote', [
+            Number(btn.getAttribute('data-tt')),
+            Number(btn.getAttribute('data-tid')),
+            Number(btn.getAttribute('data-seq')),
+            Number(btn.getAttribute('data-delta'))
+          ]);
+        } else if (act === 'tip-toggle') {
+          const k = `${btn.getAttribute('data-tt')}:${btn.getAttribute('data-tid')}:${btn.getAttribute('data-seq')}`;
+          const box = app.querySelector(`[data-tip-box="${k}"]`);
+          if (box) box.hidden = !box.hidden;
+        } else if (tipVal || tipCustomGo) {
+          const rawVal = tipVal || app.querySelector(`[data-tip-custom="${tipCustomGo}"]`)?.value;
+          const micro = parseOctRaw(rawVal);
+          if (!micro || BigInt(micro) <= 0n) return flashBanner('tx-banner', 'Enter a valid OCT tip amount.', 'err');
+          await executeCircleCall('tip', [
+            Number(btn.getAttribute('data-tt')),
+            Number(btn.getAttribute('data-tid')),
+            Number(btn.getAttribute('data-seq'))
+          ], micro);
+        } else if (act === 'reply-to') {
+          setReplyParent(Number(btn.getAttribute('data-seq')));
+          $('rp-body')?.focus();
+        } else if (act === 'edit-toggle') {
+          const k = `${btn.getAttribute('data-tt')}:${btn.getAttribute('data-tid')}:${btn.getAttribute('data-seq')}`;
+          const box = app.querySelector(`[data-edit-box="${k}"]`);
+          if (box) box.hidden = !box.hidden;
+        } else if (editSave) {
+          const box = app.querySelector(`[data-edit-box="${editSave}"]`);
+          const rawTitle = box.querySelector('[data-edit-title]')?.value.trim() || '';
+          const rawBody = box.querySelector('[data-edit-body]')?.value.trim() || '';
+          const media = box.querySelector('[data-edit-media]')?.value.trim() || '';
+          if (!rawBody) return flashBanner('tx-banner', 'Body cannot be empty.', 'err');
+          if (route.active.meta.privacy_mode === 1 && !st.e2eKey) return flashBanner('tx-banner', 'Unlock passphrase first.', 'err');
+          const title = rawTitle && route.active.meta.privacy_mode === 1 ? await e2eEncrypt(rawTitle) : rawTitle;
+          const body = route.active.meta.privacy_mode === 1 ? await e2eEncrypt(rawBody) : rawBody;
+          await executeCircleCall('edit_post', [
+            Number(btn.getAttribute('data-tt')),
+            Number(btn.getAttribute('data-tid')),
+            Number(btn.getAttribute('data-seq')),
+            title, body, media
+          ]);
+        } else if (act === 'flag') {
+          const reason = prompt('Reason for flagging this post:');
+          if (!reason || !reason.trim()) return;
+          await executeCircleCall('flag', [
+            Number(btn.getAttribute('data-tt')),
+            Number(btn.getAttribute('data-tid')),
+            Number(btn.getAttribute('data-seq')),
+            reason.trim()
+          ]);
+        } else if (act === 'mod') {
+          await executeCircleCall('mod_action', [
+            btn.getAttribute('data-mact'),
+            Number(btn.getAttribute('data-a1')),
+            Number(btn.getAttribute('data-a2')),
+            ''
+          ]);
+        }
+      } catch (err) {
+        flashBanner('tx-banner', err.message || String(err), 'err');
+      }
+    };
+
+    const rpSubmit = $('rp-submit');
+    if (rpSubmit) {
+      rpSubmit.onclick = async () => {
+        if (!effectiveAddr()) return openWalletModal();
+        const rawBody = $('rp-body').value.trim();
+        const media = $('rp-media').value.trim();
+        if (!rawBody) return flashBanner('tx-banner', 'Reply text is required.', 'err');
+        if (route.active.meta.privacy_mode === 1 && !st.e2eKey) return flashBanner('tx-banner', 'Unlock passphrase first.', 'err');
+        try {
+          rpSubmit.disabled = true;
+          const body = route.active.meta.privacy_mode === 1 ? await e2eEncrypt(rawBody) : rawBody;
+          const parent = st.replyParent || 0;
+          st.replyParent = 0;
+          await executeCircleCall('create_reply', [th.tid, parent, body, media]);
+        } catch (err) {
+          flashBanner('tx-banner', err.message || String(err), 'err');
+          rpSubmit.disabled = false;
+        }
+      };
+    }
+
+    await Promise.all([hydrateMedia(app, route.active.circle), hydrateBalances(app)]);
   }
 
   async function renderUser(addr) {
     const app = $('app');
-    const results = await Promise.all(st.shards.map((s) => view(s.circle, 'get_user', [addr]).catch(() => null)));
+    const [results, bal, del] = await Promise.all([
+      Promise.all(st.shards.map((s) => view(s.circle, 'get_user', [addr]).catch(() => null))),
+      fetchBalance(addr),
+      view(st.active.circle, 'get_delegate', [addr]).catch(() => null)
+    ]);
     let name = '';
     let bio = '';
     let role = 0;
@@ -358,17 +1045,40 @@
       tipsIn += BigInt(u.tips_in || 0);
       tipsOut += BigInt(u.tips_out || 0);
     }
+    const isSelf = effectiveAddr() === addr && !st.active.meta.archived;
     app.innerHTML = `
       <div class="cat-bar"><span>Profile</span><span>${esc(ROLE[role] || 'Member')}${banned ? ' [BANNED]' : ''}</span></div>
       <table class="board">
         <tr><th class="th-label">Display Name</th><td>${esc(name || '(unset)')}</td></tr>
         <tr><th>Address</th><td class="mono">${esc(addr)}</td></tr>
+        <tr><th>Live OCT Holder Balance</th><td><strong>${bal ? esc(fmtUnit(bal.raw)) : 'unavailable'}</strong></td></tr>
         <tr><th>Bio</th><td>${esc(bio || '(none)')}</td></tr>
         <tr><th>Lifetime Posts</th><td>${posts}</td></tr>
         <tr><th>Lifetime Reputation</th><td>${rep}</td></tr>
         <tr><th>Tips Received</th><td>${esc(fmtUnit(tipsIn))}</td></tr>
         <tr><th>Tips Sent</th><td>${esc(fmtUnit(tipsOut))}</td></tr>
-      </table>`;
+        ${del?.poster ? `<tr><th>Delegated Poster Key</th><td class="mono">${esc(del.poster)}</td></tr>` : ''}
+        ${del?.main ? `<tr><th>Delegates To Main Identity</th><td class="mono"><a href="${esc(routeHref(`/u/${del.main}`))}">${esc(del.main)}</a></td></tr>` : ''}
+      </table>
+      ${isSelf ? `
+      <div class="box form-grid">
+        <strong>Edit Profile</strong>
+        <input id="pr-name" class="input" type="text" maxlength="48" value="${esc(name)}" placeholder="Display name">
+        <input id="pr-bio" class="input" type="text" maxlength="200" value="${esc(bio)}" placeholder="Short bio">
+        <div class="form-row"><button type="button" id="pr-save" class="btn btn-primary">Save Profile On-Chain</button></div>
+      </div>` : ''}`;
+    const sv = $('pr-save');
+    if (sv) {
+      sv.onclick = async () => {
+        try {
+          sv.disabled = true;
+          await executeCircleCall('set_profile', [$('pr-name').value.trim(), $('pr-bio').value.trim()]);
+        } catch (err) {
+          flashBanner('tx-banner', err.message || String(err), 'err');
+          sv.disabled = false;
+        }
+      };
+    }
   }
 
   async function renderMod(route) {
@@ -377,17 +1087,47 @@
       view(route.active.circle, 'get_flags', [0, 30]),
       view(route.active.circle, 'get_mod_log', [0, 30])
     ]);
+    const isAdmin = st.userRole >= 2 && (st.wallet.mode === 'webcli' || !st.wallet.mainAddress);
+    const isMod = st.userRole >= 1 && (st.wallet.mode === 'webcli' || !st.wallet.mainAddress);
     const flagRows = fl.flags.length
-      ? fl.flags.map((f) => `<tr><td>#${f.fid}</td><td>${esc(FLAG_ST[f.status] || f.status)}</td><td>${f.tt === 0 ? 'Thread' : 'Reply'} #${f.tid}${f.seq ? `:${f.seq}` : ''}</td><td>${esc(f.reason)}</td><td class="mono">${esc(shortAddr(f.reporter))}</td></tr>`).join('')
-      : '<tr><td colspan="5" class="muted">No flags.</td></tr>';
+      ? fl.flags.map((f) => `<tr>
+          <td>#${f.fid}</td>
+          <td>${esc(FLAG_ST[f.status] || f.status)}</td>
+          <td>${f.tt === 0 ? 'Thread' : 'Reply'} #${f.tid}${f.seq ? `:${f.seq}` : ''}</td>
+          <td>${esc(f.reason)}</td>
+          <td class="mono">${esc(shortAddr(f.reporter))}</td>
+          ${isMod ? `<td>${f.status === 0 ? `<button type="button" class="btn btn-sm" data-res-flag="${f.fid}">Resolve</button>` : ''}</td>` : ''}
+        </tr>`).join('')
+      : `<tr><td colspan="${isMod ? 6 : 5}" class="muted">No flags.</td></tr>`;
     const logRows = ml.logs.length
       ? ml.logs.map((l) => `<tr><td>#${l.mid}</td><td>${esc(l.action)}</td><td class="mono">${esc(l.target)}</td><td>${esc(l.note)}</td><td class="mono">${esc(shortAddr(l.actor))}</td><td class="num">${l.epoch}</td></tr>`).join('')
       : '<tr><td colspan="6" class="muted">No moderation actions recorded.</td></tr>';
     app.innerHTML = `
+      ${isAdmin ? `
+      <div class="box form-grid">
+        <strong>Member Allowlist (Gated Forums)</strong>
+        <div class="form-row">
+          <input id="mod-mem-addr" class="input" style="flex:1" placeholder="Member Octra address (oct...)">
+          <button type="button" id="mod-mem-add" class="btn btn-primary">Allow Member</button>
+          <button type="button" id="mod-mem-del" class="btn btn-danger">Revoke</button>
+        </div>
+      </div>` : ''}
       <div class="cat-bar"><span>Flags (Shard #${route.active.index})</span><span>${fl.total} total</span></div>
-      <table class="board"><thead><tr><th>ID</th><th>Status</th><th>Target</th><th>Reason</th><th>Reporter</th></tr></thead><tbody>${flagRows}</tbody></table>
+      <table class="board"><thead><tr><th>ID</th><th>Status</th><th>Target</th><th>Reason</th><th>Reporter</th>${isMod ? '<th>Action</th>' : ''}</tr></thead><tbody>${flagRows}</tbody></table>
       <div class="cat-bar"><span>Moderation Log</span><span>${ml.total} total</span></div>
       <table class="board"><thead><tr><th>ID</th><th>Action</th><th>Target</th><th>Note</th><th>Actor</th><th class="num">Epoch</th></tr></thead><tbody>${logRows}</tbody></table>`;
+
+    app.onclick = async (e) => {
+      const b = e.target.closest('[data-res-flag]');
+      if (!b) return;
+      try {
+        await executeCircleCall('mod_action', ['resolve', Number(b.getAttribute('data-res-flag')), 0, 'resolved']);
+      } catch (err) { flashBanner('tx-banner', err.message || String(err), 'err'); }
+    };
+    const addM = $('mod-mem-add');
+    const delM = $('mod-mem-del');
+    if (addM) addM.onclick = () => executeCircleCall('set_member', [$('mod-mem-addr').value.trim(), 1]).catch((e) => flashBanner('tx-banner', e.message, 'err'));
+    if (delM) delM.onclick = () => executeCircleCall('set_member', [$('mod-mem-addr').value.trim(), 0]).catch((e) => flashBanner('tx-banner', e.message, 'err'));
   }
 
   function renderShards() {
@@ -410,14 +1150,366 @@
   async function renderSearch(route, q) {
     const query = (q || '').trim().toLowerCase();
     const data = await view(route.active.circle, 'get_threads', [-1, 1, 25]);
-    const hits = query
-      ? data.threads.filter((t) => `${t.title} ${t.body} ${t.author_name}`.toLowerCase().includes(query))
-      : data.threads;
+    const hits = [];
+    for (const t of data.threads) {
+      const title = await e2eDecrypt(t.title);
+      const body = await e2eDecrypt(t.body);
+      if (!query || `${title} ${body} ${t.author_name}`.toLowerCase().includes(query)) hits.push(t);
+    }
     const cats = route.active.meta.categories || [];
     $('app').innerHTML = `
       <div class="cat-bar"><span>Search: ${esc(q)}</span><span>${hits.length} matches</span></div>
       <table class="board"><thead><tr><th class="num">ID</th><th>Topic</th><th class="num">Replies</th><th class="num">Score</th><th class="num">Epoch</th></tr></thead>
-      <tbody>${renderThreadRows(hits, cats, route.prefix)}</tbody></table>`;
+      <tbody>${await renderThreadRows(hits, cats, route.prefix)}</tbody></table>`;
+    await hydrateBalances($('app'));
+  }
+
+  function renderLaunch() {
+    const app = $('app');
+    const eff = effectiveAddr();
+    app.innerHTML = `
+      <div class="cat-bar"><span>Launch Your Own Octra Forum</span><span>wasm_v1 Circle</span></div>
+      <div class="box form-grid">
+        <div>
+          <label class="field-label" for="ln-mode">Privacy Mode</label>
+          <select id="ln-mode" class="input">
+            <option value="public">Public Forum (open read, mirrorable at /?c=&lt;id&gt;, public_resources)</option>
+            <option value="encrypted">Passphrase-Encrypted Private Group (E2E AES-256-GCM posts, multi-user + optional allowlist)</option>
+            <option value="sealed">Passphrase-Sealed Octra Circle (native sealed_read OCRS1 encrypted assets, owner-gated state)</option>
+          </select>
+        </div>
+        <div>
+          <label class="field-label" for="ln-title">Forum Title</label>
+          <input id="ln-title" class="input" type="text" maxlength="80" value="Community Forum">
+        </div>
+        <div>
+          <label class="field-label" for="ln-desc">Description</label>
+          <input id="ln-desc" class="input" type="text" maxlength="280" value="Decentralized on-chain discussion">
+        </div>
+        <div>
+          <label class="field-label" for="ln-cats">Categories (comma separated)</label>
+          <input id="ln-cats" class="input" type="text" maxlength="512" value="General, Development, Meta">
+        </div>
+        <div id="ln-pass-wrap" class="form-grid" hidden>
+          <div>
+            <label class="field-label" for="ln-pass">Shared Passphrase (stays strictly on your device)</label>
+            <input id="ln-pass" class="input" type="password" placeholder="enter strong passphrase" autocomplete="off">
+          </div>
+          <label id="ln-gate-wrap"><input id="ln-gated" type="checkbox" checked> Require member allowlist for posting</label>
+          <div id="ln-seal-opts" class="form-row" hidden>
+            <label for="ln-keyid">Key ID:</label>
+            <input id="ln-keyid" class="input input-inline" type="text" value="k1">
+            <label for="ln-pad">Padding:</label>
+            <select id="ln-pad" class="input input-inline">
+              <option value="4k" selected>4k</option>
+              <option value="16k">16k</option>
+              <option value="32k">32k</option>
+              <option value="none">none</option>
+            </select>
+          </div>
+        </div>
+        <label><input id="ln-ui" type="checkbox" checked> Upload built-in on-chain Circle UI (/index.html)</label>
+        <div class="form-row">
+          <button type="button" id="ln-go" class="btn btn-primary">${eff ? 'Deploy Forum On-Chain' : 'Connect Wallet to Deploy'}</button>
+          <span class="muted">Deploys audited 34 KB wasm_v1 program (~0.75 OCT deploy + init + UI).</span>
+        </div>
+        <div id="ln-out" class="code-box" hidden></div>
+        <details>
+          <summary class="muted">Or deploy from terminal via zero-dependency CLI (cli/forum.mjs)</summary>
+          <div id="ln-cli" class="code-box" style="margin-top:8px"></div>
+        </details>
+      </div>`;
+
+    const syncUi = () => {
+      const m = $('ln-mode').value;
+      $('ln-pass-wrap').hidden = m === 'public';
+      $('ln-gate-wrap').hidden = m !== 'encrypted';
+      $('ln-seal-opts').hidden = m !== 'sealed';
+      const flag = m === 'sealed' ? 'deploy-sealed --passphrase "<passphrase>"'
+        : (m === 'encrypted' ? 'deploy --encrypted --gated --passphrase "<passphrase>"' : 'deploy');
+      $('ln-cli').textContent = `node cli/forum.mjs ${flag} --rpc ${st.cfg.rpc_url} --wallet ./wallet.json --title "${$('ln-title').value}" --cats "${$('ln-cats').value}"`;
+    };
+    $('ln-mode').onchange = syncUi;
+    $('ln-title').oninput = syncUi;
+    $('ln-cats').oninput = syncUi;
+    syncUi();
+
+    $('ln-go').onclick = async () => {
+      if (!effectiveAddr()) return openWalletModal();
+      const mode = $('ln-mode').value;
+      const title = $('ln-title').value.trim();
+      const desc = $('ln-desc').value.trim();
+      const cats = $('ln-cats').value.trim();
+      const pass = $('ln-pass').value;
+      const withUi = $('ln-ui').checked;
+      const isSealed = mode === 'sealed';
+      const isEnc = mode === 'encrypted';
+      if (!title) return flashBanner('tx-banner', 'Forum title is required.', 'err');
+      if ((isSealed || isEnc) && !pass) return flashBanner('tx-banner', 'Passphrase is required for private/sealed mode.', 'err');
+
+      const btn = $('ln-go');
+      const out = $('ln-out');
+      btn.disabled = true;
+      out.hidden = false;
+      try {
+        out.textContent = 'Loading bundled forum.wasm...';
+        const wasmRes = await fetch('/assets/forum.wasm');
+        if (!wasmRes.ok) throw new Error('failed to load /assets/forum.wasm');
+        const codeB64 = bytesToB64(new Uint8Array(await wasmRes.arrayBuffer()));
+        const deployOu = Math.max(200000, codeB64.length * 16 + 4096);
+        let uiBytes = null;
+        if (withUi) {
+          const uiRes = await fetch('/assets/circle-index.html');
+          if (uiRes.ok) uiBytes = new Uint8Array(await uiRes.arrayBuffer());
+        }
+        const pmode = isSealed ? 2 : (isEnc ? 1 : 0);
+        const gated = isSealed ? true : (isEnc && $('ln-gated').checked);
+        const salt = isEnc ? randHex(16) : '';
+        const keyId = $('ln-keyid').value.trim() || 'k1';
+        const pad = $('ln-pad').value || '4k';
+        let cid = '';
+
+        if (st.wallet.mode === 'webcli') {
+          out.textContent = 'Confirm deployment in webcli popup...';
+          const payload = {
+            title, desc, cats,
+            sealed: isSealed, privacy_mode: pmode, gated, salt,
+            code_b64: codeB64, deploy_ou: String(deployOu)
+          };
+          if (uiBytes && !isSealed) {
+            const b64 = bytesToB64(uiBytes);
+            payload.ui_plain_b64 = b64;
+            payload.ui_ou = String(assetOu(b64.length));
+          } else if (uiBytes && isSealed) {
+            payload.ui_sealed_spec = { plain_b64: bytesToB64(uiBytes), passphrase: pass, key_id: keyId, padding_class: pad };
+          }
+          const r = await webcliPopup('launch_forum', payload);
+          cid = r.circle_id;
+        } else {
+          out.textContent = 'Step 1/3: deploying wasm_v1 circle...';
+          const body = JSON.stringify({
+            runtime: 'wasm_v1',
+            privacy_class: isSealed ? 'sealed' : 'public',
+            browser_mode: isSealed ? 'native_sealed' : 'gateway_allowed',
+            resource_mode: isSealed ? 'sealed_read' : 'public_resources',
+            code_b64: codeB64,
+            policy_hash: null, members_root: null, export_policy: null,
+            limits: { max_stable_bytes: '33554432', max_assets_bytes: '33554432', max_inline_value: '65536', max_wasm_bytes: '33554432' }
+          });
+          const bal = await fetchBalance(st.wallet.address, true);
+          const nonce = (bal?.nonce || 0) + 1;
+          cid = await deriveCircleId(st.wallet.address, nonce, body);
+          const depTx = await submitLocalTx(cid, '0', deployOu, 'deploy_circle', null, body, nonce);
+          out.textContent = `Step 1/3 confirming ${cid} (${depTx.slice(0, 12)}...)...`;
+          await waitTxConfirmed(depTx, 'deploy_circle');
+
+          out.textContent = 'Step 2/3: initializing forum metadata...';
+          const initTx = await submitLocalTx(cid, '0', 10000, 'circle_call', 'init', JSON.stringify([title, desc, cats, '', 1, pmode, gated ? 1 : 0, salt]));
+          await waitTxConfirmed(initTx, 'circle_call');
+
+          if (uiBytes) {
+            out.textContent = isSealed ? 'Step 3/3: encrypting & uploading sealed UI (OCRS1)...' : 'Step 3/3: uploading on-chain circle UI...';
+            if (isSealed) {
+              const enc = await encryptSealedBytes(cid, keyId, pass, uiBytes, pad);
+              const meta = JSON.stringify({ path: '/index.html', content_type: 'text/html', encoding: 'identity', key_id: keyId, plaintext_hash: enc.plaintext_hash, padding_class: pad, metadata_mode: 'reveal' });
+              const uTx = await submitLocalTx(cid, '0', assetOu(enc.ciphertext_b64.length), 'circle_asset_put_encrypted', enc.ciphertext_b64, meta);
+              await waitTxConfirmed(uTx, 'circle_asset_put_encrypted');
+            } else {
+              const b64 = bytesToB64(uiBytes);
+              const meta = JSON.stringify({ path: '/index.html', content_type: 'text/html', encoding: 'identity' });
+              const uTx = await submitLocalTx(cid, '0', assetOu(b64.length), 'circle_asset_put', b64, meta);
+              await waitTxConfirmed(uTx, 'circle_asset_put');
+            }
+          }
+        }
+
+        out.innerHTML = `Forum deployed: <strong>${esc(cid)}</strong>\n` +
+          (isSealed
+            ? `Open in Octra webcli Circles: oct://${esc(cid)}/index.html (with your passphrase)`
+            : `Open here: <a href="/?c=${esc(cid)}">${esc(location.origin)}/?c=${esc(cid)}</a>\nCircle URI: oct://${esc(cid)}/index.html`);
+      } catch (err) {
+        out.textContent = `Error: ${err.message || err}`;
+      } finally {
+        btn.disabled = false;
+      }
+    };
+  }
+
+  function openWalletModal(initialTab = null) {
+    const modal = $('wallet-modal');
+    modal.classList.remove('hidden');
+    let tab = initialTab || (st.wallet.mode === 'local' ? 'local' : 'webcli');
+
+    const draw = async () => {
+      const body = $('wm-body');
+      const eff = effectiveAddr();
+      const bal = eff ? await fetchBalance(eff) : null;
+      const keyBal = st.wallet.mode === 'local' ? await fetchBalance(st.wallet.address) : null;
+      const linkedMain = st.wallet.mode === 'local' ? st.wallet.mainAddress : '';
+
+      body.innerHTML = `
+        <div class="tab-bar">
+          <button type="button" class="tab-btn${tab === 'webcli' ? ' active' : ''}" id="wm-tab-webcli">webcli Popup (Main Wallet)</button>
+          <button type="button" class="tab-btn${tab === 'local' ? ' active' : ''}" id="wm-tab-local">Delegated Browser Key</button>
+        </div>
+        ${eff ? `<div class="code-box">Active Identity: <strong>${esc(eff)}</strong>\nHolder Balance: ${bal ? esc(fmtUnit(bal.raw)) : 'checking...'}\nMode: ${st.wallet.mode === 'webcli' ? 'Octra webcli popup' : (linkedMain ? `Delegated browser key (${shortAddr(st.wallet.address)})` : 'Standalone browser key')}</div>` : ''}
+        <div id="wm-pane"></div>
+        <div id="wm-msg" class="muted"></div>`;
+
+      $('wm-tab-webcli').onclick = () => { tab = 'webcli'; draw(); };
+      $('wm-tab-local').onclick = () => { tab = 'local'; draw(); };
+
+      const pane = $('wm-pane');
+      const setMsg = (m) => { $('wm-msg').textContent = m; };
+
+      if (tab === 'webcli') {
+        pane.innerHTML = `
+          <div class="form-grid">
+            <div class="muted">Signs every transaction directly from your real local Octra <code>webcli</code> wallet via a popup confirmation window. Your keys never leave <code>webcli</code>.</div>
+            <div>
+              <label class="field-label" for="wm-url">Local webcli URL</label>
+              <input id="wm-url" class="input" type="url" value="${esc(st.wallet.webcliUrl)}">
+            </div>
+            <div class="form-row">
+              <button type="button" id="wm-webcli-go" class="btn btn-primary">Connect via webcli</button>
+              ${st.wallet.mode === 'webcli' ? '<button type="button" id="wm-disconnect" class="btn btn-danger">Disconnect</button>' : ''}
+            </div>
+            <div class="code-box">One-time setup (zero changes to webcli repo):
+Copy webcli/sign.html from octralex/octra-forum into your local webcli/static/ folder, unlock webcli, then click Connect above.</div>
+          </div>`;
+        $('wm-webcli-go').onclick = async () => {
+          st.wallet.webcliUrl = $('wm-url').value.trim() || 'http://127.0.0.1:8420';
+          saveWalletState();
+          setMsg('Opening webcli signer popup...');
+          try {
+            const r = await webcliPopup('connect', {});
+            if (!CIRCLE_RE.test(r.address || '')) throw new Error('webcli returned no address');
+            st.wallet.mode = 'webcli';
+            st.wallet.address = r.address;
+            st.wallet.mainAddress = '';
+            saveWalletState();
+            await refreshIdentityContext();
+            modal.classList.add('hidden');
+            render();
+          } catch (err) { setMsg(err.message || String(err)); }
+        };
+        const disc = $('wm-disconnect');
+        if (disc) disc.onclick = () => {
+          st.wallet.mode = 'none'; st.wallet.address = ''; st.wallet.mainAddress = '';
+          saveWalletState(); refreshIdentityContext(); draw(); render();
+        };
+      } else {
+        pane.innerHTML = `
+          <div class="form-grid">
+            <div class="muted">Post, reply, vote, and tip in 1 click from this browser using a local Ed25519 key. Link it once to your main <code>webcli</code> wallet via <code>link_poster</code> so every post carries your real main identity, OCT holder weight, and tip routing.</div>
+            ${st.wallet.mode === 'local' ? `
+              <div class="code-box">Browser Key: ${esc(st.wallet.address)} (${keyBal ? esc(fmtUnit(keyBal.raw)) : '...'} for tx fees)
+Linked Main Identity: ${linkedMain ? esc(linkedMain) : 'Not linked yet (posts attributed to browser key)'}</div>
+              <div class="form-row">
+                <button type="button" id="wm-link-webcli" class="btn btn-primary">Link to Main webcli Wallet</button>
+                <button type="button" id="wm-copy-link" class="btn">Copy link_poster CLI</button>
+                <button type="button" id="wm-export" class="btn">Export wallet.json</button>
+                <button type="button" id="wm-clear" class="btn btn-danger">Forget Key</button>
+              </div>
+              <label><input type="checkbox" id="wm-persist"${st.wallet.persist ? ' checked' : ''}> Keep browser key in localStorage on this device</label>
+            ` : `
+              <div class="form-row">
+                <button type="button" id="wm-gen" class="btn btn-primary">Generate Browser Posting Key</button>
+              </div>
+              <div>
+                <label class="field-label" for="wm-import-txt">Or import Octra wallet.json</label>
+                <textarea id="wm-import-txt" class="input" rows="3" placeholder='{"private_key":"...","public_key":"...","address":"oct..."}'></textarea>
+              </div>
+              <div class="form-row">
+                <button type="button" id="wm-import-go" class="btn">Import Key</button>
+              </div>
+            `}
+          </div>`;
+
+        const gen = $('wm-gen');
+        if (gen) gen.onclick = async () => {
+          try {
+            const k = await generateBrowserKey();
+            st.wallet.mode = 'local';
+            st.wallet.address = k.address;
+            st.wallet.privB64 = k.privB64;
+            st.wallet.pubB64 = k.pubB64;
+            st.wallet.cryptoKey = k.cryptoKey;
+            st.wallet.persist = true;
+            saveWalletState();
+            await refreshIdentityContext();
+            draw();
+            render();
+          } catch (err) { setMsg(err.message || String(err)); }
+        };
+        const imp = $('wm-import-go');
+        if (imp) imp.onclick = async () => {
+          try {
+            const j = JSON.parse($('wm-import-txt').value.trim());
+            const key = await importEd25519Key(j.private_key);
+            const pubBytes = b64ToBytes(j.public_key);
+            const addr = CIRCLE_RE.test(j.address || '') ? j.address : await deriveAddressFromPub(pubBytes);
+            st.wallet.mode = 'local';
+            st.wallet.address = addr;
+            st.wallet.privB64 = j.private_key;
+            st.wallet.pubB64 = j.public_key;
+            st.wallet.cryptoKey = key;
+            st.wallet.persist = true;
+            saveWalletState();
+            await refreshIdentityContext();
+            draw();
+            render();
+          } catch (err) { setMsg(`Invalid wallet JSON: ${err.message}`); }
+        };
+        const lkW = $('wm-link-webcli');
+        if (lkW) lkW.onclick = async () => {
+          try {
+            setMsg('Confirm link_poster in webcli popup...');
+            const r = await webcliPopup('circle_call', {
+              circle_id: st.active.circle,
+              method: 'link_poster',
+              params: [st.wallet.address],
+              amount_raw: '0',
+              ou: '10000'
+            });
+            setMsg('Waiting for link_poster confirmation...');
+            if (r.tx_hash) await waitTxConfirmed(r.tx_hash, 'circle_call');
+            st.viewCache.clear();
+            await refreshIdentityContext();
+            setMsg(`Linked to main wallet ${st.wallet.mainAddress || r.address}!`);
+            draw();
+            render();
+          } catch (err) { setMsg(err.message || String(err)); }
+        };
+        const cpL = $('wm-copy-link');
+        if (cpL) cpL.onclick = async () => {
+          const cmd = `node cli/forum.mjs link-poster ${st.wallet.address} --circle ${st.active.circle} --wallet ./wallet.json`;
+          try { await navigator.clipboard.writeText(cmd); } catch (_) {}
+          setMsg(`Copied: ${cmd}`);
+        };
+        const exp = $('wm-export');
+        if (exp) exp.onclick = () => {
+          const blob = new Blob([JSON.stringify({
+            private_key: st.wallet.privB64,
+            public_key: st.wallet.pubB64,
+            address: st.wallet.address
+          }, null, 2)], { type: 'application/json' });
+          const a = document.createElement('a');
+          a.href = URL.createObjectURL(blob);
+          a.download = `octra-poster-${st.wallet.address.slice(0, 10)}.json`;
+          a.click();
+        };
+        const clr = $('wm-clear');
+        if (clr) clr.onclick = () => {
+          st.wallet.mode = 'none'; st.wallet.address = ''; st.wallet.mainAddress = '';
+          st.wallet.privB64 = ''; st.wallet.pubB64 = ''; st.wallet.cryptoKey = null; st.wallet.persist = false;
+          saveWalletState(); refreshIdentityContext(); draw(); render();
+        };
+        const pers = $('wm-persist');
+        if (pers) pers.onchange = () => { st.wallet.persist = pers.checked; saveWalletState(); };
+      }
+    };
+    draw();
   }
 
   async function render() {
@@ -428,6 +1520,7 @@
       const mThr = route.p.match(/^\/t\/(\d+)$/);
       const mUsr = route.p.match(/^\/u\/(oct[1-9A-HJ-NP-Za-km-z]{44})$/);
       if (route.p === '/shards') renderShards();
+      else if (route.p === '/launch') renderLaunch();
       else if (route.p === '/mod') await renderMod(route);
       else if (route.p === '/search') await renderSearch(route, route.sp.get('q') || '');
       else if (mCat) await renderFeed(route, Number(mCat[1]));
@@ -457,22 +1550,18 @@
 
   $('search-form').onsubmit = (e) => {
     e.preventDefault();
-    const q = $('search-input').value.trim();
-    navTo(routeHref('/search', { q }));
+    navTo(routeHref('/search', { q: $('search-input').value.trim() }));
   };
-
-  $('open-circle-btn').onclick = async () => {
-    if (!st.active) return;
-    const uri = `oct://${st.active.circle}/index.html`;
-    try { await navigator.clipboard.writeText(uri); } catch (_) {}
-    flashBanner('copy-banner', `Copied Circle URI: ${uri} (open inside Octra webcli -> Circles)`);
-  };
+  $('wallet-btn').onclick = () => openWalletModal();
+  $('wm-close').onclick = () => $('wallet-modal').classList.add('hidden');
+  $('wallet-modal').onclick = (e) => { if (e.target === $('wallet-modal')) $('wallet-modal').classList.add('hidden'); };
 
   (async () => {
     try {
       const res = await fetch('/forum.config.json', { cache: 'no-store' });
       st.cfg = await res.json();
       applyTheme();
+      await restoreWalletState();
       const qCircle = new URLSearchParams(location.search).get('c') || '';
       if (qCircle && CIRCLE_RE.test(qCircle)) {
         st.customCircle = qCircle;
@@ -481,9 +1570,11 @@
         st.rootCircle = st.cfg.root_circle;
       }
       await walkShards();
+      st.active = st.shards[st.shards.length - 1];
+      await refreshIdentityContext();
       await render();
     } catch (err) {
-      $('app').innerHTML = `<div class="box">Failed to boot mirror: ${esc(err.message || err)}</div>`;
+      $('app').innerHTML = `<div class="box">Failed to boot client: ${esc(err.message || err)}</div>`;
     }
   })();
 })();

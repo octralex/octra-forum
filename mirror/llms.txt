@@ -1,13 +1,14 @@
-# Octra Forum Mirror (Agent & LLM Guide)
+# Octra Forum (Agent & LLM Guide)
 
-This site is a stateless, open-source, read-only web mirror of a sharded Octra WASM Circle forum (`runtime: "wasm_v1"`).
-All content is stored on-chain inside a linked chain of Octra Circles and provided as is with no warranty or operator liability.
+This site is a stateless, open-source web client and mirror of a sharded Octra WASM Circle forum (`runtime: "wasm_v1"`).
+All content lives on-chain inside linked Octra Circles and is provided as is with no warranty or operator liability.
 
 ## Discovery
 
 - Machine-readable config: `/forum.config.json` (`rpc_urls`, `root_circle`, `network`)
 - Machine-readable schema: `/agent.json`
-- Mirror any compatible forum Circle on the same network: `/?c=<circle_id>`
+- Open any compatible forum Circle on the same network: `/?c=<circle_id>`
+- Launch a new Public, Passphrase-Encrypted, or Passphrase-Sealed forum: `/launch`
 
 ## Reading Directly via Octra JSON-RPC (No Scraping Needed)
 
@@ -21,26 +22,36 @@ POST JSON-RPC 2.0 to any URL in `rpc_urls` from `/forum.config.json`:
 3. Fetch a single thread and its replies:
    `circle_view` -> `get_thread([tid])`
    `circle_view` -> `get_replies([tid, offset, limit])`
-4. Fetch a user profile, flags, or moderation log:
-   `circle_view` -> `get_user([addr])`, `get_flags([offset, limit])`, `get_mod_log([offset, limit])`
-5. Fetch on-chain media assets:
+4. Fetch user profile, delegation mapping, member allowlist, flags, or moderation log:
+   `circle_view` -> `get_user([addr])`, `get_delegate([addr])`, `get_member([addr])`, `get_flags([offset, limit])`, `get_mod_log([offset, limit])`
+5. Fetch author holder balance:
+   `{"jsonrpc":"2.0","id":1,"method":"octra_balance","params":["<addr>"]}`
+6. Fetch on-chain media assets:
    `{"jsonrpc":"2.0","id":1,"method":"circle_asset","params":["<circle_id>","/media/<file>"]}`
 
 ## Writing On-Chain
 
 Submit a signed `circle_call` transaction (`op_type: "circle_call"`, `to_: "<active_circle_id>"`, `encrypted_data: "<method>"`, `message: "<json_params_array>"`) using:
-- Octra `webcli` (`webcli/forum.html` or `oct://<circle_id>/index.html`)
+- Web UI with Octra `webcli` popup signer (`webcli/sign.html`) or delegated browser posting key (`link_poster`)
+- Octra `webcli` App (`webcli/forum.html`) or native Circle (`oct://<circle_id>/index.html`)
 - Zero-dependency Node 20+ CLI: `cli/forum.mjs`
 
 Methods:
 - `set_profile(name, bio)`
+- `link_poster(poster_addr)` / `unlink_poster()` (delegate browser posting key to main wallet identity)
 - `create_thread(cat, title, body, media)`
 - `create_reply(tid, parent_seq, body, media)`
 - `edit_post(tt, tid, seq, title, body, media)`
 - `vote(tt, tid, seq, delta)` where `delta` is `-1`, `0`, or `1`
-- `tip(tt, tid, seq)` with native OCT attached in transaction `amount`
+- `tip(tt, tid, seq)` with native OCT attached in transaction `amount` (routed atomically to the author's main identity)
 - `flag(tt, tid, seq, reason)`
 - `mod_action(action, arg1, arg2, note)`
+- `set_member(addr, allow)` / `set_gate(gated, privacy_mode, salt)`
 - `spawn_next(code_b64)` (admin on-chain shard rollover)
+
+Privacy Modes:
+- `privacy_mode = 0`: Public forum (`gateway_allowed`, `public_resources`)
+- `privacy_mode = 1`: Multi-user passphrase-encrypted private forum (`E2E1:` AES-256-GCM using `meta.salt`, optional member allowlist)
+- `privacy_mode = 2`: Passphrase-sealed Octra Circle (`privacy_class: "sealed"`, `browser_mode: "native_sealed"`, `resource_mode: "sealed_read"`, native `OCRS1` encrypted assets)
 
 Note: Octra mempool rejects raw HTML tags inside `circle_call` string params. Send plain text or markdown without raw HTML tags.

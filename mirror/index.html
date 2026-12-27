@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Forum</title>
-  <link rel="stylesheet" href="/assets/style.css?v=2.0">
+  <link rel="stylesheet" href="/assets/style.css?v=2.1">
 </head>
 <body>
   <div class="wrap">
@@ -14,20 +14,34 @@
           <a id="site-title" href="/">Forum</a>
           <span id="site-subtitle" class="sub"></span>
         </div>
-        <form id="search-form" class="search-form">
-          <input id="search-input" name="q" type="search" maxlength="128" placeholder="Search topics..." aria-label="Search topics">
-          <button type="button" id="open-circle-btn" class="btn">Copy Circle URI</button>
-        </form>
+        <div class="header-tools">
+          <form id="search-form" class="search-form">
+            <input id="search-input" name="q" type="search" maxlength="128" placeholder="Search topics..." aria-label="Search topics">
+          </form>
+          <button type="button" id="wallet-btn" class="btn btn-accent">Connect Wallet</button>
+        </div>
       </div>
       <nav id="forum-nav" class="forum-nav"></nav>
     </header>
     <div id="stats-strip" class="stats-strip">Loading on-chain state...</div>
     <div id="mirror-notice" class="notice-bar"></div>
+    <div id="e2e-banner" class="banner hidden"></div>
     <div id="shard-banner" class="banner hidden"></div>
-    <div id="copy-banner" class="banner hidden"></div>
+    <div id="tx-banner" class="banner hidden"></div>
     <main id="app"><div class="box muted">Connecting to RPC...</div></main>
     <footer id="forum-footer" class="forum-footer"></footer>
   </div>
-  <script src="/assets/app.js?v=2.0"></script>
+
+  <div id="wallet-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="wm-title">
+    <div class="modal-card">
+      <div class="modal-head">
+        <span id="wm-title">Connect Octra Identity</span>
+        <button type="button" id="wm-close" class="btn">Close</button>
+      </div>
+      <div id="wm-body" class="modal-body"></div>
+    </div>
+  </div>
+
+  <script src="/assets/app.js?v=2.1"></script>
 </body>
 </html>

@@ -7,6 +7,7 @@
 <title>octra forum</title>
 <link rel="stylesheet" href="style.css">
 <style>
+[hidden]{display:none!important}
 .f-grid{display:grid;gap:10px}
 .f-row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
 .f-between{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}
@@ -15,9 +16,9 @@
 .f-thread:hover{background:#F6F7F9}
 .f-thread:last-child{border-bottom:0}
 .f-title{font-weight:bold;color:#2B3A52;font-size:13px}
-.f-meta{color:#8C9DB6;font-size:11px;margin-top:3px;font-family:monospace}
+.f-meta{color:#8C9DB6;font-size:11px;margin-top:3px;font-family:monospace;word-break:break-all}
 .f-body{margin-top:8px;white-space:pre-wrap;word-break:break-word;color:#2B3A52;line-height:1.5}
-.f-badge{display:inline-block;padding:1px 6px;font-size:10px;border:1px solid #C0C6D0;color:#516E9A;background:#F6F7F9;font-family:monospace}
+.f-badge{display:inline-block;padding:1px 6px;font-size:10px;border:1px solid #C0C6D0;color:#516E9A;background:#F6F7F9;font-family:monospace;margin-left:4px}
 .f-reply{padding:10px;border-top:1px solid #E5E9EF}
 .f-reply.nested{margin-left:20px;border-left:2px solid #D0D7E2}
 .f-btn{border:1px solid #C0C6D0;background:#fff;color:#3B567F;padding:5px 10px;cursor:pointer;font:inherit;font-size:11px}
@@ -65,6 +66,14 @@
     <section id="view-launch" class="f-card f-grid">
       <div class="section-title">start a forum in 2 clicks</div>
       <div>
+        <label for="l-mode">privacy mode</label>
+        <select id="l-mode" class="f-input">
+          <option value="public">Public Forum (open read, mirrorable, public_resources)</option>
+          <option value="encrypted">Passphrase-Encrypted Private Group (E2E AES-256-GCM posts, multi-user + optional allowlist)</option>
+          <option value="sealed">Passphrase-Sealed Octra Circle (native sealed_read OCRS1 encrypted assets, owner-gated state)</option>
+        </select>
+      </div>
+      <div>
         <label for="l-title">forum title</label>
         <input id="l-title" class="f-input" type="text" maxlength="80" value="Community Forum">
       </div>
@@ -76,12 +85,32 @@
         <label for="l-cats">categories (comma separated)</label>
         <input id="l-cats" class="f-input" type="text" maxlength="512" value="General, Development, Meta">
       </div>
+      <div id="l-pass-wrap" class="f-grid" hidden>
+        <div>
+          <label for="l-pass">circle passphrase (never leaves your device)</label>
+          <input id="l-pass" class="f-input" type="password" placeholder="enter strong shared passphrase" autocomplete="off">
+        </div>
+        <div id="l-gate-wrap" class="f-row">
+          <label><input id="l-gated" type="checkbox" checked> require member allowlist for posting</label>
+        </div>
+        <div id="l-key-wrap" class="f-row" hidden>
+          <label for="l-keyid">sealed key id</label>
+          <input id="l-keyid" class="f-input" style="width:120px" type="text" value="k1">
+          <label for="l-pad">padding</label>
+          <select id="l-pad" class="f-input" style="width:auto">
+            <option value="4k" selected>4k</option>
+            <option value="16k">16k</option>
+            <option value="32k">32k</option>
+            <option value="none">none</option>
+          </select>
+        </div>
+      </div>
       <div class="f-row">
-        <label><input id="l-ui" type="checkbox" checked> upload built-in circle ui (browsable at oct://circle/index.html)</label>
+        <label><input id="l-ui" type="checkbox" checked> upload built-in circle ui (plain for public/encrypted, OCRS1 encrypted for sealed)</label>
       </div>
       <div class="f-row">
         <button id="btn-launch" class="f-btn primary" type="button">launch forum</button>
-        <span class="f-meta">deploys a public wasm_v1 circle (0.2 OCT deploy fee + init)</span>
+        <span class="f-meta" id="l-hint">deploys a native wasm_v1 circle</span>
       </div>
       <div id="launch-result" class="f-card" hidden></div>
     </section>
@@ -90,6 +119,12 @@
       <div class="f-card f-row">
         <input id="open-id" class="f-input" style="flex:1;min-width:240px" type="text" placeholder="root circle id (oct...)">
         <button id="btn-load" class="f-btn primary" type="button">open</button>
+      </div>
+
+      <div id="e2e-bar" class="f-card f-row" hidden>
+        <span class="f-meta">encrypted forum:</span>
+        <input id="open-pass" class="f-input" style="flex:1;min-width:200px" type="password" placeholder="enter passphrase to decrypt/post" autocomplete="off">
+        <button id="btn-unlock-e2e" class="f-btn primary" type="button">unlock</button>
       </div>
 
       <div id="forum-shell" class="f-grid" hidden>
@@ -138,8 +173,25 @@
     </section>
 
     <section id="view-admin" class="f-card f-grid" hidden>
-      <div class="section-title">shard and moderation</div>
+      <div class="section-title">shard, delegation, and access</div>
       <div id="admin-stats" class="f-meta"></div>
+      <div class="f-card f-grid">
+        <div class="f-title">delegated browser posting key</div>
+        <div class="f-meta">Link a browser posting key from octra.forum so posts are attributed to your real wallet address and receive OCT tips directly.</div>
+        <div class="f-row">
+          <input id="del-addr" class="f-input" style="flex:1" type="text" placeholder="browser poster address (oct...)">
+          <button id="btn-link-poster" class="f-btn primary" type="button">link poster</button>
+          <button id="btn-unlink-poster" class="f-btn" type="button">unlink</button>
+        </div>
+      </div>
+      <div class="f-card f-grid">
+        <div class="f-title">member allowlist (private/gated forums)</div>
+        <div class="f-row">
+          <input id="mem-addr" class="f-input" style="flex:1" type="text" placeholder="member address (oct...)">
+          <button id="btn-mem-add" class="f-btn primary" type="button">allow member</button>
+          <button id="btn-mem-del" class="f-btn" type="button">revoke</button>
+        </div>
+      </div>
       <div class="f-row">
         <button id="btn-spawn-next" class="f-btn primary" type="button">spawn successor shard</button>
         <button id="btn-refresh-flags" class="f-btn" type="button">refresh flags</button>

@@ -1,26 +1,38 @@
 {
   "name": "octra-forum",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "runtime": "wasm_v1",
   "license": "MIT",
   "config_url": "/forum.config.json",
   "llms_txt": "/llms.txt",
   "read_rpc_method": "circle_view",
+  "auth_read_rpc_method": "octra_circleViewAuth",
   "asset_rpc_method": "circle_asset",
+  "sealed_asset_rpc_method": "octra_circleAssetCiphertextAuth",
+  "balance_rpc_method": "octra_balance",
   "write_tx_op_type": "circle_call",
+  "privacy_modes": {
+    "0": "public",
+    "1": "encrypted_passphrase_e2e",
+    "2": "sealed_circle_ocrs1"
+  },
   "views": [
     { "name": "get_meta", "params": [] },
     { "name": "get_threads", "params": ["cat:int (-1=all)", "page:int", "limit:int (1..25)"] },
     { "name": "get_thread", "params": ["tid:int"] },
     { "name": "get_replies", "params": ["tid:int", "offset:int", "limit:int (1..50)"] },
     { "name": "get_user", "params": ["addr:string"] },
+    { "name": "get_delegate", "params": ["addr:string"] },
+    { "name": "get_member", "params": ["addr:string"] },
     { "name": "get_vote", "params": ["tt:int", "tid:int", "seq:int", "addr:string"] },
     { "name": "get_flags", "params": ["offset:int", "limit:int"] },
     { "name": "get_mod_log", "params": ["offset:int", "limit:int"] }
   ],
   "writes": [
-    { "name": "init", "params": ["title", "description", "categories", "prev_circle", "shard_index"] },
+    { "name": "init", "params": ["title", "description", "categories", "prev_circle", "shard_index", "privacy_mode?:0|1|2", "gated?:0|1", "salt?"] },
     { "name": "set_profile", "params": ["name", "bio"] },
+    { "name": "link_poster", "params": ["poster_addr"] },
+    { "name": "unlink_poster", "params": [] },
     { "name": "create_thread", "params": ["cat:int", "title", "body", "media"] },
     { "name": "create_reply", "params": ["tid:int", "parent_seq:int", "body", "media"] },
     { "name": "edit_post", "params": ["tt:int", "tid:int", "seq:int", "title", "body", "media"] },
@@ -31,6 +43,8 @@
     { "name": "set_role", "params": ["addr", "role:0|1|2"] },
     { "name": "set_ban", "params": ["addr", "banned:0|1", "note"] },
     { "name": "set_config", "params": ["title", "description", "categories"] },
+    { "name": "set_member", "params": ["addr", "allow:0|1"] },
+    { "name": "set_gate", "params": ["gated:0|1", "privacy_mode?:0|1|2", "salt?"] },
     { "name": "seal_next", "params": ["next_circle"] },
     { "name": "spawn_next", "params": ["code_b64"] }
   ]
