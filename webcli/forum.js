@@ -11,6 +11,7 @@ const state = {
   cat: -1,
   page: 1,
   thread: null,
+  replyOffset: 0,
   wasmB64: '',
   e2eKey: null
 };
@@ -55,25 +56,37 @@ async function deriveE2eKey(passphrase, salt) {
   );
 }
 
-async function e2eEncrypt(text) {
+function e2eAad(circle, author, field) {
+  return `octra:e2e2:${circle}:${author}:${field}`;
+}
+
+async function e2eEncrypt(text, circle = '', author = '', field = '') {
   if (!state.e2eKey || !text) return text;
   const nonce = crypto.getRandomValues(new Uint8Array(12));
-  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv: nonce }, state.e2eKey, new TextEncoder().encode(text)));
+  const alg = { name: 'AES-GCM', iv: nonce };
+  const useV2 = Boolean(circle && author && field);
+  if (useV2) alg.additionalData = new TextEncoder().encode(e2eAad(circle, author, field));
+  const ct = new Uint8Array(await crypto.subtle.encrypt(alg, state.e2eKey, new TextEncoder().encode(text)));
   const out = new Uint8Array(12 + ct.length);
   out.set(nonce, 0);
   out.set(ct, 12);
-  return 'E2E1:' + bytesToB64(out);
+  return (useV2 ? 'E2E2:' : 'E2E1:') + bytesToB64(out);
 }
 
-async function e2eDecrypt(val) {
-  if (typeof val !== 'string' || !val.startsWith('E2E1:')) return val;
-  if (!state.e2eKey) return '[encrypted - enter passphrase]';
+async function e2eDecrypt(val, circle = '', author = '', field = '') {
+  if (typeof val !== 'string') return { text: val, ok: true };
+  const isV2 = val.startsWith('E2E2:');
+  const isV1 = val.startsWith('E2E1:');
+  if (!isV1 && !isV2) return { text: val, ok: true, plaintext: true };
+  if (!state.e2eKey) return { text: '[encrypted - enter passphrase]', ok: false };
   try {
     const raw = b64ToBytes(val.slice(5));
-    const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: raw.subarray(0, 12) }, state.e2eKey, raw.subarray(12));
-    return new TextDecoder().decode(plain);
+    const alg = { name: 'AES-GCM', iv: raw.subarray(0, 12) };
+    if (isV2 && circle && author && field) alg.additionalData = new TextEncoder().encode(e2eAad(circle, author, field));
+    const plain = await crypto.subtle.decrypt(alg, state.e2eKey, raw.subarray(12));
+    return { text: new TextDecoder().decode(plain), ok: true };
   } catch (_) {
-    return '[encrypted - wrong passphrase]';
+    return { text: '[encrypted - wrong passphrase]', ok: false };
   }
 }
 
@@ -180,9 +193,13 @@ async function loadCircleHtmlBytes() {
   return null;
 }
 
-async function viewCircle(circleId, method, params = []) {
+async function viewCircleRaw(circleId, method, params = []) {
   const r = await apiJson('/api/program/view', { circle_id: circleId, method, params });
-  const val = r.result;
+  return r.result;
+}
+
+async function viewCircle(circleId, method, params = []) {
+  const val = await viewCircleRaw(circleId, method, params);
   return typeof val === 'string' ? JSON.parse(val) : val;
 }
 
@@ -212,6 +229,17 @@ async function waitInitReady(circleId, tries = 22) {
     } catch (_) {}
   }
   throw new Error('timed out waiting for init confirmation');
+}
+
+async function waitReceipt(txHash, tries = 24) {
+  for (let i = 0; i < tries; i++) {
+    await new Promise((r) => setTimeout(r, 2500));
+    try {
+      const r = await apiJson(`/api/program/receipt?tx_hash=${encodeURIComponent(txHash)}`);
+      if (r && typeof r.success === 'boolean') return r;
+    } catch (_) {}
+  }
+  throw new Error(`receipt unavailable for ${txHash}`);
 }
 
 async function uploadCircleUi(circleId, pin, sealedOpts = null) {
@@ -305,9 +333,12 @@ async function launchForum() {
     const salt = isEncrypted ? randHex(16) : '';
     setStatus('step 2/3: initializing forum metadata...');
     await callCircle(circleId, 'init', [title, desc, cats, '', 1, pmode, gated, salt], '0', '10000', pin);
-    await waitInitReady(circleId);
+    const initMeta = await waitInitReady(circleId);
+    if (state.wallet && initMeta.owner !== state.wallet) {
+      throw new Error(`unexpected owner ${initMeta.owner} (expected ${state.wallet})`);
+    }
 
-    if (withUi) {
+    if (withUi && !isEncrypted) {
       setStatus(isSealed ? 'step 3/3: encrypting & uploading sealed UI (OCRS1)...' : 'step 3/3: uploading onchain circle ui...');
       const sOpts = isSealed ? { passphrase: pass, keyId: $('l-keyid').value.trim() || 'k1', padding: $('l-pad').value || '4k' } : null;
       await uploadCircleUi(circleId, pin, sOpts);
@@ -323,8 +354,8 @@ async function launchForum() {
     const info = document.createElement('div');
     info.className = 'f-meta';
     info.textContent = isSealed
-      ? `Open oct://${circleId}/index.html in webcli Circles with your passphrase.`
-      : (isEncrypted ? `Share circle ID + passphrase with members (add members under Manage tab if gated).` : `Open at oct://${circleId}/index.html or https://octra.forum/?c=${circleId}`);
+      ? `Open oct://${circleId}/index.html in Circles with your passphrase.`
+      : (isEncrypted ? `Share circle ID + passphrase with members (add members under Manage tab if gated).` : `Circle ID: ${circleId} (oct://${circleId}/index.html)`);
     const row = document.createElement('div');
     row.className = 'f-row';
     row.style.marginTop = '8px';
@@ -351,7 +382,7 @@ async function launchForum() {
 async function openForum(rootId) {
   if (!CIRCLE_RE.test(rootId)) return setStatus('invalid circle id', true);
   try {
-    setStatus(`loading shard chain from ${rootId}...`);
+    setStatus(`loading linked circles from ${rootId}...`);
     const shards = [];
     const seen = new Set();
     let cur = rootId;
@@ -369,6 +400,7 @@ async function openForum(rootId) {
     state.cat = -1;
     state.page = 1;
     state.thread = null;
+    state.replyOffset = 0;
     state.e2eKey = null;
     $('e2e-bar').hidden = tip.meta.privacy_mode !== 1;
     if (tip.meta.privacy_mode === 1 && $('open-pass').value && tip.meta.salt) {
@@ -378,7 +410,7 @@ async function openForum(rootId) {
     $('tab-admin').hidden = false;
     renderHeader();
     await loadFeed();
-    setStatus(`connected to shard #${tip.meta.shard_index} (${tip.circle})`);
+    setStatus(`connected to circle #${tip.meta.shard_index} (${tip.circle})`);
   } catch (err) {
     setStatus(err.message || String(err), true);
   }
@@ -388,13 +420,13 @@ function renderHeader() {
   const m = state.meta;
   const tag = m.privacy_mode === 2 ? ' [sealed]' : (m.privacy_mode === 1 ? ' [encrypted]' : '');
   $('f-name').textContent = `${m.title || 'Forum'}${tag}${m.gated ? ' [gated]' : ''}${m.archived ? ' [archived]' : ''}`;
-  $('f-desc').textContent = `${m.description || ''} | ${m.thread_count} threads | ${m.post_count} replies | ${m.kv_entries} kv entries`;
+  $('f-desc').textContent = `${m.description || ''} | ${m.thread_count} topics | ${m.post_count} replies | ${m.kv_entries} kv entries`;
   const sel = $('shard-select');
   sel.replaceChildren();
   for (const s of state.shards) {
     const o = document.createElement('option');
     o.value = s.circle;
-    o.textContent = `shard #${s.meta.shard_index}${s.meta.archived ? ' (archive)' : ' (active)'}`;
+    o.textContent = `circle #${s.meta.shard_index}${s.meta.archived ? ' (archive)' : ' (active)'}`;
     o.selected = s.circle === state.activeCircle;
     sel.append(o);
   }
@@ -404,7 +436,7 @@ function renderHeader() {
   bar.replaceChildren();
   const allBtn = document.createElement('button');
   allBtn.className = `f-btn${state.cat === -1 ? ' active' : ''}`;
-  allBtn.textContent = 'all';
+  allBtn.textContent = 'recent';
   allBtn.onclick = () => { state.cat = -1; state.page = 1; renderHeader(); loadFeed(); };
   bar.append(allBtn);
   (m.categories || []).forEach((c, idx) => {
@@ -419,7 +451,7 @@ function renderHeader() {
     ntCat.append(o);
   });
   $('btn-new-thread').hidden = Boolean(m.archived);
-  $('admin-stats').textContent = `shard #${m.shard_index} | circle ${state.activeCircle} | owner ${m.owner} | mode ${m.privacy_mode || 0} | gated ${Boolean(m.gated)} | kv ${m.kv_entries} (${m.kv_bytes} B)`;
+  $('admin-stats').textContent = `circle #${m.shard_index} | ${state.activeCircle} | owner ${m.owner} | mode ${m.privacy_mode || 0} | gated ${Boolean(m.gated)} | kv ${m.kv_entries} (${m.kv_bytes} B)`;
 }
 
 async function loadFeed() {
@@ -429,53 +461,109 @@ async function loadFeed() {
   const list = $('thread-list');
   list.replaceChildren();
   if (!data.threads.length) {
-    list.textContent = 'no threads yet';
+    list.textContent = 'no topics yet';
     return;
   }
   const cats = state.meta.categories || [];
   for (const t of data.threads) {
-    const decTitle = await e2eDecrypt(t.title);
+    const dec = t.hidden ? { text: '[hidden]', ok: true } : await e2eDecrypt(t.title, state.activeCircle, t.author, 'title');
     const row = document.createElement('div');
     row.className = 'f-thread';
-    row.onclick = () => openThread(t.tid);
+    row.onclick = () => openThread(t.tid, 0);
     const title = document.createElement('div');
     title.className = 'f-title';
-    title.textContent = `${t.pinned ? '[pin] ' : ''}${t.locked ? '[locked] ' : ''}${t.hidden ? '[hidden] ' : ''}${decTitle}`;
+    title.textContent = `${t.pinned ? '[pin] ' : ''}${t.locked ? '[locked] ' : ''}${t.hidden ? '[hidden] ' : ''}${dec.text}`;
     const meta = document.createElement('div');
     meta.className = 'f-meta';
-    meta.textContent = `#${t.tid} | ${cats[t.cat] || 'General'} | ${t.author_name || shortAddr(t.author)} | score ${t.score} | tips ${fmtOct(t.tips)} | ${t.replies} replies`;
+    meta.textContent = `#${t.tid} | ${cats[t.cat] || 'General'} | ${t.author_name || shortAddr(t.author)} (${shortAddr(t.author)}) | score ${t.score} | tips ${fmtOct(t.tips)} | ${t.replies} replies`;
     row.append(title, meta);
     list.append(row);
+  }
+  const totalPages = Math.max(1, Math.ceil((data.total || 0) / 20));
+  if (totalPages > 1) {
+    const pg = document.createElement('div');
+    pg.className = 'f-between';
+    pg.style.marginTop = '10px';
+    const info = document.createElement('span');
+    info.className = 'f-meta';
+    info.textContent = `page ${state.page} of ${totalPages} (${data.total} topics)`;
+    const btns = document.createElement('div');
+    btns.className = 'f-row';
+    if (state.page > 1) {
+      const bPrev = document.createElement('button');
+      bPrev.className = 'f-btn'; bPrev.textContent = 'prev';
+      bPrev.onclick = () => { state.page -= 1; loadFeed(); };
+      btns.append(bPrev);
+    }
+    if (state.page < totalPages) {
+      const bNext = document.createElement('button');
+      bNext.className = 'f-btn'; bNext.textContent = 'next';
+      bNext.onclick = () => { state.page += 1; loadFeed(); };
+      btns.append(bNext);
+    }
+    pg.append(info, btns);
+    list.append(pg);
   }
 }
 
 async function loadMediaImg(mediaPath) {
   if (!mediaPath) return null;
   let cid = state.activeCircle;
-  let path = mediaPath;
+  let p = mediaPath;
   if (mediaPath.startsWith('oct://')) {
     cid = mediaPath.slice(6, 53);
-    path = mediaPath.slice(53);
+    p = mediaPath.slice(53);
   }
+  if (!CIRCLE_RE.test(cid)) return null;
+  const kv = p.match(/^\/kv\/(\d+)$/);
+  if (kv) {
+    try {
+      const raw = await viewCircleRaw(cid, 'get_media', [Number(kv[1])]);
+      if (typeof raw !== 'string') return null;
+      const nl = raw.indexOf('\n');
+      if (nl < 1) return null;
+      let ct = raw.slice(0, nl);
+      let bytes = b64ToBytes(raw.slice(nl + 1));
+      if (ct === 'application/octet-stream') {
+        if (!state.e2eKey) return null;
+        const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: bytes.subarray(0, 12) }, state.e2eKey, bytes.subarray(12));
+        bytes = new Uint8Array(plain);
+        ct = 'image/webp';
+      }
+      if (!/^image\/(webp|jpeg|png|gif)$/i.test(ct)) return null;
+      const img = document.createElement('img');
+      img.className = 'f-media';
+      img.src = URL.createObjectURL(new Blob([bytes], { type: ct }));
+      img.alt = p;
+      return img;
+    } catch (_) {
+      return null;
+    }
+  }
+  if (!p.startsWith('/media/')) return null;
   try {
-    const a = await apiJson(`/api/circle/asset?circle_id=${encodeURIComponent(cid)}&path=${encodeURIComponent(path)}`);
+    const a = await apiJson(`/api/circle/asset?circle_id=${encodeURIComponent(cid)}&path=${encodeURIComponent(p)}`);
     if (!a || !a.body_b64) return null;
+    const ct = a.content_type || '';
+    const sameCircle = cid === state.activeCircle;
+    const okCt = /^image\/(png|jpeg|webp|gif)$/i.test(ct) || (sameCircle && /^image\/svg\+xml$/i.test(ct));
+    if (!okCt) return null;
     const raw = b64ToBytes(a.body_b64);
-    const blob = new Blob([raw], { type: a.content_type || 'image/svg+xml' });
     const img = document.createElement('img');
     img.className = 'f-media';
-    img.src = URL.createObjectURL(blob);
-    img.alt = path;
+    img.src = URL.createObjectURL(new Blob([raw], { type: ct }));
+    img.alt = p;
     return img;
   } catch (_) {
     return null;
   }
 }
 
-async function openThread(tid) {
-  setStatus(`loading thread #${tid}...`);
+async function openThread(tid, offset = 0) {
+  state.replyOffset = offset;
+  setStatus(`loading topic #${tid}...`);
   const th = await viewCircle(state.activeCircle, 'get_thread', [tid]);
-  const rp = await viewCircle(state.activeCircle, 'get_replies', [tid, 0, 50]);
+  const rp = await viewCircle(state.activeCircle, 'get_replies', [tid, offset, 50]);
   state.thread = th;
   $('thread-list').hidden = true;
   const box = $('thread-detail');
@@ -484,12 +572,15 @@ async function openThread(tid) {
 
   const back = document.createElement('button');
   back.className = 'f-btn';
-  back.textContent = 'back to threads';
+  back.textContent = 'back to topics';
   back.onclick = () => loadFeed();
+
+  const decTitle = th.hidden ? { text: '[hidden]' } : await e2eDecrypt(th.title, state.activeCircle, th.author, 'title');
+  const decBody = th.hidden ? { text: '[hidden by moderator]' } : await e2eDecrypt(th.body, state.activeCircle, th.author, 'body');
 
   const head = document.createElement('div');
   head.className = 'f-title';
-  head.textContent = `#${th.tid} ${await e2eDecrypt(th.title)}`;
+  head.textContent = `#${th.tid} ${decTitle.text}`;
 
   const info = document.createElement('div');
   info.className = 'f-meta';
@@ -497,7 +588,7 @@ async function openThread(tid) {
 
   const body = document.createElement('div');
   body.className = 'f-body';
-  body.textContent = th.hidden ? '[hidden by moderator]' : await e2eDecrypt(th.body);
+  body.textContent = decBody.text;
 
   box.append(back, head, info, body);
   if (!th.hidden && th.media) {
@@ -534,10 +625,11 @@ async function openThread(tid) {
     d.className = `f-reply${r.parent > 0 ? ' nested' : ''}`;
     const rm = document.createElement('div');
     rm.className = 'f-meta';
-    rm.textContent = `#${r.seq}${r.parent ? ` -> #${r.parent}` : ''} | ${r.author_name || shortAddr(r.author)} | score ${r.score} | tips ${fmtOct(r.tips)}`;
+    rm.textContent = `#${r.seq}${r.parent ? ` -> #${r.parent}` : ''} | ${r.author_name || shortAddr(r.author)} (${shortAddr(r.author)}) | score ${r.score} | tips ${fmtOct(r.tips)}`;
+    const decR = r.hidden ? { text: '[hidden]' } : await e2eDecrypt(r.body, state.activeCircle, r.author, 'body');
     const rb = document.createElement('div');
     rb.className = 'f-body';
-    rb.textContent = r.hidden ? '[hidden]' : await e2eDecrypt(r.body);
+    rb.textContent = decR.text;
     d.append(rm, rb);
     if (!r.hidden && r.media) {
       const img = await loadMediaImg(r.media);
@@ -561,6 +653,31 @@ async function openThread(tid) {
     box.append(d);
   }
 
+  if (offset > 0 || rp.next_offset > 0) {
+    const pg = document.createElement('div');
+    pg.className = 'f-between';
+    pg.style.marginTop = '10px';
+    const lbl = document.createElement('span');
+    lbl.className = 'f-meta';
+    lbl.textContent = `replies ${offset + 1}-${offset + rp.replies.length} of ${rp.total}`;
+    const btns = document.createElement('div');
+    btns.className = 'f-row';
+    if (offset > 0) {
+      const bPrev = document.createElement('button');
+      bPrev.className = 'f-btn'; bPrev.textContent = 'prev replies';
+      bPrev.onclick = () => openThread(tid, Math.max(0, offset - 50));
+      btns.append(bPrev);
+    }
+    if (rp.next_offset > 0) {
+      const bNext = document.createElement('button');
+      bNext.className = 'f-btn'; bNext.textContent = 'more replies';
+      bNext.onclick = () => openThread(tid, rp.next_offset);
+      btns.append(bNext);
+    }
+    pg.append(lbl, btns);
+    box.append(pg);
+  }
+
   if (!state.meta.archived && !th.locked) {
     const form = document.createElement('div');
     form.className = 'f-grid';
@@ -575,7 +692,9 @@ async function openThread(tid) {
     sb.onclick = async () => {
       if (!ta.value.trim()) return;
       if (state.meta.privacy_mode === 1 && !state.e2eKey) return setStatus('unlock passphrase before posting', true);
-      const payload = await e2eEncrypt(ta.value.trim());
+      const payload = state.meta.privacy_mode === 1
+        ? await e2eEncrypt(ta.value.trim(), state.activeCircle, state.wallet, 'body')
+        : ta.value.trim();
       await callCircle(state.activeCircle, 'create_reply', [th.tid, 0, payload, '']);
       ta.value = '';
       setStatus('reply submitted (refresh after epoch)');
@@ -583,38 +702,94 @@ async function openThread(tid) {
     form.append(ta, sb);
     box.append(form);
   }
-  setStatus(`loaded thread #${tid}`);
+  setStatus(`loaded topic #${tid}`);
 }
 
 async function spawnSuccessor() {
   try {
-    const codeB64 = await loadWasmB64();
-    const pin = await askPin('spawn successor shard', `archives shard #${state.meta.shard_index} and spawns shard #${state.meta.shard_index + 1} onchain`);
-    if (!pin) return;
-    setStatus('spawning successor circle onchain...');
-    await callCircle(state.activeCircle, 'spawn_next', [codeB64], '0', '10000', pin);
-    let nextId = '';
-    for (let i = 0; i < 20; i++) {
-      await new Promise((r) => setTimeout(r, 2500));
-      const m = await viewCircle(state.activeCircle, 'get_meta', []);
-      if (m.next_circle) { nextId = m.next_circle; break; }
+    const m = state.meta;
+    if (state.wallet && m.owner !== state.wallet) {
+      throw new Error('only the circle owner can roll over to a successor circle');
     }
-    if (!nextId) throw new Error('timed out waiting for spawned next_circle');
-    setStatus(`initializing shard #${state.meta.shard_index + 1} (${nextId})...`);
+    const codeB64 = await loadWasmB64();
+    const pin = await askPin('staged circle rollover', `spawns circle #${m.shard_index + 1}, restores policy & users, then seals circle #${m.shard_index}`);
+    if (!pin) return;
+
+    setStatus('step 1/5: spawning successor circle onchain...');
+    const sp = await callCircle(state.activeCircle, 'spawn_next', [codeB64], '0', '10000', pin);
+    const spTx = sp.tx_hash || sp.hash;
+    if (!spTx) throw new Error('spawn_next did not return tx_hash');
+    const rcpt = await waitReceipt(spTx);
+    if (!rcpt.success || !CIRCLE_RE.test(rcpt.return_value || '')) {
+      throw new Error(`spawn_next failed: ${rcpt.error || rcpt.return_value || 'invalid child id'}`);
+    }
+    const nextId = rcpt.return_value;
+
+    setStatus(`step 2/5: initializing circle #${m.shard_index + 1} (${nextId})...`);
     await callCircle(nextId, 'init', [
-      state.meta.title,
-      state.meta.description,
-      (state.meta.categories || ['General']).join('\n'),
+      m.title,
+      m.description,
+      (m.categories || ['General']).join('\n'),
       state.activeCircle,
-      state.meta.shard_index + 1,
-      Number(state.meta.privacy_mode || 0),
-      state.meta.gated ? 1 : 0,
-      state.meta.salt || ''
+      m.shard_index + 1,
+      Number(m.privacy_mode || 0),
+      m.gated ? 1 : 0,
+      m.salt || ''
     ], '0', '10000', pin);
-    await waitInitReady(nextId);
-    if (state.meta.privacy_mode !== 2) await uploadCircleUi(nextId, pin);
+    const childMeta = await waitInitReady(nextId);
+    if (state.wallet && childMeta.owner !== state.wallet) {
+      throw new Error(`aborting rollover: child owner mismatch (${childMeta.owner})`);
+    }
+
+    setStatus('step 3/5: restoring anti-spam policy...');
+    const pFlags = (m.media_enabled === false ? 1 : 0) | (m.reg_paused ? 2 : 0) | (m.read_only ? 4 : 0);
+    const polCall = await callCircle(nextId, 'set_policy', [
+      Number(m.reg_cooldown || 0),
+      Number(m.post_cooldown || 0),
+      Number(m.min_rep_topic || 0),
+      Number(m.min_rep_media || 0),
+      Number(m.min_rep_vote || 0),
+      pFlags,
+      Number(m.max_media_kb || 60)
+    ], '0', '10000', pin);
+    if (polCall.tx_hash) {
+      const pr = await waitReceipt(polCall.tx_hash);
+      if (!pr.success) throw new Error(`set_policy failed: ${pr.error || 'unknown'}`);
+    }
+
+    setStatus('step 4/5: migrating users and roles...');
+    const totalUsers = Number(m.indexed_users || m.user_count || 0);
+    const pages = Math.max(1, Math.ceil(totalUsers / 50));
+    for (let page = 1; page <= pages; page++) {
+      const pd = await viewCircle(state.activeCircle, 'get_users', [page, 50]);
+      for (const u of (pd.users || [])) {
+        if (!CIRCLE_RE.test(u.addr || '')) continue;
+        const allowed = m.gated ? Boolean(await viewCircle(state.activeCircle, 'get_member', [u.addr]).catch(() => false)) : false;
+        const acc = await viewCircle(state.activeCircle, 'get_account', [u.addr]).catch(() => null);
+        const rf = (Number(u.role || 0) & 3) | (u.banned ? 4 : 0) | (allowed ? 8 : 0);
+        const handle = acc?.exists ? (acc.handle || '') : (u.handle || '');
+        const packed = acc?.exists && acc.vault ? `${acc.main_addr || ''}\n${acc.proof_tx || ''}\n${acc.vault}` : '';
+        const imp = await callCircle(nextId, 'import_user', [
+          u.addr, rf, Number(u.rep || 0), Number(u.posts || 0),
+          u.name || '', u.bio || '', handle, packed
+        ], '0', '10000', pin);
+        if (imp.tx_hash) {
+          const ir = await waitReceipt(imp.tx_hash);
+          if (!ir.success) throw new Error(`import_user failed for ${u.addr}: ${ir.error || 'unknown'}`);
+        }
+      }
+    }
+
+    if (m.privacy_mode === 0) await uploadCircleUi(nextId, pin);
+
+    setStatus(`step 5/5: sealing parent circle to ${nextId}...`);
+    const seal = await callCircle(state.activeCircle, 'seal_next', [nextId], '0', '10000', pin);
+    if (seal.tx_hash) {
+      const sr = await waitReceipt(seal.tx_hash);
+      if (!sr.success) throw new Error(`seal_next failed: ${sr.error || 'unknown'}`);
+    }
     await openForum(state.rootCircle);
-    setStatus(`rolled over to ${nextId}`);
+    setStatus(`rolled over cleanly to ${nextId}`);
   } catch (err) {
     setStatus(err.message || String(err), true);
   }
@@ -656,9 +831,18 @@ $('btn-unlock-e2e').onclick = async () => {
   if (!state.meta?.salt) return;
   const pass = $('open-pass').value;
   state.e2eKey = pass ? await deriveE2eKey(pass, state.meta.salt) : null;
-  if (state.thread) await openThread(state.thread.tid);
+  let warn = '';
+  if (state.e2eKey) {
+    const sample = await viewCircle(state.activeCircle, 'get_threads', [-1, 1, 1]).catch(() => null);
+    const first = sample?.threads?.[0];
+    if (first && typeof first.title === 'string' && (first.title.startsWith('E2E1:') || first.title.startsWith('E2E2:'))) {
+      const check = await e2eDecrypt(first.title, state.activeCircle, first.author, 'title');
+      if (!check.ok) warn = ' (warning: did not decrypt existing topic #1 — check passphrase)';
+    }
+  }
+  if (state.thread) await openThread(state.thread.tid, state.replyOffset);
   else await loadFeed();
-  setStatus(state.e2eKey ? 'passphrase unlocked in memory' : 'passphrase cleared');
+  setStatus(state.e2eKey ? `passphrase unlocked in memory${warn}` : 'passphrase cleared', Boolean(warn));
 };
 $('shard-select').onchange = async () => {
   state.activeCircle = $('shard-select').value;
@@ -671,8 +855,10 @@ $('btn-cancel-thread').onclick = () => { $('compose-box').hidden = true; };
 $('btn-submit-thread').onclick = async () => {
   try {
     if (state.meta.privacy_mode === 1 && !state.e2eKey) return setStatus('unlock passphrase before posting', true);
-    const title = await e2eEncrypt($('nt-title').value.trim());
-    const body = await e2eEncrypt($('nt-body').value.trim());
+    const rawT = $('nt-title').value.trim();
+    const rawB = $('nt-body').value.trim();
+    const title = state.meta.privacy_mode === 1 ? await e2eEncrypt(rawT, state.activeCircle, state.wallet, 'title') : rawT;
+    const body = state.meta.privacy_mode === 1 ? await e2eEncrypt(rawB, state.activeCircle, state.wallet, 'body') : rawB;
     await callCircle(state.activeCircle, 'create_thread', [
       Number($('nt-cat').value), title, body, $('nt-media').value.trim()
     ]);
@@ -680,7 +866,7 @@ $('btn-submit-thread').onclick = async () => {
     $('nt-title').value = '';
     $('nt-body').value = '';
     $('nt-media').value = '';
-    setStatus('thread submitted (refresh after epoch)');
+    setStatus('topic submitted (refresh after epoch)');
   } catch (err) { setStatus(err.message, true); }
 };
 $('btn-profile').onclick = () => { $('profile-box').hidden = !$('profile-box').hidden; };
@@ -690,20 +876,6 @@ $('btn-save-profile').onclick = async () => {
     await callCircle(state.activeCircle, 'set_profile', [$('pr-name').value.trim(), $('pr-bio').value.trim()]);
     $('profile-box').hidden = true;
     setStatus('profile submitted');
-  } catch (err) { setStatus(err.message, true); }
-};
-$('btn-link-poster').onclick = async () => {
-  try {
-    const a = $('del-addr').value.trim();
-    if (!CIRCLE_RE.test(a)) return setStatus('invalid poster address', true);
-    await callCircle(state.activeCircle, 'link_poster', [a]);
-    setStatus(`linked delegated poster ${a}`);
-  } catch (err) { setStatus(err.message, true); }
-};
-$('btn-unlink-poster').onclick = async () => {
-  try {
-    await callCircle(state.activeCircle, 'unlink_poster', []);
-    setStatus('unlinked delegated poster');
   } catch (err) { setStatus(err.message, true); }
 };
 $('btn-mem-add').onclick = async () => {

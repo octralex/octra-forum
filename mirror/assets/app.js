@@ -2,15 +2,21 @@
   'use strict';
   const CIRCLE_RE = /^oct[1-9A-HJ-NP-Za-km-z]{44}$/;
   const HANDLE_RE = /^[a-zA-Z0-9_-]{3,32}$/;
-  const RESERVED_NAMES = new Set(['octra', 'octralabs', 'octralex', 'lambda0xe']);
-  const isReservedName = (s) => RESERVED_NAMES.has(String(s || '').toLowerCase().replace(/[\s_.-]+/g, ''));
+  const RESERVED_NAMES = new Set([
+    'octra', 'octralabs', 'octralex', 'lambdaoxe',
+    'octrateam', 'octraadmin', 'octraofficial', 'octrasupport'
+  ]);
+  const normReserved = (s) => String(s || '').toLowerCase()
+    .replace(/0/g, 'o').replace(/1/g, 'l').replace(/3/g, 'e').replace(/4/g, 'a').replace(/5/g, 's')
+    .replace(/[^a-z0-9]+/g, '');
+  const isReservedName = (s) => RESERVED_NAMES.has(normReserved(s));
   const ROLE = ['Member', 'Moderator', 'Admin'];
   const FLAG_ST = ['Open', 'Resolved', 'Dismissed'];
   const B58 = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
   const PKCS8_PREFIX = Uint8Array.from([0x30,0x2e,0x02,0x01,0x00,0x30,0x05,0x06,0x03,0x2b,0x65,0x70,0x04,0x22,0x04,0x20]);
+  const SPKI_PREFIX = Uint8Array.from([0x30,0x2a,0x30,0x05,0x06,0x03,0x2b,0x65,0x70,0x03,0x21,0x00]);
   const PAD_BYTES = { '4k': 4096, '16k': 16384, '32k': 32768, '128k': 131072 };
-  const SESSION_KEY = 'octra_forum_acct_v2';
-  const PENDING_KEY = 'octra_forum_pending_reg_v2';
+  const LEGACY_SESSION_KEY = 'octra_forum_acct_v2';
   const $ = (id) => document.getElementById(id);
 
   const st = {
@@ -22,6 +28,7 @@
     shards: [],
     shardIdx: 1,
     active: null,
+    chainTruncated: false,
     assetCache: new Map(),
     viewCache: new Map(),
     balCache: new Map(),
@@ -30,6 +37,7 @@
     funderCache: new Map(),
     e2eKey: null,
     e2eCircle: '',
+    e2eWarn: '',
     userRole: 0,
     replyParent: 0,
     regPollTimer: null,
@@ -50,9 +58,119 @@
   const esc = (s) => String(s ?? '')
     .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
-
+  const num = (v, def = 0) => {
+    const n = Number(v);
+    return Number.isFinite(n) ? Math.trunc(n) : def;
+  };
+  const bigStr = (v) => {
+    const s = String(v ?? '0').trim();
+    return /^\d+$/.test(s) ? s : '0';
+  };
+  const str = (v) => (typeof v === 'string' ? v : '');
+  const utf8Len = (s) => new TextEncoder().encode(String(s || '')).length;
+  const unitLabel = () => st.cfg?.unit || 'OCT';
   const shortAddr = (a) => a && a.length > 16 ? `${a.slice(0, 9)}...${a.slice(-5)}` : (a || '');
   const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  function sessionKey() { return `octra_forum_acct_v3:${st.rootCircle}`; }
+  function pendingKey() { return `octra_forum_pending_reg_v3:${st.rootCircle}`; }
+
+  function normMeta(m) {
+    if (!m || typeof m !== 'object') return {};
+    return {
+      version: str(m.version),
+      initialized: Boolean(m.initialized),
+      archived: Boolean(m.archived),
+      shard_index: Math.max(1, num(m.shard_index, 1)),
+      owner: str(m.owner),
+      title: str(m.title),
+      description: str(m.description),
+      categories: Array.isArray(m.categories) ? m.categories.map((c) => str(c)).filter(Boolean) : ['General'],
+      prev_circle: str(m.prev_circle),
+      next_circle: str(m.next_circle),
+      thread_count: Math.max(0, num(m.thread_count)),
+      post_count: Math.max(0, num(m.post_count)),
+      flag_count: Math.max(0, num(m.flag_count)),
+      mod_count: Math.max(0, num(m.mod_count)),
+      user_count: Math.max(0, num(m.user_count)),
+      indexed_users: Math.max(0, num(m.indexed_users)),
+      kv_entries: Math.max(0, num(m.kv_entries)),
+      kv_bytes: Math.max(0, num(m.kv_bytes)),
+      privacy_mode: Math.max(0, num(m.privacy_mode)),
+      gated: Boolean(m.gated),
+      salt: str(m.salt),
+      media_count: Math.max(0, num(m.media_count)),
+      reg_cooldown: Math.max(0, num(m.reg_cooldown)),
+      post_cooldown: Math.max(0, num(m.post_cooldown)),
+      min_rep_topic: num(m.min_rep_topic),
+      min_rep_media: num(m.min_rep_media),
+      min_rep_vote: num(m.min_rep_vote),
+      media_enabled: m.media_enabled !== false,
+      reg_paused: Boolean(m.reg_paused),
+      read_only: Boolean(m.read_only),
+      max_media_kb: Math.min(60, Math.max(8, num(m.max_media_kb, 60))),
+      epoch: Math.max(0, num(m.epoch))
+    };
+  }
+
+  function normThread(t) {
+    if (!t || typeof t !== 'object') return null;
+    return {
+      tid: Math.max(0, num(t.tid)),
+      cat: Math.max(0, num(t.cat)),
+      author: str(t.author),
+      author_name: str(t.author_name),
+      author_role: Math.max(0, Math.min(2, num(t.author_role))),
+      created: Math.max(0, num(t.created)),
+      edited: Math.max(0, num(t.edited)),
+      locked: Boolean(t.locked),
+      pinned: Boolean(t.pinned),
+      hidden: Boolean(t.hidden),
+      score: num(t.score),
+      tips: bigStr(t.tips),
+      replies: Math.max(0, num(t.replies)),
+      title: str(t.title),
+      body: str(t.body),
+      media: str(t.media)
+    };
+  }
+
+  function normReply(r) {
+    if (!r || typeof r !== 'object') return null;
+    return {
+      seq: Math.max(0, num(r.seq)),
+      parent: Math.max(0, num(r.parent)),
+      author: str(r.author),
+      author_name: str(r.author_name),
+      author_role: Math.max(0, Math.min(2, num(r.author_role))),
+      created: Math.max(0, num(r.created)),
+      edited: Math.max(0, num(r.edited)),
+      hidden: Boolean(r.hidden),
+      score: num(r.score),
+      tips: bigStr(r.tips),
+      body: str(r.body),
+      media: str(r.media)
+    };
+  }
+
+  function normUser(u) {
+    if (!u || typeof u !== 'object') return null;
+    return {
+      addr: str(u.addr),
+      exists: Boolean(u.exists),
+      handle: str(u.handle),
+      role: Math.max(0, Math.min(2, num(u.role))),
+      banned: Boolean(u.banned),
+      joined: Math.max(0, num(u.joined)),
+      last_post: Math.max(0, num(u.last_post)),
+      rep: num(u.rep),
+      posts: Math.max(0, num(u.posts)),
+      tips_in: bigStr(u.tips_in),
+      tips_out: bigStr(u.tips_out),
+      name: str(u.name),
+      bio: str(u.bio)
+    };
+  }
 
   function bytesToB64(bytes) {
     let bin = '';
@@ -77,6 +195,14 @@
   function randHex(len) {
     const b = crypto.getRandomValues(new Uint8Array(len));
     return Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
+  }
+
+  function genStrongPassphrase() {
+    const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%^&*-_';
+    const out = [];
+    const buf = crypto.getRandomValues(new Uint8Array(24));
+    for (const x of buf) out.push(chars[x % chars.length]);
+    return out.join('');
   }
 
   async function sha256(bytes) {
@@ -123,6 +249,18 @@
     return crypto.subtle.importKey('pkcs8', der, 'Ed25519', true, ['sign']);
   }
 
+  async function verifyKeypairMatch(cryptoKey, pubBytes) {
+    if (pubBytes.length !== 32) throw new Error('public key must be 32 bytes');
+    const spki = new Uint8Array(SPKI_PREFIX.length + 32);
+    spki.set(SPKI_PREFIX, 0);
+    spki.set(pubBytes, SPKI_PREFIX.length);
+    const pubKey = await crypto.subtle.importKey('spki', spki, 'Ed25519', false, ['verify']);
+    const msg = new TextEncoder().encode('octra-forum-key-check');
+    const sig = await crypto.subtle.sign('Ed25519', cryptoKey, msg);
+    const ok = await crypto.subtle.verify('Ed25519', pubKey, sig, msg);
+    if (!ok) throw new Error('private key does not match public key');
+  }
+
   async function generateKeypair() {
     if (!crypto?.subtle) throw new Error('WebCrypto unavailable');
     const kp = await crypto.subtle.generateKey('Ed25519', true, ['sign', 'verify']);
@@ -146,7 +284,7 @@
     const nonce = crypto.getRandomValues(new Uint8Array(12));
     const mat = await crypto.subtle.importKey('raw', enc.encode(password), 'PBKDF2', false, ['deriveKey']);
     const key = await crypto.subtle.deriveKey(
-      { name: 'PBKDF2', salt, iterations: 210000, hash: 'SHA-256' },
+      { name: 'PBKDF2', salt, iterations: 600000, hash: 'SHA-256' },
       mat, { name: 'AES-GCM', length: 256 }, false, ['encrypt']
     );
     const plain = new Uint8Array(64);
@@ -155,11 +293,15 @@
     const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv: nonce }, key, plain));
     const out = new Uint8Array(16 + 12 + ct.length);
     out.set(salt, 0); out.set(nonce, 16); out.set(ct, 28);
-    return 'V1:' + bytesToB64(out);
+    return 'V2:' + bytesToB64(out);
   }
 
   async function decryptVault(blob, password) {
-    if (typeof blob !== 'string' || !blob.startsWith('V1:')) throw new Error('unsupported vault format');
+    if (typeof blob !== 'string') throw new Error('unsupported vault format');
+    let iters = 0;
+    if (blob.startsWith('V2:')) iters = 600000;
+    else if (blob.startsWith('V1:')) iters = 210000;
+    else throw new Error('unsupported vault format');
     const raw = b64ToBytes(blob.slice(3));
     if (raw.length < 16 + 12 + 64 + 16) throw new Error('corrupted vault');
     const salt = raw.subarray(0, 16);
@@ -167,7 +309,7 @@
     const ct = raw.subarray(28);
     const mat = await crypto.subtle.importKey('raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveKey']);
     const key = await crypto.subtle.deriveKey(
-      { name: 'PBKDF2', salt, iterations: 210000, hash: 'SHA-256' },
+      { name: 'PBKDF2', salt, iterations: iters, hash: 'SHA-256' },
       mat, { name: 'AES-GCM', length: 256 }, false, ['decrypt']
     );
     const plain = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: nonce }, key, ct));
@@ -190,24 +332,36 @@
     );
   }
 
-  async function e2eEncrypt(text) {
-    if (!st.e2eKey || !text) return text;
-    const nonce = crypto.getRandomValues(new Uint8Array(12));
-    const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv: nonce }, st.e2eKey, new TextEncoder().encode(text)));
-    const out = new Uint8Array(12 + ct.length);
-    out.set(nonce, 0); out.set(ct, 12);
-    return 'E2E1:' + bytesToB64(out);
+  function e2eAad(circle, author, field) {
+    return `octra:e2e2:${circle}:${author}:${field}`;
   }
 
-  async function e2eDecrypt(val) {
-    if (typeof val !== 'string' || !val.startsWith('E2E1:')) return val;
-    if (!st.e2eKey) return '[encrypted - enter passphrase above]';
+  async function e2eEncrypt(text, circle = '', author = '', field = '') {
+    if (!st.e2eKey || !text) return text;
+    const nonce = crypto.getRandomValues(new Uint8Array(12));
+    const alg = { name: 'AES-GCM', iv: nonce };
+    const useV2 = Boolean(circle && author && field);
+    if (useV2) alg.additionalData = new TextEncoder().encode(e2eAad(circle, author, field));
+    const ct = new Uint8Array(await crypto.subtle.encrypt(alg, st.e2eKey, new TextEncoder().encode(text)));
+    const out = new Uint8Array(12 + ct.length);
+    out.set(nonce, 0); out.set(ct, 12);
+    return (useV2 ? 'E2E2:' : 'E2E1:') + bytesToB64(out);
+  }
+
+  async function e2eDecrypt(val, circle = '', author = '', field = '') {
+    if (typeof val !== 'string') return { text: '', ok: true, plaintext: true };
+    const isV2 = val.startsWith('E2E2:');
+    const isV1 = val.startsWith('E2E1:');
+    if (!isV1 && !isV2) return { text: val, ok: true, plaintext: true };
+    if (!st.e2eKey) return { text: '[encrypted - enter passphrase above]', ok: false, plaintext: false };
     try {
       const raw = b64ToBytes(val.slice(5));
-      const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: raw.subarray(0, 12) }, st.e2eKey, raw.subarray(12));
-      return new TextDecoder().decode(plain);
+      const alg = { name: 'AES-GCM', iv: raw.subarray(0, 12) };
+      if (isV2 && circle && author && field) alg.additionalData = new TextEncoder().encode(e2eAad(circle, author, field));
+      const plain = await crypto.subtle.decrypt(alg, st.e2eKey, raw.subarray(12));
+      return { text: new TextDecoder().decode(plain), ok: true, plaintext: false };
     } catch (_) {
-      return '[encrypted - wrong passphrase]';
+      return { text: '[encrypted - wrong passphrase]', ok: false, plaintext: false };
     }
   }
 
@@ -254,18 +408,20 @@
     return 160000;
   }
 
-  function parseOctRaw(val) {
+  function parseUnitRaw(val) {
     const s = String(val || '').trim();
     if (!/^\d+(\.\d+)?$/.test(s)) return null;
+    const dec = Math.max(0, num(st.cfg?.unit_decimals, 6));
     const [w, f = ''] = s.split('.');
-    return (BigInt(w || '0') * 1000000n + BigInt(f.padEnd(6, '0').slice(0, 6))).toString();
+    return (BigInt(w || '0') * (10n ** BigInt(dec)) + BigInt(f.padEnd(dec, '0').slice(0, dec))).toString();
   }
 
   function fmtUnit(raw, compact = false) {
-    const dec = Number(st.cfg?.unit_decimals ?? 6);
-    const unit = st.cfg?.unit || 'OCT';
-    const v = BigInt(raw || 0);
+    const dec = Math.max(0, num(st.cfg?.unit_decimals, 6));
+    const unit = unitLabel();
+    const v = BigInt(bigStr(raw));
     if (v === 0n) return `0 ${unit}`;
+    if (dec === 0) return `${v.toString()} ${unit}`;
     const s = v.toString().padStart(dec + 1, '0');
     const whole = s.slice(0, -dec);
     let frac = s.slice(-dec).replace(/0+$/, '');
@@ -279,8 +435,13 @@
 
   function saveSession() {
     try {
-      sessionStorage.removeItem(SESSION_KEY);
-      localStorage.removeItem(SESSION_KEY);
+      const k = sessionKey();
+      sessionStorage.removeItem(k);
+      localStorage.removeItem(k);
+      if (!st.customCircle) {
+        sessionStorage.removeItem(LEGACY_SESSION_KEY);
+        localStorage.removeItem(LEGACY_SESSION_KEY);
+      }
       if (!st.account.signedIn) return;
       const data = JSON.stringify({
         handle: st.account.handle,
@@ -289,32 +450,40 @@
         pubB64: st.account.pubB64,
         persist: st.account.persist
       });
-      (st.account.persist ? localStorage : sessionStorage).setItem(SESSION_KEY, data);
+      (st.account.persist ? localStorage : sessionStorage).setItem(k, data);
     } catch (_) {}
   }
 
   async function restoreSession() {
     try {
-      const raw = JSON.parse(localStorage.getItem(SESSION_KEY) || sessionStorage.getItem(SESSION_KEY) || 'null');
+      const k = sessionKey();
+      let rawStr = localStorage.getItem(k) || sessionStorage.getItem(k);
+      let migrated = false;
+      if (!rawStr && !st.customCircle) {
+        rawStr = localStorage.getItem(LEGACY_SESSION_KEY) || sessionStorage.getItem(LEGACY_SESSION_KEY);
+        migrated = Boolean(rawStr);
+      }
+      const raw = JSON.parse(rawStr || 'null');
       if (!raw || !raw.privB64 || !raw.pubB64 || !CIRCLE_RE.test(raw.address || '')) return;
       st.account.cryptoKey = await importEd25519Key(raw.privB64);
       st.account.signedIn = true;
-      st.account.handle = raw.handle || '';
+      st.account.handle = str(raw.handle);
       st.account.address = raw.address;
       st.account.privB64 = raw.privB64;
       st.account.pubB64 = raw.pubB64;
       st.account.persist = Boolean(raw.persist);
+      if (migrated) saveSession();
     } catch (_) {}
   }
 
   function loadPendingReg() {
-    try { return JSON.parse(sessionStorage.getItem(PENDING_KEY) || 'null'); } catch (_) { return null; }
+    try { return JSON.parse(sessionStorage.getItem(pendingKey()) || 'null'); } catch (_) { return null; }
   }
 
   function savePendingReg(obj) {
     try {
-      if (!obj) sessionStorage.removeItem(PENDING_KEY);
-      else sessionStorage.setItem(PENDING_KEY, JSON.stringify(obj));
+      if (!obj) sessionStorage.removeItem(pendingKey());
+      else sessionStorage.setItem(pendingKey(), JSON.stringify(obj));
     } catch (_) {}
   }
 
@@ -333,21 +502,36 @@
   }
 
   const WASM_ERR = {
+    61: 'Forum metadata appears corrupted onchain.',
+    62: 'Storage bucket failed integrity check; write aborted.',
     100: 'Forum is not initialized.',
     101: 'This circle is archived and read-only.',
     103: 'Your account is banned from posting on this forum.',
     104: 'This private forum requires member allowlist approval.',
-    118: 'Invalid username (3-32 letters, numbers, _ or -).',
+    118: 'Invalid username or vault format (3-32 letters, numbers, _ or -).',
     119: 'Username is already taken.',
-    121: 'This username is reserved and cannot be used.',
+    120: 'Display name or bio contains disallowed characters or exceeds byte limits.',
+    121: 'This username or display name is reserved and cannot be used.',
     130: 'Selected board does not exist.',
+    131: 'Topic title or body is empty or exceeds maximum UTF-8 byte length.',
+    132: 'Invalid media attachment path.',
+    133: 'Private E2E forums only accept encrypted content.',
+    140: 'Reply body is empty, too long (UTF-8 bytes), or has an invalid media path.',
     142: 'This topic is locked or hidden.',
+    154: 'Edited topic title or body exceeds maximum UTF-8 byte length.',
+    155: 'Edited reply exceeds maximum UTF-8 byte length.',
     165: 'You cannot vote on your own post.',
+    166: 'Voter bucket capacity reached for this post.',
+    171: 'Transfer amount must be greater than zero.',
     173: 'You cannot tip your own post.',
-    190: 'Admin or moderator permissions are required.',
+    177: 'Onchain value transfer failed.',
+    178: 'Tip counter overflow.',
+    190: 'Owner, admin, or moderator permissions are required.',
     193: 'Maximum of 16 pinned topics reached.',
     201: 'Cannot modify the forum owner role.',
-    212: 'Only the forum owner can ban an admin.',
+    212: 'Insufficient role hierarchy to ban this account.',
+    241: 'Invalid WASM Base64 payload.',
+    245: 'Unsupported media content type.',
     250: 'Forum is currently in emergency read-only mode.',
     251: 'New account registrations are temporarily paused by an admin.',
     252: 'New-account cooldown is active. Wait for the registration cooldown epochs to pass.',
@@ -381,7 +565,7 @@
     if (!force && cadenceCache.sec && now - cadenceCache.ts < 60000) return cadenceCache;
     try {
       const ns = await rpcCall('node_status', []);
-      const head = Number(ns?.head_epoch || ns?.epoch || ns?.current_epoch || 0);
+      const head = num(ns?.head_epoch || ns?.epoch || ns?.current_epoch);
       if (!head) return cadenceCache;
       const ids = Array.from({ length: 16 }, (_, i) => head - i).filter((x) => x > 0);
       const sums = await rpcCall('epoch_summaries', [ids]);
@@ -415,33 +599,82 @@
     return parts.join(' ');
   }
 
+  // Bounded concurrency queue + exponential backoff + deadline for RPC calls
+  let rpcInFlight = 0;
+  const rpcWaiters = [];
+  const MAX_RPC_CONC = 4;
+  async function acquireRpcSlot() {
+    if (rpcInFlight < MAX_RPC_CONC) { rpcInFlight++; return; }
+    await new Promise((r) => rpcWaiters.push(r));
+    rpcInFlight++;
+  }
+  function releaseRpcSlot() {
+    rpcInFlight = Math.max(0, rpcInFlight - 1);
+    const next = rpcWaiters.shift();
+    if (next) next();
+  }
+
   async function rpcCall(method, params = []) {
     const urls = st.cfg.rpc_urls?.length ? st.cfg.rpc_urls : [st.cfg.rpc_url];
+    const maxAttempts = method === 'octra_submit' ? 1 : Math.max(urls.length, 4);
     let lastErr;
-    for (let i = 0; i < Math.max(urls.length, 3); i++) {
-      const idx = (st.rpcIdx + i) % urls.length;
-      try {
-        const res = await fetch(urls[idx], {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params })
-        });
-        const data = await res.json();
-        if (data.error) throw new Error(formatRpcError(data.error, 'rpc error'));
-        st.rpcIdx = idx;
-        return data.result;
-      } catch (err) {
-        lastErr = err;
+    await acquireRpcSlot();
+    try {
+      for (let i = 0; i < maxAttempts; i++) {
+        const idx = (st.rpcIdx + i) % urls.length;
+        try {
+          const ctrl = new AbortController();
+          const timer = setTimeout(() => ctrl.abort(), 15000);
+          let res;
+          try {
+            res = await fetch(urls[idx], {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+              signal: ctrl.signal
+            });
+          } finally {
+            clearTimeout(timer);
+          }
+          if (res.status === 429 || res.status >= 500) {
+            lastErr = new Error(`rpc http ${res.status}`);
+            if (i + 1 < maxAttempts) {
+              const ra = Number(res.headers.get('retry-after') || 0);
+              const delay = ra > 0 ? Math.min(ra * 1000, 8000) : Math.min(4000, (350 * (2 ** i)) + Math.floor(Math.random() * 200));
+              await wait(delay);
+              continue;
+            }
+            throw lastErr;
+          }
+          const data = await res.json();
+          if (data.error) {
+            const code = data.error.code;
+            if ((code === -32012 || code === -32005) && i + 1 < maxAttempts) {
+              await wait(350 * (2 ** i) + Math.floor(Math.random() * 150));
+              continue;
+            }
+            throw new Error(formatRpcError(data.error, 'rpc error'));
+          }
+          st.rpcIdx = idx;
+          return data.result;
+        } catch (err) {
+          lastErr = err?.name === 'AbortError' ? new Error('rpc request timed out') : err;
+          if (i + 1 < maxAttempts) {
+            await wait(300 * (2 ** i) + Math.floor(Math.random() * 150));
+          }
+        }
       }
+      throw lastErr || new Error('rpc unavailable');
+    } finally {
+      releaseRpcSlot();
     }
-    throw lastErr || new Error('rpc unavailable');
   }
 
   async function viewRaw(circle, method, params = [], fresh = false) {
     const key = `raw:${circle}:${method}:${JSON.stringify(params)}`;
     const now = Date.now();
     const hit = st.viewCache.get(key);
-    const ttl = Number(st.cfg?.cache_ttl_ms || 15000);
+    const ttl = num(st.cfg?.cache_ttl_ms, 15000);
     if (!fresh && hit && now - hit.ts < ttl) return hit.val;
     const r = await rpcCall('circle_view', [circle, method, params]);
     const raw = r && typeof r === 'object' && 'result' in r ? r.result : r;
@@ -453,7 +686,7 @@
     const key = `${circle}:${method}:${JSON.stringify(params)}`;
     const now = Date.now();
     const hit = st.viewCache.get(key);
-    const ttl = Number(st.cfg?.cache_ttl_ms || 15000);
+    const ttl = num(st.cfg?.cache_ttl_ms, 15000);
     if (!fresh && hit && now - hit.ts < ttl) return hit.val;
     const r = await rpcCall('circle_view', [circle, method, params]);
     const raw = r && typeof r === 'object' && 'result' in r ? r.result : r;
@@ -462,23 +695,47 @@
     return val;
   }
 
+  // Oldest-circle-first for handles so rollover squatters cannot hijack usernames;
+  // newest-circle-first for updated password vaults of that exact canonical poster address.
   async function findAccount(query, fresh = false) {
-    const key = String(query || '').trim().toLowerCase();
+    const trimmed = String(query || '').trim();
+    const key = trimmed.toLowerCase();
     if (!key) return null;
     const now = Date.now();
     const hit = st.acctCache.get(key);
     if (!fresh && hit && now - hit.ts < 30000) return hit.val;
-    for (let i = st.shards.length - 1; i >= 0; i--) {
-      try {
-        const acc = await view(st.shards[i].circle, 'get_account', [query.trim()], fresh);
-        if (acc && acc.exists) {
-          st.acctCache.set(key, { ts: now, val: acc });
-          return acc;
-        }
-      } catch (_) {}
+
+    let canonical = null;
+    if (CIRCLE_RE.test(trimmed)) {
+      for (let i = st.shards.length - 1; i >= 0; i--) {
+        try {
+          const acc = await view(st.shards[i].circle, 'get_account', [trimmed], fresh);
+          if (acc && acc.exists) { canonical = acc; break; }
+        } catch (_) {}
+      }
+    } else {
+      for (let i = 0; i < st.shards.length; i++) {
+        try {
+          const acc = await view(st.shards[i].circle, 'get_account', [trimmed], fresh);
+          if (acc && acc.exists && CIRCLE_RE.test(acc.poster || '')) {
+            canonical = acc;
+            // Check newer circles for updated vault belonging to the SAME poster address
+            for (let j = st.shards.length - 1; j > i; j--) {
+              try {
+                const newer = await view(st.shards[j].circle, 'get_account', [acc.poster], fresh);
+                if (newer && newer.exists && newer.poster === acc.poster && newer.vault) {
+                  canonical = newer;
+                  break;
+                }
+              } catch (_) {}
+            }
+            break;
+          }
+        } catch (_) {}
+      }
     }
-    st.acctCache.set(key, { ts: now, val: null });
-    return null;
+    st.acctCache.set(key, { ts: now, val: canonical });
+    return canonical;
   }
 
   async function findAllFunders(addr, fresh = false) {
@@ -487,16 +744,16 @@
     const hit = st.funderCache.get(addr);
     if (!fresh && hit && now - hit.ts < 30000) return hit.val;
     try {
-      const acctInfo = await rpcCall('octra_account', [addr, 50]);
+      const acctInfo = await rpcCall('octra_account', [addr, 30]);
       const shardSet = new Set(st.shards.map((s) => s.circle));
-      const txs = [...(acctInfo?.recent_txs || [])].sort((a, b) => (a.epoch || 0) - (b.epoch || 0));
+      const txs = [...(acctInfo?.recent_txs || [])].sort((a, b) => num(a.epoch) - num(b.epoch));
       const seen = new Set();
       const funders = [];
       for (const t of txs) {
         const full = await rpcCall('octra_transaction', [t.hash]).catch(() => null);
         if (!full || full.status !== 'confirmed' || full.op_type !== 'standard' || full.to !== addr) continue;
         if (!CIRCLE_RE.test(full.from || '') || full.from === addr || shardSet.has(full.from)) continue;
-        const amt = BigInt(full.amount_raw || 0);
+        const amt = BigInt(bigStr(full.amount_raw));
         if (amt >= 100000n && !seen.has(full.from)) {
           seen.add(full.from);
           funders.push(full.from);
@@ -520,7 +777,7 @@
         tx && tx.status === 'confirmed' &&
         tx.from === acc.main_addr &&
         tx.to === acc.poster &&
-        BigInt(tx.amount_raw || 0) > 0n
+        BigInt(bigStr(tx.amount_raw)) > 0n
       );
       st.txProofCache.set(key, ok);
       return ok;
@@ -536,9 +793,10 @@
     if (!fresh && hit && now - hit.ts < 30000) return hit.val;
     try {
       const r = await rpcCall('octra_balance', [addr]);
+      if (!r || typeof r !== 'object') return null;
       const val = {
-        raw: BigInt(r?.balance_raw || 0),
-        nonce: Math.max(Number(r?.nonce || 0), Number(r?.pending_nonce || 0))
+        raw: BigInt(bigStr(r.balance_raw)),
+        nonce: Math.max(num(r.nonce), num(r.pending_nonce))
       };
       st.balCache.set(addr, { ts: now, val });
       return val;
@@ -547,12 +805,12 @@
     }
   }
 
-  async function resolveHolderInfo(addr, fresh = false) {
-    const [bal, acc] = await Promise.all([fetchBalance(addr, fresh), findAccount(addr, fresh)]);
+  async function resolveHolderInfo(addr, fresh = false, includeFunders = true) {
+    const [bal, acc] = await Promise.all([fetchBalance(addr, fresh), includeFunders ? findAccount(addr, fresh) : Promise.resolve(null)]);
     let totalRaw = bal ? bal.raw : 0n;
     const funderAddrs = [];
     const seen = new Set([addr]);
-    if (acc && acc.exists) {
+    if (includeFunders && acc && acc.exists) {
       if (acc.main_addr && acc.proof_tx && !seen.has(acc.main_addr) && await verifyFundingProof(acc)) {
         seen.add(acc.main_addr);
         funderAddrs.push(acc.main_addr);
@@ -575,32 +833,32 @@
     return {
       totalRaw,
       posterRaw: bal ? bal.raw : 0n,
-      verified: funders.length > 0,
+      hasFunders: funders.length > 0,
       mainAddr: funders[0]?.addr || '',
       funders,
-      handle: acc?.handle || ''
+      handle: str(acc?.handle)
     };
   }
 
-  async function hydrateBalances(rootEl) {
+  async function hydrateBalances(rootEl, includeFunders = true) {
     const nodes = Array.from(rootEl.querySelectorAll('[data-bal]'));
     const addrs = [...new Set(nodes.map((n) => n.getAttribute('data-bal')).filter((a) => CIRCLE_RE.test(a)))];
-    await Promise.all(addrs.map(async (addr) => {
-      const info = await resolveHolderInfo(addr);
+    for (const addr of addrs) {
+      const info = await resolveHolderInfo(addr, false, includeFunders);
       const txt = fmtUnit(info.totalRaw, true);
       for (const el of nodes) {
         if (el.getAttribute('data-bal') === addr) {
           const pref = el.getAttribute('data-bal-prefix') || '';
-          el.textContent = `${pref}${txt}${info.verified ? ' ✓' : ''}`;
-          if (info.verified) {
-            el.classList.remove('bal');
-            el.classList.add('verified');
-            el.title = `Includes ${info.funders.length} linked funder wallet${info.funders.length > 1 ? 's' : ''}: ${info.funders.map((f) => shortAddr(f.addr)).join(', ')}`;
+          el.textContent = `${pref}${txt}`;
+          if (info.hasFunders) {
+            el.title = `Combined balance (forum + ${info.funders.length} funding sender${info.funders.length > 1 ? 's' : ''}: ${info.funders.map((f) => shortAddr(f.addr)).join(', ')} — informational, self-custody wallets only)`;
+          } else {
+            el.title = 'Forum wallet balance';
           }
           el.classList.remove('hidden');
         }
       }
-    }));
+    }
   }
 
   async function refreshAccountContext() {
@@ -609,15 +867,16 @@
     st.account.proofTx = '';
     st.account.verifiedMain = false;
     if (st.account.signedIn && st.active) {
-      const [u, acc] = await Promise.all([
+      const [uRaw, acc] = await Promise.all([
         view(st.active.circle, 'get_user', [st.account.address], true).catch(() => null),
         findAccount(st.account.address, true).catch(() => null)
       ]);
+      const u = normUser(uRaw);
       st.userRole = u?.role || 0;
       if (acc && acc.exists) {
-        st.account.handle = acc.handle || st.account.handle;
-        st.account.mainAddr = acc.main_addr || '';
-        st.account.proofTx = acc.proof_tx || '';
+        st.account.handle = str(acc.handle) || st.account.handle;
+        st.account.mainAddr = str(acc.main_addr);
+        st.account.proofTx = str(acc.proof_tx);
         st.account.verifiedMain = await verifyFundingProof(acc);
       }
     }
@@ -636,7 +895,7 @@
     const bal = await fetchBalance(st.account.address);
     const label = st.account.handle ? `@${st.account.handle}` : shortAddr(st.account.address);
     btn.textContent = `${label} | ${fmtUnit(bal ? bal.raw : 0n, true)}`;
-    btn.title = 'Forum wallet balance (open account for holder weight, top-up, and withdrawals)';
+    btn.title = 'Forum wallet spendable balance (open account for combined weight, top-up, and withdrawals)';
   }
 
   function flashBanner(id, text, kind = '') {
@@ -648,6 +907,31 @@
     el.textContent = text;
   }
 
+  function openConfirmModal(title, lines, okLabel = 'Confirm') {
+    return new Promise((resolve) => {
+      const modal = $('confirm-modal');
+      $('cm-title').textContent = title;
+      const body = $('cm-body');
+      body.innerHTML = `
+        <div class="code-box">${lines.map((l) => esc(l)).join('\n')}</div>
+        <div class="form-row">
+          <button type="button" id="cm-ok" class="btn btn-primary">${esc(okLabel)}</button>
+          <button type="button" id="cm-cancel" class="btn">Cancel</button>
+        </div>`;
+      modal.classList.remove('hidden');
+      const finish = (v) => {
+        modal.classList.add('hidden');
+        $('cm-close').onclick = null;
+        modal.onclick = null;
+        resolve(v);
+      };
+      $('cm-ok').onclick = () => finish(true);
+      $('cm-cancel').onclick = () => finish(false);
+      $('cm-close').onclick = () => finish(false);
+      modal.onclick = (e) => { if (e.target === modal) finish(false); };
+    });
+  }
+
   function canonicalTx(tx) {
     let s = `{"from":${JSON.stringify(tx.from)},"to_":${JSON.stringify(tx.to_)},"amount":${JSON.stringify(tx.amount)},"nonce":${tx.nonce},"ou":${JSON.stringify(tx.ou)},"timestamp":${tx.timestamp},"op_type":${JSON.stringify(tx.op_type || 'standard')}`;
     if (tx.encrypted_data) s += `,"encrypted_data":${JSON.stringify(tx.encrypted_data)}`;
@@ -656,31 +940,38 @@
   }
 
   async function waitTxConfirmed(txHash, opType = 'circle_call') {
-    for (let i = 0; i < 40; i++) {
+    let lastTx = null;
+    for (let i = 0; i < 45; i++) {
       await wait(2800);
       const tx = await rpcCall('octra_transaction', [txHash]).catch(() => null);
-      if (tx && tx.status && tx.status !== 'pending') {
-        if (tx.status !== 'confirmed') throw new Error(formatRpcError(tx.error, `tx ${tx.status}`));
-        if (opType === 'circle_call') {
-          const rcpt = await rpcCall('contract_receipt', [txHash]).catch(() => null);
-          if (rcpt && rcpt.success === false) throw new Error(formatRpcError(rcpt.error, 'program execution failed'));
-        }
-        return tx;
-      }
-      if (opType === 'circle_call' && i >= 2) {
+      if (tx && tx.status) lastTx = tx;
+      if (opType === 'circle_call') {
         const rcpt = await rpcCall('contract_receipt', [txHash]).catch(() => null);
-        if (rcpt && typeof rcpt === 'object' && 'success' in rcpt) {
+        if (rcpt && typeof rcpt === 'object' && typeof rcpt.success === 'boolean') {
           if (rcpt.success === false) throw new Error(formatRpcError(rcpt.error, 'program execution failed'));
-          return { status: 'confirmed', epoch: rcpt.epoch };
+          return { tx: lastTx || { status: 'confirmed', epoch: rcpt.epoch }, receipt: rcpt };
         }
+        if (tx && tx.status && tx.status !== 'pending' && tx.status !== 'confirmed') {
+          throw new Error(formatRpcError(tx.error, `tx ${tx.status}`));
+        }
+      } else if (tx && tx.status && tx.status !== 'pending') {
+        if (tx.status !== 'confirmed') throw new Error(formatRpcError(tx.error, `tx ${tx.status}`));
+        return { tx, receipt: null };
       }
     }
-    throw new Error(`submitted (${txHash.slice(0, 12)}...), still confirming`);
+    if (opType === 'circle_call' && lastTx?.status === 'confirmed') {
+      throw new Error(`Execution receipt unavailable for ${txHash.slice(0, 12)}... (confirmation status unknown — check transaction before retrying).`);
+    }
+    throw new Error(`Transaction ${txHash.slice(0, 12)}... is still pending confirmation.`);
   }
 
   async function submitSignedTx(signer, to, amountRaw, ou, opType, encryptedData = null, message = null, nonceOverride = null) {
-    const bal = await fetchBalance(signer.address, true);
-    const nonce = nonceOverride ?? ((bal?.nonce || 0) + 1);
+    let nonce = nonceOverride;
+    if (nonce === null || nonce === undefined) {
+      const bal = await fetchBalance(signer.address, true);
+      if (!bal) throw new Error('Unable to fetch current account nonce from RPC. Please retry.');
+      nonce = bal.nonce + 1;
+    }
     const tx = {
       from: signer.address,
       to_: to,
@@ -710,7 +1001,7 @@
     flashBanner('tx-banner', `Submitting ${method}...`);
     const txHash = await submitSignedTx(st.account, cid, amountRaw, ou, 'circle_call', method, JSON.stringify(params));
     flashBanner('tx-banner', `${method} submitted (${txHash.slice(0, 12)}...), confirming onchain...`);
-    await waitTxConfirmed(txHash, 'circle_call');
+    const res = await waitTxConfirmed(txHash, 'circle_call');
     st.viewCache.clear();
     st.balCache.clear();
     st.acctCache.clear();
@@ -719,10 +1010,13 @@
     flashBanner('tx-banner', `${method} confirmed onchain.`, 'ok');
     setTimeout(() => flashBanner('tx-banner', ''), 5000);
     await render();
+    return res;
   }
 
-  async function compressImageFile(file) {
+  async function compressImageFile(file, maxMediaKb = 60, isE2e = false) {
     if (!file || !file.type || !file.type.startsWith('image/')) throw new Error('select an image file');
+    const kb = Math.min(60, Math.max(8, num(maxMediaKb, 60)));
+    const maxRawBytes = Math.max(4000, Math.min(44000, Math.floor((kb * 1000 * 3) / 4) - (isE2e ? 48 : 16)));
     const imgUrl = URL.createObjectURL(file);
     let img;
     try {
@@ -737,9 +1031,9 @@
     }
     const canvas = document.createElement('canvas');
     const ctx = canvas.getContext('2d');
-    const scales = [1024, 800, 640, 480, 360];
+    const scales = [1024, 800, 640, 480, 360, 240];
     const mimes = ['image/webp', 'image/jpeg'];
-    const quals = [0.82, 0.7, 0.56, 0.42];
+    const quals = [0.82, 0.7, 0.56, 0.42, 0.3];
     for (const maxDim of scales) {
       let w = img.naturalWidth || img.width;
       let h = img.naturalHeight || img.height;
@@ -757,19 +1051,20 @@
           const blob = await new Promise((r) => canvas.toBlob(r, mime, q));
           if (!blob || blob.type !== mime) continue;
           const bytes = new Uint8Array(await blob.arrayBuffer());
-          if (bytes.length <= 44000) {
+          if (bytes.length <= maxRawBytes) {
             return { contentType: mime, bytes, b64: bytesToB64(bytes), previewUrl: URL.createObjectURL(blob) };
           }
         }
       }
     }
-    throw new Error('image too large to compress under 44 KB onchain limit');
+    throw new Error(`image too large to compress under ${Math.round(maxRawBytes / 1024)} KB limit`);
   }
 
   async function uploadNativeMedia(item, circle, privacyMode) {
     let ct = item.contentType;
     let b64 = item.b64;
-    if (privacyMode === 1 && st.e2eKey) {
+    if (privacyMode === 1) {
+      if (!st.e2eKey) throw new Error('unlock forum passphrase before uploading encrypted media');
       const nonce = crypto.getRandomValues(new Uint8Array(12));
       const encCt = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv: nonce }, st.e2eKey, item.bytes));
       const merged = new Uint8Array(12 + encCt.length);
@@ -780,16 +1075,14 @@
     flashBanner('tx-banner', `Uploading image onchain (${Math.round(item.bytes.length / 1024)} KB)...`);
     const txHash = await submitSignedTx(st.account, circle, '0', 10000, 'circle_call', 'put_media', JSON.stringify([ct, b64]));
     flashBanner('tx-banner', `Confirming onchain image (${txHash.slice(0, 12)}...)...`);
-    await waitTxConfirmed(txHash, 'circle_call');
-    const rcpt = await rpcCall('contract_receipt', [txHash]).catch(() => null);
-    if (typeof rcpt?.return_value === 'string' && /^\/kv\/\d+$/.test(rcpt.return_value)) {
-      return rcpt.return_value;
+    const { receipt } = await waitTxConfirmed(txHash, 'circle_call');
+    if (typeof receipt?.return_value === 'string' && /^\/kv\/\d+$/.test(receipt.return_value)) {
+      return receipt.return_value;
     }
-    const m = await view(circle, 'get_meta', [], true);
-    return `/kv/${m.media_count}`;
+    throw new Error('Image uploaded but receipt did not return a /kv/<id> path.');
   }
 
-  function wireImagePicker(ids, textareaId) {
+  function wireImagePicker(ids, textareaId, maxMediaKb = 60, isE2e = false) {
     let attached = null;
     const fileIn = $(ids.file);
     const btn = $(ids.btn);
@@ -810,7 +1103,7 @@
         img.removeAttribute('src');
         img.hidden = true;
         clr.hidden = true;
-        info.textContent = 'Attach or paste image (metadata stripped, stored onchain)';
+        info.textContent = `Attach or paste image (metadata stripped, max ${maxMediaKb} KB base64 onchain)`;
         if (fileIn) fileIn.value = '';
       }
     };
@@ -819,7 +1112,7 @@
       if (!f) return;
       try {
         info.textContent = 'Compressing image...';
-        const item = await compressImageFile(f);
+        const item = await compressImageFile(f, maxMediaKb, isE2e);
         setItem(item);
       } catch (err) {
         info.textContent = err.message || 'Image error';
@@ -885,8 +1178,11 @@
       const a = await rpcCall('circle_asset', [cid, p]);
       const b64 = a?.body_b64 || a?.data_b64 || a?.content_b64;
       if (!b64) return '';
+      const ct = str(a.content_type);
+      const sameCircle = cid === circle;
+      const allowed = /^image\/(png|jpeg|webp|gif)$/i.test(ct) || (sameCircle && /^image\/svg\+xml$/i.test(ct));
+      if (!allowed) return '';
       const bytes = b64ToBytes(b64);
-      const ct = /^image\/(svg\+xml|png|jpeg|webp|gif)$/i.test(a.content_type || '') ? a.content_type : 'application/octet-stream';
       const url = URL.createObjectURL(new Blob([bytes], { type: ct }));
       st.assetCache.set(key, url);
       return url;
@@ -913,13 +1209,14 @@
     const out = [];
     const seen = new Set();
     let cur = st.rootCircle;
-    const maxHops = Number(st.cfg.max_shards_walk || 64);
+    const maxHops = num(st.cfg.max_shards_walk, 64);
     for (let i = 0; i < maxHops && cur && !seen.has(cur); i++) {
       seen.add(cur);
-      const meta = await view(cur, 'get_meta', []);
+      const meta = normMeta(await view(cur, 'get_meta', []));
       out.push({ index: meta.shard_index || (i + 1), circle: cur, meta });
-      cur = meta.next_circle || '';
+      cur = CIRCLE_RE.test(meta.next_circle) ? meta.next_circle : '';
     }
+    st.chainTruncated = Boolean(cur && !seen.has(cur));
     st.shards = out;
   }
 
@@ -935,16 +1232,17 @@
   function parseRoute() {
     let p = location.pathname || '/';
     const sp = new URLSearchParams(location.search);
-    const page = Math.max(1, Number(sp.get('page') || 1) || 1);
+    const page = Math.max(1, num(sp.get('page'), 1));
+    const offset = Math.max(0, num(sp.get('offset'), 0));
     let shardIdx = st.shards.length ? st.shards[st.shards.length - 1].index : 1;
     const sm = p.match(/^\/s\/(\d+)(\/.*)?$/);
-    if (sm) { shardIdx = Number(sm[1]); p = sm[2] || '/'; }
+    if (sm) { shardIdx = num(sm[1], 1); p = sm[2] || '/'; }
     const tip = st.shards[st.shards.length - 1];
     const active = st.shards.find((s) => s.index === shardIdx) || tip;
     st.active = active;
     st.shardIdx = active.index;
     const prefix = active.index === tip.index ? '' : `/s/${active.index}`;
-    return { p, sp, page, active, tip, prefix };
+    return { p, sp, page, offset, active, tip, prefix };
   }
 
   function renderE2eBanner(route) {
@@ -957,11 +1255,12 @@
     }
     if (st.e2eCircle !== route.active.circle) {
       st.e2eKey = null;
+      st.e2eWarn = '';
       st.e2eCircle = route.active.circle;
     }
-    el.className = st.e2eKey ? 'banner ok' : 'banner';
+    el.className = st.e2eKey ? (st.e2eWarn ? 'banner err' : 'banner ok') : 'banner';
     el.innerHTML = st.e2eKey
-      ? `<span>Passphrase-encrypted private forum unlocked in memory.</span><button type="button" id="e2e-lock-btn" class="btn btn-sm">Lock</button>`
+      ? `<span>${esc(st.e2eWarn || 'Passphrase-encrypted private forum unlocked in memory.')}</span><button type="button" id="e2e-lock-btn" class="btn btn-sm">Lock</button>`
       : `<span>This is a passphrase-encrypted private forum. Enter the shared passphrase to read and post (stays in memory only).</span>
          <span class="form-row"><input id="e2e-pass-in" class="input input-inline" type="password" placeholder="shared passphrase"><button type="button" id="e2e-unlock-btn" class="btn btn-primary btn-sm">Unlock</button></span>`;
     const uBtn = $('e2e-unlock-btn');
@@ -970,13 +1269,20 @@
         const pw = $('e2e-pass-in').value;
         if (!pw || !m.salt) return;
         st.e2eKey = await deriveE2eKey(pw, m.salt);
+        st.e2eWarn = '';
+        const sample = await view(route.active.circle, 'get_threads', [-1, 1, 1]).catch(() => null);
+        const first = normThread(sample?.threads?.[0]);
+        if (first && (first.title.startsWith('E2E1:') || first.title.startsWith('E2E2:'))) {
+          const chk = await e2eDecrypt(first.title, route.active.circle, first.author, 'title');
+          if (!chk.ok) st.e2eWarn = 'Warning: passphrase did not decrypt existing topics — verify before posting.';
+        }
         render();
       };
       uBtn.onclick = unlock;
       $('e2e-pass-in').onkeydown = (e) => { if (e.key === 'Enter') unlock(); };
     }
     const lBtn = $('e2e-lock-btn');
-    if (lBtn) lBtn.onclick = () => { st.e2eKey = null; render(); };
+    if (lBtn) lBtn.onclick = () => { st.e2eKey = null; st.e2eWarn = ''; render(); };
   }
 
   function renderChrome(route) {
@@ -1011,22 +1317,26 @@
     const picker = $('shard-picker');
     if (picker) {
       picker.onchange = () => {
-        const idx = Number(picker.value);
+        const idx = num(picker.value, 1);
         navTo(idx === route.tip.index ? routeHref('/') : routeHref(`/s/${idx}/`));
       };
     }
 
-    const totalThreads = st.shards.reduce((a, s) => a + (s.meta.thread_count || 0), 0);
-    const totalPosts = st.shards.reduce((a, s) => a + (s.meta.post_count || 0), 0);
+    const totalThreads = st.shards.reduce((a, s) => a + s.meta.thread_count, 0);
+    const totalPosts = st.shards.reduce((a, s) => a + s.meta.post_count, 0);
     const modeBadge = m.privacy_mode === 1 ? ' | Private E2E' : (m.privacy_mode === 2 ? ' | Sealed' : '');
     $('stats-strip').innerHTML =
-      `<span>Circle #${route.active.index}/${st.shards.length} | ${totalThreads} topics | ${totalPosts} replies | ${m.user_count || 0} users | epoch ${m.epoch || 0}${modeBadge}</span>` +
+      `<span>Circle #${route.active.index}/${st.shards.length} | ${totalThreads} topics | ${totalPosts} replies | ${m.user_count} users | epoch ${m.epoch}${modeBadge}</span>` +
       `<span class="mono">${esc(st.cfg.network || 'network')} | ${esc(shortAddr(route.active.circle))}</span>`;
 
     renderE2eBanner(route);
 
-    if (m.archived && m.next_circle) {
+    if (st.chainTruncated) {
+      flashBanner('shard-banner', `Linked circle chain reached hop limit (${st.shards.length}). Some newer circles may not be displayed.`, 'err');
+    } else if (m.archived && m.next_circle) {
       flashBanner('shard-banner', `Viewing archived circle #${route.active.index}. New posts go to active circle #${route.tip.index} (${route.tip.circle}).`);
+    } else if (st.customCircle) {
+      flashBanner('shard-banner', `Viewing external custom circle ${st.customCircle}. Sessions are isolated per circle; verify circle ID before signing transactions.`);
     } else {
       flashBanner('shard-banner', '');
     }
@@ -1050,25 +1360,31 @@
       <div class="footer-disc">Reading <span class="mono">${esc(route.active.circle)}</span> directly via JSON-RPC | ${esc(disc)}</div>`;
   }
 
-  async function renderThreadRows(threads, cats, prefix, showModPin = false) {
+  async function renderThreadRows(threads, cats, prefix, circle, pmode, showModPin = false) {
     if (!threads.length) return '<tr><td colspan="5" class="muted">No topics found.</td></tr>';
     const rows = [];
-    for (const t of threads) {
-      const decTitle = t.hidden ? '[hidden]' : await e2eDecrypt(t.title);
+    for (const raw of threads) {
+      const t = normThread(raw);
+      if (!t) continue;
+      const dec = t.hidden ? { text: '[hidden]', ok: true, plaintext: false } : await e2eDecrypt(t.title, circle, t.author, 'title');
+      const unencBadge = pmode === 1 && !t.hidden && dec.plaintext ? '<span class="badge err">UNENCRYPTED</span>' : '';
       const badges = [
         t.pinned ? '<span class="badge ok">PIN</span>' : '',
         t.locked ? '<span class="badge arch">LOCKED</span>' : '',
         t.hidden ? '<span class="badge err">HIDDEN</span>' : '',
+        unencBadge,
         t.media ? '<span class="badge img">IMG</span>' : '',
-        t.tips > 0 ? `<span class="badge tip">${esc(fmtUnit(t.tips, true))}</span>` : ''
+        BigInt(t.tips) > 0n ? `<span class="badge tip">${esc(fmtUnit(t.tips, true))}</span>` : ''
       ].join('');
-      const author = t.author_name ? esc(t.author_name) : `<span class="mono">${esc(shortAddr(t.author))}</span>`;
+      const authorLabel = t.author_name
+        ? `${esc(t.author_name)} <span class="mono">(${esc(shortAddr(t.author))})</span>`
+        : `<span class="mono">${esc(shortAddr(t.author))}</span>`;
       const pinBtn = showModPin ? ` <button type="button" class="btn btn-sm" data-quick-pin="${t.tid}" data-pinned="${t.pinned ? '1' : '0'}">${t.pinned ? 'Unpin' : 'Pin'}</button>` : '';
       rows.push(`<tr>
         <td class="num muted">#${t.tid}</td>
         <td>
-          <div class="topic-title"><a href="${esc(routeHref(`${prefix}/t/${t.tid}`))}">${esc(decTitle)}</a>${badges}${pinBtn}</div>
-          <div class="topic-sub"><a href="${esc(routeHref(`${prefix}/c/${t.cat}`))}">${esc(cats[t.cat] || 'General')}</a> | by <a href="${esc(routeHref(`/u/${t.author}`))}">${author}</a> <span class="badge bal hidden" data-bal="${esc(t.author)}"></span></div>
+          <div class="topic-title"><a href="${esc(routeHref(`${prefix}/t/${t.tid}`))}">${esc(dec.text)}</a>${badges}${pinBtn}</div>
+          <div class="topic-sub"><a href="${esc(routeHref(`${prefix}/c/${t.cat}`))}">${esc(cats[t.cat] || 'General')}</a> | by <a href="${esc(routeHref(`/u/${t.author}`))}">${authorLabel}</a> <span class="badge bal hidden" data-bal="${esc(t.author)}"></span></div>
         </td>
         <td class="num">${t.replies}</td>
         <td class="num">${t.score}</td>
@@ -1089,9 +1405,10 @@
   }
 
   function wireFeedComposer(route) {
+    const m = route.active.meta;
     const ntPicker = wireImagePicker(
       { file: 'nt-file', btn: 'nt-attach', clr: 'nt-attach-clr', info: 'nt-attach-info', img: 'nt-attach-img' },
-      'nt-body'
+      'nt-body', m.max_media_kb, m.privacy_mode === 1
     );
     const tBtn = $('toggle-compose');
     if (tBtn) {
@@ -1109,15 +1426,18 @@
         const rawTitle = $('nt-title').value.trim();
         const rawBody = $('nt-body').value.trim();
         if (!rawTitle || !rawBody) return flashBanner('tx-banner', 'Title and body are required.', 'err');
-        if (route.active.meta.privacy_mode === 1 && !st.e2eKey) return flashBanner('tx-banner', 'Unlock the forum passphrase first.', 'err');
+        if (m.privacy_mode !== 1 && (utf8Len(rawTitle) > 140 || utf8Len(rawBody) > 4096)) {
+          return flashBanner('tx-banner', 'Title (max 140 UTF-8 bytes) or body (max 4096 UTF-8 bytes) is too long.', 'err');
+        }
+        if (m.privacy_mode === 1 && !st.e2eKey) return flashBanner('tx-banner', 'Unlock the forum passphrase first.', 'err');
         try {
           sBtn.disabled = true;
           let media = '';
           const att = ntPicker.get();
-          if (att) media = await uploadNativeMedia(att, route.active.circle, route.active.meta.privacy_mode);
-          const title = route.active.meta.privacy_mode === 1 ? await e2eEncrypt(rawTitle) : rawTitle;
-          const body = route.active.meta.privacy_mode === 1 ? await e2eEncrypt(rawBody) : rawBody;
-          await executeCircleCall('create_thread', [Number($('nt-cat').value), title, body, media]);
+          if (att) media = await uploadNativeMedia(att, route.active.circle, m.privacy_mode);
+          const title = m.privacy_mode === 1 ? await e2eEncrypt(rawTitle, route.active.circle, st.account.address, 'title') : rawTitle;
+          const body = m.privacy_mode === 1 ? await e2eEncrypt(rawBody, route.active.circle, st.account.address, 'body') : rawBody;
+          await executeCircleCall('create_thread', [num($('nt-cat').value), title, body, media]);
         } catch (err) {
           flashBanner('tx-banner', err.message || String(err), 'err');
           sBtn.disabled = false;
@@ -1128,7 +1448,7 @@
     app.onclick = async (e) => {
       const b = e.target.closest('[data-quick-pin]');
       if (!b) return;
-      const tid = Number(b.getAttribute('data-quick-pin'));
+      const tid = num(b.getAttribute('data-quick-pin'));
       const act = b.getAttribute('data-pinned') === '1' ? 'unpin' : 'pin';
       try {
         b.disabled = true;
@@ -1144,33 +1464,50 @@
     const app = $('app');
     const m = route.active.meta;
     const cats = m.categories || ['General'];
-    const data = await view(route.active.circle, 'get_threads', [cat, route.page, 20]);
+    const [data, boardsRes] = await Promise.all([
+      view(route.active.circle, 'get_threads', [cat, route.page, 20]),
+      view(route.active.circle, 'get_boards', []).catch(() => null)
+    ]);
+    const total = Math.max(0, num(data?.total));
+    const threads = Array.isArray(data?.threads) ? data.threads : [];
     const heading = cat < 0 ? 'Recent Topics' : (cats[cat] || `Board #${cat}`);
-    const totalPages = Math.max(1, Math.ceil((data.total || 0) / 20));
+    const totalPages = Math.max(1, Math.ceil(total / 20));
     const base = cat < 0 ? `${route.prefix}/` : `${route.prefix}/c/${cat}`;
     const eff = effectiveAddr();
     const isMod = st.userRole >= 1 || (eff && eff === m.owner);
     const canPost = !m.archived && (!m.read_only || st.userRole >= 2);
     const mediaAllowed = m.media_enabled !== false || isMod;
-    const rowsHtml = await renderThreadRows(data.threads, cats, route.prefix, isMod && !m.archived);
+    const rowsHtml = await renderThreadRows(threads, cats, route.prefix, route.active.circle, m.privacy_mode, isMod && !m.archived);
     const catOpts = cats.map((c, i) => `<option value="${i}"${cat === i ? ' selected' : ''}>${esc(c)}</option>`).join('');
 
-    const previews = await Promise.all(cats.map((_, i) =>
-      view(route.active.circle, 'get_threads', [i, 1, 1]).catch(() => ({ total: 0, threads: [] }))
-    ));
+    let boardList = Array.isArray(boardsRes?.boards) ? boardsRes.boards : null;
+    if (!boardList) {
+      // Fallback for older circles without get_boards (sequential to avoid burst limits)
+      boardList = [];
+      for (let i = 0; i < cats.length; i++) {
+        const p = await view(route.active.circle, 'get_threads', [i, 1, 1]).catch(() => ({ total: 0, threads: [] }));
+        boardList.push({ cat: i, name: cats[i], count: num(p?.total), latest: p?.threads?.[0] || null });
+      }
+    }
+
     const bRows = [];
     for (let i = 0; i < cats.length; i++) {
-      const p = previews[i] || { total: 0, threads: [] };
-      const latest = p.threads?.[0] || null;
+      const b = boardList[i] || { cat: i, name: cats[i], count: 0, latest: null };
+      const cnt = Math.max(0, num(b.count));
+      const latest = b.latest && typeof b.latest === 'object' ? b.latest : null;
       let lastHtml = '<span class="muted">No topics yet</span>';
       if (latest) {
-        const decTitle = latest.hidden ? '[hidden]' : await e2eDecrypt(latest.title);
-        const author = latest.author_name ? esc(latest.author_name) : `<span class="mono">${esc(shortAddr(latest.author))}</span>`;
-        lastHtml = `<a href="${esc(routeHref(`${route.prefix}/t/${latest.tid}`))}">${esc(decTitle)}</a> <span class="muted">by ${author} | epoch ${latest.created}</span>`;
+        const ltid = Math.max(0, num(latest.tid));
+        const lAuthor = str(latest.author);
+        const lName = str(latest.author_name);
+        const lCreated = Math.max(0, num(latest.created));
+        const dec = latest.hidden ? { text: '[hidden]' } : await e2eDecrypt(str(latest.title), route.active.circle, lAuthor, 'title');
+        const author = lName ? `${esc(lName)} <span class="mono">(${esc(shortAddr(lAuthor))})</span>` : `<span class="mono">${esc(shortAddr(lAuthor))}</span>`;
+        lastHtml = `<a href="${esc(routeHref(`${route.prefix}/t/${ltid}`))}">${esc(dec.text)}</a> <span class="muted">by ${author} | epoch ${lCreated}</span>`;
       }
       bRows.push(`<tr class="${cat === i ? 'active-board' : ''}">
         <td class="board-name"><a href="${esc(routeHref(`${route.prefix}/c/${i}`))}">${esc(cats[i])}</a></td>
-        <td class="num">${p.total || 0}</td>
+        <td class="num">${cnt}</td>
         <td>${lastHtml}</td>
       </tr>`);
     }
@@ -1196,7 +1533,7 @@
       ${crumbs}
       ${boardsBlock}
       <div class="cat-bar">
-        <span>${esc(heading)} (${data.total})</span>
+        <span>${esc(heading)} (${total})</span>
         <div class="cat-bar-right">
           ${eff ? `<a class="btn btn-sm" href="${esc(routeHref(`/u/${eff}`))}">My Profile</a>` : ''}
           ${canPost ? `<button type="button" id="toggle-compose" class="btn btn-accent btn-sm">+ New Topic</button>` : ''}
@@ -1214,13 +1551,13 @@
           <input id="nt-file" type="file" accept="image/*" hidden>
           <button type="button" id="nt-attach" class="btn btn-sm">Attach Image</button>
           <button type="button" id="nt-attach-clr" class="btn btn-sm btn-danger" hidden>Remove</button>
-          <span id="nt-attach-info" class="muted">Attach or paste image (metadata stripped, stored onchain)</span>
+          <span id="nt-attach-info" class="muted">Attach or paste image (metadata stripped, max ${m.max_media_kb} KB base64 onchain)</span>
         </div>
         <img id="nt-attach-img" class="attach-preview" alt="attachment preview" hidden>` : '<div class="muted">Image uploads are currently disabled by forum settings.</div>'}
         <div class="form-row">
           <button type="button" id="nt-submit" class="btn btn-primary">Publish Topic</button>
           <button type="button" id="nt-cancel" class="btn">Cancel</button>
-          <span class="muted">${eff ? `Posting as ${st.account.handle ? '@' + st.account.handle : shortAddr(eff)}` : 'Sign in or register to publish'}</span>
+          <span class="muted">${eff ? `Posting as ${st.account.handle ? '@' + esc(st.account.handle) : esc(shortAddr(eff))}` : 'Sign in or register to publish'}</span>
         </div>
       </div>
       <table class="board">
@@ -1236,29 +1573,38 @@
       </div>`;
 
     wireFeedComposer(route);
-    await hydrateBalances(app);
+    await hydrateBalances(app, true);
   }
 
   async function renderThread(route, tid) {
     const app = $('app');
-    const th = await view(route.active.circle, 'get_thread', [tid]);
-    if (!th) { app.innerHTML = '<div class="box">Thread not found in this circle.</div>'; return; }
-    const offset = (route.page - 1) * 50;
-    const rp = await view(route.active.circle, 'get_replies', [tid, offset, 50]);
-    const cats = route.active.meta.categories || [];
+    const m = route.active.meta;
+    const th = normThread(await view(route.active.circle, 'get_thread', [tid]));
+    if (!th) { app.innerHTML = '<div class="box">Topic not found in this circle.</div>'; return; }
+    const offset = route.offset > 0 ? route.offset : (route.page - 1) * 50;
+    const rpRaw = await view(route.active.circle, 'get_replies', [tid, offset, 50]);
+    const rpTotal = Math.max(0, num(rpRaw?.total));
+    const rpNext = Math.max(0, num(rpRaw?.next_offset));
+    const replies = Array.isArray(rpRaw?.replies) ? rpRaw.replies.map(normReply).filter(Boolean) : [];
+    const cats = m.categories || [];
     const eff = effectiveAddr();
-    const isMod = st.userRole >= 1;
-    const writable = !route.active.meta.archived;
-    const decThTitle = th.hidden ? '[hidden]' : await e2eDecrypt(th.title);
-    const decThBody = th.hidden ? '[hidden by moderator]' : await e2eDecrypt(th.body);
+    const isMod = st.userRole >= 1 || (eff && eff === m.owner);
+    const writable = !m.archived;
+    const unit = unitLabel();
+    const decThTitle = th.hidden ? { text: '[hidden]', ok: false, plaintext: false } : await e2eDecrypt(th.title, route.active.circle, th.author, 'title');
+    const decThBody = th.hidden ? { text: '[hidden by moderator]', ok: false, plaintext: false } : await e2eDecrypt(th.body, route.active.circle, th.author, 'body');
 
+    const postMap = new Map();
     const buildPost = (opts) => {
       const isOwn = Boolean(eff && eff === opts.author);
-      const canEdit = writable && eff && (isOwn || isMod) && (!th.locked || isMod);
+      const canEdit = writable && eff && (isOwn || isMod) && (!th.locked || isMod) && !opts.hidden && opts.decryptOk;
+      const canHide = isMod; // Hide/unhide works even on archived circles (v2.5)
       const pKey = `${opts.tt}:${opts.tid}:${opts.seq}`;
+      postMap.set(pKey, opts);
+      const unenc = m.privacy_mode === 1 && !opts.hidden && opts.plaintext ? ' <span class="badge err">UNENCRYPTED</span>' : '';
       return `
       <table class="post-table${opts.nested ? ' nested-reply' : ''}" data-post-key="${pKey}">
-        <tr class="post-head"><td colspan="2"><div class="post-head-flex"><span>${esc(opts.headLeft)}</span><span>${esc(opts.headRight)}</span></div></td></tr>
+        <tr class="post-head"><td colspan="2"><div class="post-head-flex"><span>${esc(opts.headLeft)}${unenc}</span><span>${esc(opts.headRight)}</span></div></td></tr>
         <tr>
           <td class="post-author">
             <a class="uname" href="${esc(routeHref(`/u/${opts.author}`))}">${esc(opts.name || shortAddr(opts.author))}</a>
@@ -1275,27 +1621,27 @@
               <span class="vote-pill${opts.score > 0 ? ' pos' : opts.score < 0 ? ' neg' : ''}" title="Net upvotes">${opts.score >= 0 ? '▲' : '▼'} ${opts.score}</span>
               ${writable && !isOwn ? `<button type="button" class="btn btn-sm" data-act="vote" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}" data-delta="1">Upvote</button>` : ''}
               ${writable && !isOwn ? `<button type="button" class="btn btn-sm" data-act="vote" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}" data-delta="-1">Downvote</button>` : ''}
-              ${opts.tips > 0 ? `<span class="badge tip" title="Total tips received">Tipped ${esc(fmtUnit(opts.tips, true))}</span>` : ''}
-              ${writable && !isOwn ? `<button type="button" class="btn btn-sm" data-act="tip-toggle" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}">Tip OCT</button>` : ''}
+              ${BigInt(opts.tips) > 0n ? `<span class="badge tip" title="Total tips received">Tipped ${esc(fmtUnit(opts.tips, true))}</span>` : ''}
+              ${writable && !isOwn ? `<button type="button" class="btn btn-sm" data-act="tip-toggle" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}">Tip ${esc(unit)}</button>` : ''}
               ${writable && opts.tt === 1 && !th.locked ? `<button type="button" class="btn btn-sm" data-act="reply-to" data-seq="${opts.seq}">Reply</button>` : ''}
-              ${writable && canEdit ? `<button type="button" class="btn btn-sm" data-act="edit-toggle" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}">Edit</button>` : ''}
+              ${canEdit ? `<button type="button" class="btn btn-sm" data-act="edit-toggle" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}">Edit</button>` : ''}
               ${writable ? `<button type="button" class="btn btn-sm" data-act="flag" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}">Flag</button>` : ''}
               ${writable && isMod && opts.tt === 0 ? `<button type="button" class="btn btn-sm" data-act="mod" data-mact="${th.pinned ? 'unpin' : 'pin'}" data-a1="${th.tid}" data-a2="0">${th.pinned ? 'Unpin' : 'Pin'}</button>` : ''}
               ${writable && isMod && opts.tt === 0 ? `<button type="button" class="btn btn-sm" data-act="mod" data-mact="${th.locked ? 'unlock' : 'lock'}" data-a1="${th.tid}" data-a2="0">${th.locked ? 'Unlock' : 'Lock'}</button>` : ''}
-              ${writable && isMod ? `<button type="button" class="btn btn-sm btn-danger" data-act="mod" data-mact="${opts.hidden ? 'unhide' : 'hide'}" data-a1="${opts.tid}" data-a2="${opts.seq}">${opts.hidden ? 'Unhide' : 'Hide'}</button>` : ''}
+              ${canHide ? `<button type="button" class="btn btn-sm btn-danger" data-act="mod" data-mact="${opts.hidden ? 'unhide' : 'hide'}" data-a1="${opts.tid}" data-a2="${opts.seq}">${opts.hidden ? 'Unhide' : 'Hide'}</button>` : ''}
             </div>
             ${writable && !isOwn ? `
             <div class="inline-edit" data-tip-box="${pKey}" hidden>
               <div class="form-row">
-                <button type="button" class="btn btn-sm" data-tip-send="0.05" data-tip-key="${pKey}" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}">0.05 OCT</button>
-                <button type="button" class="btn btn-sm" data-tip-send="0.1" data-tip-key="${pKey}" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}">0.1 OCT</button>
-                <button type="button" class="btn btn-sm" data-tip-send="0.5" data-tip-key="${pKey}" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}">0.5 OCT</button>
-                <input type="text" class="input input-inline" placeholder="Custom OCT" data-tip-custom="${pKey}">
+                <button type="button" class="btn btn-sm" data-tip-send="0.05" data-tip-key="${pKey}" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}">0.05 ${esc(unit)}</button>
+                <button type="button" class="btn btn-sm" data-tip-send="0.1" data-tip-key="${pKey}" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}">0.1 ${esc(unit)}</button>
+                <button type="button" class="btn btn-sm" data-tip-send="0.5" data-tip-key="${pKey}" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}">0.5 ${esc(unit)}</button>
+                <input type="text" class="input input-inline" placeholder="Custom ${esc(unit)}" data-tip-custom="${pKey}">
                 <button type="button" class="btn btn-primary btn-sm" data-tip-custom-go="${pKey}" data-tip-key="${pKey}" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}">Send Tip</button>
               </div>
               <div class="tip-msg muted" data-tip-msg="${pKey}"></div>
             </div>` : ''}
-            ${writable && canEdit ? `
+            ${canEdit ? `
             <div class="inline-edit form-grid" data-edit-box="${pKey}" hidden>
               ${opts.tt === 0 ? `<input type="text" class="input" data-edit-title value="${esc(opts.rawTitle || '')}">` : ''}
               <textarea class="input" rows="4" data-edit-body>${esc(opts.rawBody || '')}</textarea>
@@ -1310,39 +1656,41 @@
     };
 
     const catLabel = cats[th.cat] || 'General';
-    let html = `<div class="crumbs"><a href="${esc(routeHref(`${route.prefix}/`))}">Board Index</a> <span>&rsaquo;</span> <a href="${esc(routeHref(`${route.prefix}/c/${th.cat}`))}">${esc(catLabel)}</a> <span>&rsaquo;</span> <span>#${th.tid} ${esc(decThTitle)}</span></div>`;
-    html += `<div class="cat-bar"><span>#${th.tid} ${esc(decThTitle)}</span><span>${esc(catLabel)}</span></div>`;
+    let html = `<div class="crumbs"><a href="${esc(routeHref(`${route.prefix}/`))}">Board Index</a> <span>&rsaquo;</span> <a href="${esc(routeHref(`${route.prefix}/c/${th.cat}`))}">${esc(catLabel)}</a> <span>&rsaquo;</span> <span>#${th.tid} ${esc(decThTitle.text)}</span></div>`;
+    html += `<div class="cat-bar"><span>#${th.tid} ${esc(decThTitle.text)}</span><span>${esc(catLabel)}</span></div>`;
     html += buildPost({
       tt: 0, tid: th.tid, seq: 0, nested: false,
       headLeft: `OP #${th.tid} | epoch ${th.created}${th.edited ? ` (edited ${th.edited})` : ''}`,
       headRight: `${th.pinned ? '[PIN] ' : ''}${th.locked ? '[LOCKED]' : ''}`,
       author: th.author, name: th.author_name, role: th.author_role,
-      score: th.score, tips: th.tips, body: decThBody, rawTitle: decThTitle, rawBody: decThBody,
+      score: th.score, tips: th.tips, body: decThBody.text, rawTitle: decThTitle.text, rawBody: decThBody.text,
+      decryptOk: decThTitle.ok && decThBody.ok, plaintext: decThTitle.plaintext || decThBody.plaintext,
       hidden: th.hidden, media: th.media
     });
 
-    for (const r of rp.replies) {
-      const decBody = r.hidden ? '[hidden by moderator]' : await e2eDecrypt(r.body);
+    for (const r of replies) {
+      const decBody = r.hidden ? { text: '[hidden by moderator]', ok: false, plaintext: false } : await e2eDecrypt(r.body, route.active.circle, r.author, 'body');
       html += buildPost({
         tt: 1, tid: th.tid, seq: r.seq, nested: r.parent > 0,
         headLeft: `Reply #${r.seq}${r.parent ? ` -> #${r.parent}` : ''} | epoch ${r.created}${r.edited ? ` (edited ${r.edited})` : ''}`,
         headRight: `Score ${r.score}`,
         author: r.author, name: r.author_name, role: r.author_role,
-        score: r.score, tips: r.tips, body: decBody, rawBody: decBody,
+        score: r.score, tips: r.tips, body: decBody.text, rawBody: decBody.text,
+        decryptOk: decBody.ok, plaintext: decBody.plaintext,
         hidden: r.hidden, media: r.media
       });
     }
 
-    const totalPages = Math.max(1, Math.ceil((rp.total || 0) / 50));
-    if (totalPages > 1) {
+    if (offset > 0 || rpNext > 0) {
       const base = `${route.prefix}/t/${tid}`;
-      html += `<div class="pager"><span>Replies page ${route.page} of ${totalPages}</span><div>
-        ${route.page > 1 ? `<a class="btn" href="${esc(routeHref(base, { page: route.page - 1 }))}">Prev</a>` : ''}
-        ${route.page < totalPages ? `<a class="btn" href="${esc(routeHref(base, { page: route.page + 1 }))}">Next</a>` : ''}
+      html += `<div class="pager"><span>Showing replies ${offset + 1}-${offset + replies.length} of ${rpTotal}</span><div>
+        ${offset > 0 ? `<a class="btn" href="${esc(routeHref(base, { offset: Math.max(0, offset - 50) }))}">Prev</a>` : ''}
+        ${rpNext > 0 ? `<a class="btn" href="${esc(routeHref(base, { offset: rpNext }))}">Next</a>` : ''}
       </div></div>`;
     }
 
     if (writable && !th.locked) {
+      const mediaAllowed = m.media_enabled !== false || isMod;
       html += `
         <div class="box form-grid" id="reply-box">
           <div class="form-row">
@@ -1350,17 +1698,18 @@
             <span id="reply-parent-tag" class="badge ok" hidden></span>
             <button type="button" id="reply-parent-clear" class="btn btn-sm" hidden>Clear parent</button>
           </div>
-          <textarea id="rp-body" class="input" rows="4" maxlength="2048" placeholder="Write a reply (or paste an image directly)..."></textarea>
+          <textarea id="rp-body" class="input" rows="4" maxlength="2048" placeholder="Write a reply${mediaAllowed ? ' (or paste an image directly)' : ''}..."></textarea>
+          ${mediaAllowed ? `
           <div class="attach-bar">
             <input id="rp-file" type="file" accept="image/*" hidden>
             <button type="button" id="rp-attach" class="btn btn-sm">Attach Image</button>
             <button type="button" id="rp-attach-clr" class="btn btn-sm btn-danger" hidden>Remove</button>
-            <span id="rp-attach-info" class="muted">Attach or paste image (metadata stripped, stored onchain)</span>
+            <span id="rp-attach-info" class="muted">Attach or paste image (metadata stripped, max ${m.max_media_kb} KB base64 onchain)</span>
           </div>
-          <img id="rp-attach-img" class="attach-preview" alt="attachment preview" hidden>
+          <img id="rp-attach-img" class="attach-preview" alt="attachment preview" hidden>` : ''}
           <div class="form-row">
             <button type="button" id="rp-submit" class="btn btn-primary">${eff ? 'Post Reply' : 'Sign In / Register to Reply'}</button>
-            <span class="muted">${eff ? `Replying as ${st.account.handle ? '@' + st.account.handle : shortAddr(eff)}` : 'Persistent onchain forum account, works across devices with zero downloads.'}</span>
+            <span class="muted">${eff ? `Replying as ${st.account.handle ? '@' + esc(st.account.handle) : esc(shortAddr(eff))}` : 'Persistent onchain forum account, works across devices with zero downloads.'}</span>
           </div>
         </div>`;
     }
@@ -1387,10 +1736,10 @@
       try {
         if (act === 'vote') {
           await executeCircleCall('vote', [
-            Number(btn.getAttribute('data-tt')),
-            Number(btn.getAttribute('data-tid')),
-            Number(btn.getAttribute('data-seq')),
-            Number(btn.getAttribute('data-delta'))
+            num(btn.getAttribute('data-tt')),
+            num(btn.getAttribute('data-tid')),
+            num(btn.getAttribute('data-seq')),
+            num(btn.getAttribute('data-delta'))
           ]);
         } else if (act === 'tip-toggle') {
           const k = `${btn.getAttribute('data-tt')}:${btn.getAttribute('data-tid')}:${btn.getAttribute('data-seq')}`;
@@ -1399,27 +1748,36 @@
         } else if (tipVal || tipCustomGo) {
           if (!st.account.signedIn) return openAccountModal('signin');
           const pKey = btn.getAttribute('data-tip-key');
+          const postMeta = postMap.get(pKey);
           const msgEl = pKey ? app.querySelector(`[data-tip-msg="${pKey}"]`) : null;
           const boxEl = pKey ? app.querySelector(`[data-tip-box="${pKey}"]`) : null;
           const rawVal = tipVal || app.querySelector(`[data-tip-custom="${tipCustomGo}"]`)?.value;
-          const micro = parseOctRaw(rawVal);
+          const micro = parseUnitRaw(rawVal);
           if (!micro || BigInt(micro) <= 0n) {
-            if (msgEl) msgEl.textContent = 'Enter a valid OCT tip amount.';
-            return flashBanner('tx-banner', 'Enter a valid OCT tip amount.', 'err');
+            if (msgEl) msgEl.textContent = `Enter a valid ${unit} tip amount.`;
+            return flashBanner('tx-banner', `Enter a valid ${unit} tip amount.`, 'err');
           }
           const bal = await fetchBalance(st.account.address, true);
           if (!bal || bal.raw < BigInt(micro) + 10000n) {
-            const errTxt = `Insufficient forum account balance (${fmtUnit(bal?.raw || 0n)}). Open your Account menu to Add OCT.`;
+            const errTxt = `Insufficient forum account balance (${fmtUnit(bal?.raw || 0n)}). Open your Account menu to Add ${unit}.`;
             if (msgEl) msgEl.textContent = errTxt;
             return flashBanner('tx-banner', errTxt, 'err');
           }
+          const okConfirm = await openConfirmModal(`Confirm ${unit} Tip`, [
+            `Amount: ${fmtUnit(micro)}`,
+            `Recipient: ${postMeta?.name || shortAddr(postMeta?.author || '')} (${postMeta?.author || 'unknown'})`,
+            `Target: ${num(btn.getAttribute('data-tt')) === 0 ? `Topic #${num(btn.getAttribute('data-tid'))}` : `Reply #${num(btn.getAttribute('data-seq'))} in Topic #${num(btn.getAttribute('data-tid'))}`}`,
+            `Circle: ${route.active.circle}`,
+            `Network fee: 0.01 ${unit} (10000 ou)`
+          ], `Send ${fmtUnit(micro)}`);
+          if (!okConfirm) return;
           if (boxEl) boxEl.querySelectorAll('button').forEach((b) => { b.disabled = true; });
-          if (msgEl) msgEl.textContent = `Sending ${rawVal} OCT tip onchain (waiting for epoch)...`;
+          if (msgEl) msgEl.textContent = `Sending ${fmtUnit(micro)} tip onchain (waiting for epoch)...`;
           try {
             await executeCircleCall('tip', [
-              Number(btn.getAttribute('data-tt')),
-              Number(btn.getAttribute('data-tid')),
-              Number(btn.getAttribute('data-seq'))
+              num(btn.getAttribute('data-tt')),
+              num(btn.getAttribute('data-tid')),
+              num(btn.getAttribute('data-seq'))
             ], micro, '10000');
           } catch (err) {
             if (boxEl) boxEl.querySelectorAll('button').forEach((b) => { b.disabled = false; });
@@ -1427,7 +1785,7 @@
             throw err;
           }
         } else if (act === 'reply-to') {
-          setReplyParent(Number(btn.getAttribute('data-seq')));
+          setReplyParent(num(btn.getAttribute('data-seq')));
           $('rp-body')?.focus();
         } else if (act === 'edit-toggle') {
           const k = `${btn.getAttribute('data-tt')}:${btn.getAttribute('data-tid')}:${btn.getAttribute('data-seq')}`;
@@ -1438,30 +1796,39 @@
           const rawTitle = box.querySelector('[data-edit-title]')?.value.trim() || '';
           const rawBody = box.querySelector('[data-edit-body]')?.value.trim() || '';
           const media = box.querySelector('[data-edit-media]')?.value.trim() || '';
+          const tt = num(btn.getAttribute('data-tt'));
           if (!rawBody) return flashBanner('tx-banner', 'Body cannot be empty.', 'err');
-          if (route.active.meta.privacy_mode === 1 && !st.e2eKey) return flashBanner('tx-banner', 'Unlock passphrase first.', 'err');
-          const title = rawTitle && route.active.meta.privacy_mode === 1 ? await e2eEncrypt(rawTitle) : rawTitle;
-          const body = route.active.meta.privacy_mode === 1 ? await e2eEncrypt(rawBody) : rawBody;
+          if (m.privacy_mode !== 1) {
+            const maxB = tt === 0 ? 4096 : 2048;
+            if (utf8Len(rawBody) > maxB || (tt === 0 && rawTitle && utf8Len(rawTitle) > 140)) {
+              return flashBanner('tx-banner', `Edited text exceeds maximum UTF-8 byte length (${maxB} bytes).`, 'err');
+            }
+          }
+          if (m.privacy_mode === 1 && !st.e2eKey) return flashBanner('tx-banner', 'Unlock passphrase first.', 'err');
+          const postMeta = postMap.get(editSave);
+          const aadAuthor = postMeta?.author || st.account.address;
+          const title = rawTitle && m.privacy_mode === 1 ? await e2eEncrypt(rawTitle, route.active.circle, aadAuthor, 'title') : rawTitle;
+          const body = m.privacy_mode === 1 ? await e2eEncrypt(rawBody, route.active.circle, aadAuthor, 'body') : rawBody;
           await executeCircleCall('edit_post', [
-            Number(btn.getAttribute('data-tt')),
-            Number(btn.getAttribute('data-tid')),
-            Number(btn.getAttribute('data-seq')),
+            tt,
+            num(btn.getAttribute('data-tid')),
+            num(btn.getAttribute('data-seq')),
             title, body, media
           ]);
         } else if (act === 'flag') {
           const reason = prompt('Reason for flagging this post:');
           if (!reason || !reason.trim()) return;
           await executeCircleCall('flag', [
-            Number(btn.getAttribute('data-tt')),
-            Number(btn.getAttribute('data-tid')),
-            Number(btn.getAttribute('data-seq')),
+            num(btn.getAttribute('data-tt')),
+            num(btn.getAttribute('data-tid')),
+            num(btn.getAttribute('data-seq')),
             reason.trim()
           ]);
         } else if (act === 'mod') {
           await executeCircleCall('mod_action', [
             btn.getAttribute('data-mact'),
-            Number(btn.getAttribute('data-a1')),
-            Number(btn.getAttribute('data-a2')),
+            num(btn.getAttribute('data-a1')),
+            num(btn.getAttribute('data-a2')),
             ''
           ]);
         }
@@ -1472,7 +1839,7 @@
 
     const rpPicker = wireImagePicker(
       { file: 'rp-file', btn: 'rp-attach', clr: 'rp-attach-clr', info: 'rp-attach-info', img: 'rp-attach-img' },
-      'rp-body'
+      'rp-body', m.max_media_kb, m.privacy_mode === 1
     );
     const rpSubmit = $('rp-submit');
     if (rpSubmit) {
@@ -1480,13 +1847,16 @@
         if (!effectiveAddr()) return openAccountModal('register');
         const rawBody = $('rp-body').value.trim();
         if (!rawBody) return flashBanner('tx-banner', 'Reply text is required.', 'err');
-        if (route.active.meta.privacy_mode === 1 && !st.e2eKey) return flashBanner('tx-banner', 'Unlock passphrase first.', 'err');
+        if (m.privacy_mode !== 1 && utf8Len(rawBody) > 2048) {
+          return flashBanner('tx-banner', 'Reply exceeds 2048 UTF-8 byte limit.', 'err');
+        }
+        if (m.privacy_mode === 1 && !st.e2eKey) return flashBanner('tx-banner', 'Unlock passphrase first.', 'err');
         try {
           rpSubmit.disabled = true;
           let media = '';
           const att = rpPicker.get();
-          if (att) media = await uploadNativeMedia(att, route.active.circle, route.active.meta.privacy_mode);
-          const body = route.active.meta.privacy_mode === 1 ? await e2eEncrypt(rawBody) : rawBody;
+          if (att) media = await uploadNativeMedia(att, route.active.circle, m.privacy_mode);
+          const body = m.privacy_mode === 1 ? await e2eEncrypt(rawBody, route.active.circle, st.account.address, 'body') : rawBody;
           const parent = st.replyParent || 0;
           st.replyParent = 0;
           await executeCircleCall('create_reply', [th.tid, parent, body, media]);
@@ -1497,14 +1867,14 @@
       };
     }
 
-    await Promise.all([hydrateMedia(app, route.active.circle), hydrateBalances(app)]);
+    await Promise.all([hydrateMedia(app, route.active.circle), hydrateBalances(app, true)]);
   }
 
   async function renderUser(addr) {
     const app = $('app');
     const [results, holder] = await Promise.all([
-      Promise.all(st.shards.map((s) => view(s.circle, 'get_user', [addr]).catch(() => null))),
-      resolveHolderInfo(addr)
+      Promise.all(st.shards.map((s) => view(s.circle, 'get_user', [addr]).then(normUser).catch(() => null))),
+      resolveHolderInfo(addr, false, true)
     ]);
     let name = '';
     let bio = '';
@@ -1518,12 +1888,12 @@
       if (!u || !u.exists) continue;
       if (u.name) name = u.name;
       if (u.bio) bio = u.bio;
-      role = Math.max(role, u.role || 0);
-      banned = banned || Boolean(u.banned);
-      rep += Number(u.rep || 0);
-      posts += Number(u.posts || 0);
-      tipsIn += BigInt(u.tips_in || 0);
-      tipsOut += BigInt(u.tips_out || 0);
+      role = Math.max(role, u.role);
+      banned = banned || u.banned;
+      rep += u.rep;
+      posts += u.posts;
+      tipsIn += BigInt(u.tips_in);
+      tipsOut += BigInt(u.tips_out);
     }
     const isSelf = effectiveAddr() === addr && !st.active.meta.archived;
     app.innerHTML = `
@@ -1531,9 +1901,9 @@
       <table class="board">
         <tr><th class="th-label">Display Name</th><td>${esc(name || '(unset)')}</td></tr>
         <tr><th>Forum Account Address</th><td class="mono">${esc(addr)}</td></tr>
-        <tr><th>Total Holder Weight</th><td><strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.verified ? ` <span class="badge verified">${holder.funders.length} Linked Funder${holder.funders.length > 1 ? 's' : ''} ✓</span>` : ''}</td></tr>
+        <tr><th>Combined Balance</th><td><strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.hasFunders ? ` <span class="badge">${holder.funders.length} funding sender${holder.funders.length > 1 ? 's' : ''} (informational)</span>` : ''}</td></tr>
         <tr><th>Forum Wallet Balance</th><td>${esc(fmtUnit(holder.posterRaw))}</td></tr>
-        ${holder.funders.length ? `<tr><th>Linked Funder Wallets</th><td><div class="funder-list">${holder.funders.map((f) => `<div>${esc(f.addr)} (${esc(fmtUnit(f.raw, true))})</div>`).join('')}</div></td></tr>` : ''}
+        ${holder.funders.length ? `<tr><th>Funding Sender Wallets</th><td><div class="funder-list">${holder.funders.map((f) => `<div>${esc(f.addr)} (${esc(fmtUnit(f.raw, true))})</div>`).join('')}</div></td></tr>` : ''}
         <tr><th>Bio</th><td>${esc(bio || '(none)')}</td></tr>
         <tr><th>Lifetime Posts</th><td>${posts}</td></tr>
         <tr><th>Lifetime Reputation</th><td>${rep}</td></tr>
@@ -1551,10 +1921,14 @@
     if (sv) {
       sv.onclick = async () => {
         const newName = $('pr-name').value.trim();
+        const newBio = $('pr-bio').value.trim();
+        if (utf8Len(newName) > 48 || utf8Len(newBio) > 200) {
+          return flashBanner('tx-banner', 'Display name (max 48 bytes) or bio (max 200 bytes) is too long.', 'err');
+        }
         if (isReservedName(newName)) return flashBanner('tx-banner', 'This display name is reserved and cannot be used.', 'err');
         try {
           sv.disabled = true;
-          await executeCircleCall('set_profile', [newName, $('pr-bio').value.trim()]);
+          await executeCircleCall('set_profile', [newName, newBio]);
         } catch (err) {
           flashBanner('tx-banner', err.message || String(err), 'err');
           sv.disabled = false;
@@ -1569,23 +1943,33 @@
       view(route.active.circle, 'get_flags', [0, 30]),
       view(route.active.circle, 'get_mod_log', [0, 30])
     ]);
-    const isAdmin = st.userRole >= 2;
-    const isMod = st.userRole >= 1;
-    const flagRows = fl.flags.length
-      ? fl.flags.map((f) => `<tr>
-          <td>#${f.fid}</td>
-          <td>${esc(FLAG_ST[f.status] || f.status)}</td>
-          <td>${f.tt === 0 ? 'Thread' : 'Reply'} #${f.tid}${f.seq ? `:${f.seq}` : ''}</td>
-          <td>${esc(f.reason)}</td>
-          <td class="mono">${esc(shortAddr(f.reporter))}</td>
-          ${isMod ? `<td>${f.status === 0 ? `<button type="button" class="btn btn-sm" data-res-flag="${f.fid}">Resolve</button>` : ''}</td>` : ''}
-        </tr>`).join('')
+    const eff = effectiveAddr();
+    const isAdmin = st.userRole >= 2 || (eff && eff === route.active.meta.owner);
+    const isMod = st.userRole >= 1 || isAdmin;
+    const flags = Array.isArray(fl?.flags) ? fl.flags : [];
+    const logs = Array.isArray(ml?.logs) ? ml.logs : [];
+    const flagRows = flags.length
+      ? flags.map((f) => {
+        const fid = num(f.fid);
+        const fst = num(f.status);
+        const ftt = num(f.tt);
+        const ftid = num(f.tid);
+        const fseq = num(f.seq);
+        return `<tr>
+          <td>#${fid}</td>
+          <td>${esc(FLAG_ST[fst] || fst)}</td>
+          <td>${ftt === 0 ? 'Topic' : 'Reply'} #${ftid}${fseq ? `:${fseq}` : ''}</td>
+          <td>${esc(str(f.reason))}</td>
+          <td class="mono">${esc(shortAddr(str(f.reporter)))}</td>
+          ${isMod ? `<td>${fst === 0 ? `<button type="button" class="btn btn-sm" data-res-flag="${fid}">Resolve</button>` : ''}</td>` : ''}
+        </tr>`;
+      }).join('')
       : `<tr><td colspan="${isMod ? 6 : 5}" class="muted">No flags.</td></tr>`;
-    const logRows = ml.logs.length
-      ? ml.logs.map((l) => `<tr><td>#${l.mid}</td><td>${esc(l.action)}</td><td class="mono">${esc(l.target)}</td><td>${esc(l.note)}</td><td class="mono">${esc(shortAddr(l.actor))}</td><td class="num">${l.epoch}</td></tr>`).join('')
+    const logRows = logs.length
+      ? logs.map((l) => `<tr><td>#${num(l.mid)}</td><td>${esc(str(l.action))}</td><td class="mono">${esc(str(l.target))}</td><td>${esc(str(l.note))}</td><td class="mono">${esc(shortAddr(str(l.actor)))}</td><td class="num">${num(l.epoch)}</td></tr>`).join('')
       : '<tr><td colspan="6" class="muted">No moderation actions recorded.</td></tr>';
     app.innerHTML = `
-      ${isAdmin ? `
+      ${isAdmin && !route.active.meta.archived ? `
       <div class="box form-grid">
         <strong>Member Allowlist (Gated Forums)</strong>
         <div class="form-row">
@@ -1594,16 +1978,16 @@
           <button type="button" id="mod-mem-del" class="btn btn-danger">Revoke</button>
         </div>
       </div>` : ''}
-      <div class="cat-bar"><span>Flags (Circle #${route.active.index})</span><span>${fl.total} total</span></div>
+      <div class="cat-bar"><span>Flags (Circle #${route.active.index})</span><span>${num(fl?.total)} total</span></div>
       <table class="board"><thead><tr><th>ID</th><th>Status</th><th>Target</th><th>Reason</th><th>Reporter</th>${isMod ? '<th>Action</th>' : ''}</tr></thead><tbody>${flagRows}</tbody></table>
-      <div class="cat-bar"><span>Moderation Log</span><span>${ml.total} total</span></div>
+      <div class="cat-bar"><span>Moderation Log</span><span>${num(ml?.total)} total</span></div>
       <table class="board"><thead><tr><th>ID</th><th>Action</th><th>Target</th><th>Note</th><th>Actor</th><th class="num">Epoch</th></tr></thead><tbody>${logRows}</tbody></table>`;
 
     app.onclick = async (e) => {
       const b = e.target.closest('[data-res-flag]');
       if (!b) return;
       try {
-        await executeCircleCall('mod_action', ['resolve', Number(b.getAttribute('data-res-flag')), 0, 'resolved']);
+        await executeCircleCall('mod_action', ['resolve', num(b.getAttribute('data-res-flag')), 0, 'resolved']);
       } catch (err) { flashBanner('tx-banner', err.message || String(err), 'err'); }
     };
     const addM = $('mod-mem-add');
@@ -1614,7 +1998,7 @@
 
   function renderCircles() {
     const rows = st.shards.map((s) => {
-      const pct = Math.min(100, Math.round(((s.meta.kv_bytes || 0) / 33554432) * 1000) / 10);
+      const pct = Math.min(100, Math.round((s.meta.kv_bytes / 33554432) * 1000) / 10);
       return `<tr>
         <td class="num">#${s.index}</td>
         <td><a href="${esc(routeHref(s.index === st.shards[st.shards.length - 1].index ? '/' : `/s/${s.index}/`))}" class="mono">${esc(s.circle)}</a></td>
@@ -1632,18 +2016,19 @@
   async function renderSearch(route, q) {
     const query = (q || '').trim().toLowerCase();
     const data = await view(route.active.circle, 'get_threads', [-1, 1, 25]);
+    const list = Array.isArray(data?.threads) ? data.threads.map(normThread).filter(Boolean) : [];
     const hits = [];
-    for (const t of data.threads) {
-      const title = await e2eDecrypt(t.title);
-      const body = await e2eDecrypt(t.body);
+    for (const t of list) {
+      const title = (await e2eDecrypt(t.title, route.active.circle, t.author, 'title')).text;
+      const body = (await e2eDecrypt(t.body, route.active.circle, t.author, 'body')).text;
       if (!query || `${title} ${body} ${t.author_name}`.toLowerCase().includes(query)) hits.push(t);
     }
     const cats = route.active.meta.categories || [];
     $('app').innerHTML = `
-      <div class="cat-bar"><span>Search: ${esc(q)}</span><span>${hits.length} matches</span></div>
+      <div class="cat-bar"><span>Search: ${esc(q)}</span><span>${hits.length} matches (latest ${list.length} topics in Circle #${route.active.index})</span></div>
       <table class="board"><thead><tr><th class="num">ID</th><th>Topic</th><th class="num">Replies</th><th class="num">Score</th><th class="num">Epoch</th></tr></thead>
-      <tbody>${await renderThreadRows(hits, cats, route.prefix)}</tbody></table>`;
-    await hydrateBalances($('app'));
+      <tbody>${await renderThreadRows(hits, cats, route.prefix, route.active.circle, route.active.meta.privacy_mode)}</tbody></table>`;
+    await hydrateBalances($('app'), true);
   }
 
   async function renderUsers(route) {
@@ -1653,8 +2038,9 @@
     const isAdmin = st.userRole >= 2 || (eff && eff === m.owner);
     const isMod = st.userRole >= 1 || isAdmin;
     const data = await view(route.active.circle, 'get_users', [route.page, 50]);
-    const totalPages = Math.max(1, Math.ceil((data.total || 0) / 50));
-    const users = data.users || [];
+    const total = Math.max(0, num(data?.total));
+    const totalPages = Math.max(1, Math.ceil(total / 50));
+    const users = Array.isArray(data?.users) ? data.users.map(normUser).filter(Boolean) : [];
 
     const drawTable = (q, roleF) => {
       const ql = (q || '').trim().toLowerCase();
@@ -1663,7 +2049,7 @@
         if (roleF === 'mod' && u.role !== 1) return false;
         if (roleF === 'banned' && !u.banned) return false;
         if (!ql) return true;
-        return `${u.handle || ''} ${u.name || ''} ${u.addr}`.toLowerCase().includes(ql);
+        return `${u.handle} ${u.name} ${u.addr}`.toLowerCase().includes(ql);
       });
       const tbody = $('users-tbody');
       if (!tbody) return;
@@ -1677,8 +2063,9 @@
         const roleCls = isOwner || u.role >= 2 ? 'ok' : (u.role === 1 ? 'img' : '');
         const label = u.handle ? `@${u.handle}` : (u.name || shortAddr(u.addr));
         const sub = u.name && u.handle && u.name.toLowerCase() !== u.handle.toLowerCase() ? `${u.name} | ` : '';
-        const canBan = isMod && !isOwner && (u.role < 2 || eff === m.owner);
-        const canRole = isAdmin && !isOwner;
+        const myEffectiveRole = eff === m.owner ? 3 : st.userRole;
+        const canBan = isMod && !isOwner && myEffectiveRole > u.role;
+        const canRole = isAdmin && !isOwner && !m.archived;
         let actHtml = '';
         if (isMod) {
           actHtml = `<div class="form-row">`;
@@ -1708,11 +2095,12 @@
           ${isMod ? `<td>${actHtml}</td>` : ''}
         </tr>`;
       }).join('');
-      hydrateBalances(tbody);
+      // Keep directory fast: hydrate forum wallet balance only (full funding senders shown on profile page)
+      hydrateBalances(tbody, false);
     };
 
     app.innerHTML = `
-      <div class="cat-bar"><span>Registered Users (Circle #${route.active.index})</span><span>${data.total || 0} total</span></div>
+      <div class="cat-bar"><span>Registered Users (Circle #${route.active.index})</span><span>${total} total</span></div>
       <div class="filter-bar">
         <input id="usr-q" class="input input-inline flex-1" type="search" placeholder="Filter by username, display name, or address...">
         <select id="usr-rf" class="input input-inline">
@@ -1723,7 +2111,7 @@
         </select>
       </div>
       <table class="board">
-        <thead><tr><th>User</th><th>Role</th><th>Holder Weight</th><th class="num">Rep</th><th class="num">Posts</th><th class="num">Joined</th>${isMod ? '<th>Actions</th>' : ''}</tr></thead>
+        <thead><tr><th>User</th><th>Role</th><th>Forum Balance</th><th class="num">Rep</th><th class="num">Posts</th><th class="num">Joined</th>${isMod ? '<th>Actions</th>' : ''}</tr></thead>
         <tbody id="users-tbody"></tbody>
       </table>
       ${totalPages > 1 ? `<div class="pager"><span>Page ${route.page} of ${totalPages}</span><div>
@@ -1743,7 +2131,7 @@
         if (!sel) return;
         try {
           rBtn.disabled = true;
-          await executeCircleCall('set_role', [addr, Number(sel.value)]);
+          await executeCircleCall('set_role', [addr, num(sel.value)]);
         } catch (err) {
           rBtn.disabled = false;
           flashBanner('tx-banner', err.message || String(err), 'err');
@@ -1753,7 +2141,7 @@
       const bBtn = e.target.closest('[data-ban-addr]');
       if (bBtn) {
         const addr = bBtn.getAttribute('data-ban-addr');
-        const banVal = Number(bBtn.getAttribute('data-ban-val'));
+        const banVal = num(bBtn.getAttribute('data-ban-val'));
         const note = prompt(banVal ? 'Optional reason for banning this user:' : 'Optional reason for unbanning this user:');
         if (note === null) return;
         try {
@@ -1771,14 +2159,14 @@
     const app = $('app');
     const m = route.active.meta;
     const eff = effectiveAddr();
-    const isAdmin = st.userRole >= 2 || (eff && eff === m.owner);
+    const isAdmin = (st.userRole >= 2 || (eff && eff === m.owner)) && !m.archived;
     const [cad, recent] = await Promise.all([
       fetchEpochCadence(),
       view(route.active.circle, 'get_threads', [-1, 1, 25]).catch(() => ({ threads: [] }))
     ]);
     const secPerEp = cad.sec || 10;
     const cats = [...(m.categories || ['General'])];
-    const threads = recent.threads || [];
+    const threads = Array.isArray(recent?.threads) ? recent.threads.map(normThread).filter(Boolean) : [];
     const pinned = threads.filter((t) => t.pinned);
     const unpinned = threads.filter((t) => !t.pinned);
     const dis = isAdmin ? '' : ' disabled';
@@ -1805,7 +2193,7 @@
     const pinOpts = unpinned.map((t) => `<option value="${t.tid}">#${t.tid} — ${esc(t.title.slice(0, 72))}</option>`).join('');
 
     app.innerHTML = `
-      ${!isAdmin ? '<div class="banner">Read-only view: sign in with an Admin or Owner account to change onchain settings.</div>' : ''}
+      ${!isAdmin ? '<div class="banner">Read-only view: sign in with an Admin or Owner account on the active circle to change onchain settings.</div>' : ''}
       <div class="cat-bar"><span>Admin Settings &amp; Anti-Spam Policy</span><span>Enforced Onchain</span></div>
       <div class="box form-grid">
         <div class="cadence-box">
@@ -1815,32 +2203,32 @@
         <div class="admin-grid">
           <div class="setting-field">
             <label class="field-label" for="pol-reg">New-Account Cooldown (epochs)</label>
-            <input id="pol-reg" class="input" type="number" min="0" max="1000000" value="${m.reg_cooldown || 0}"${dis}>
+            <input id="pol-reg" class="input" type="number" min="0" max="1000000" value="${m.reg_cooldown}"${dis}>
             <span id="pol-reg-est" class="muted"></span>
           </div>
           <div class="setting-field">
             <label class="field-label" for="pol-post">Cooldown Between Posts (epochs)</label>
-            <input id="pol-post" class="input" type="number" min="0" max="1000000" value="${m.post_cooldown || 0}"${dis}>
+            <input id="pol-post" class="input" type="number" min="0" max="1000000" value="${m.post_cooldown}"${dis}>
             <span id="pol-post-est" class="muted"></span>
           </div>
           <div class="setting-field">
             <label class="field-label" for="pol-rep-topic">Min Reputation to Create Topics</label>
-            <input id="pol-rep-topic" class="input" type="number" min="-1000" max="100000" value="${m.min_rep_topic || 0}"${dis}>
+            <input id="pol-rep-topic" class="input" type="number" min="-1000" max="100000" value="${m.min_rep_topic}"${dis}>
             <span class="muted">Mods and Admins are exempt.</span>
           </div>
           <div class="setting-field">
             <label class="field-label" for="pol-rep-media">Min Reputation to Post Images</label>
-            <input id="pol-rep-media" class="input" type="number" min="-1000" max="100000" value="${m.min_rep_media || 0}"${dis}>
+            <input id="pol-rep-media" class="input" type="number" min="-1000" max="100000" value="${m.min_rep_media}"${dis}>
             <span class="muted">Applies to uploads and media attachments.</span>
           </div>
           <div class="setting-field">
             <label class="field-label" for="pol-rep-vote">Min Reputation to Vote</label>
-            <input id="pol-rep-vote" class="input" type="number" min="-1000" max="100000" value="${m.min_rep_vote || 0}"${dis}>
+            <input id="pol-rep-vote" class="input" type="number" min="-1000" max="100000" value="${m.min_rep_vote}"${dis}>
             <span class="muted">Protects against fresh-account vote brigading.</span>
           </div>
           <div class="setting-field">
             <label class="field-label" for="pol-media-kb">Max Onchain Image Payload (KB, 8-60)</label>
-            <input id="pol-media-kb" class="input" type="number" min="8" max="60" value="${m.max_media_kb || 60}"${dis}>
+            <input id="pol-media-kb" class="input" type="number" min="8" max="60" value="${m.max_media_kb}"${dis}>
             <span class="muted">Base64 ceiling per uploaded image.</span>
           </div>
         </div>
@@ -1862,11 +2250,11 @@
         <div class="admin-grid">
           <div class="setting-field">
             <label class="field-label" for="cfg-title">Forum Title</label>
-            <input id="cfg-title" class="input" type="text" maxlength="80" value="${esc(m.title || '')}"${dis}>
+            <input id="cfg-title" class="input" type="text" maxlength="80" value="${esc(m.title)}"${dis}>
           </div>
           <div class="setting-field">
             <label class="field-label" for="cfg-desc">Subtitle / Description</label>
-            <input id="cfg-desc" class="input" type="text" maxlength="280" value="${esc(m.description || '')}"${dis}>
+            <input id="cfg-desc" class="input" type="text" maxlength="280" value="${esc(m.description)}"${dis}>
           </div>
         </div>
         <div class="field-label">Boards (existing board indices stay stable so topic links never break)</div>
@@ -1893,8 +2281,8 @@
       </div>` : ''}`;
 
     const syncEst = () => {
-      const rVal = Math.max(0, Number($('pol-reg').value) || 0);
-      const pVal = Math.max(0, Number($('pol-post').value) || 0);
+      const rVal = Math.max(0, num($('pol-reg').value));
+      const pVal = Math.max(0, num($('pol-post').value));
       $('pol-reg-est').textContent = rVal > 0 ? `≈ ${fmtDuration(rVal * secPerEp)} at ${secPerEp.toFixed(1)}s/epoch` : 'No wait after registering';
       $('pol-post-est').textContent = pVal > 0 ? `≈ ${fmtDuration(pVal * secPerEp)} at ${secPerEp.toFixed(1)}s/epoch` : 'No wait between posts';
     };
@@ -1907,7 +2295,7 @@
       if (pBtn) {
         try {
           pBtn.disabled = true;
-          await executeCircleCall('mod_action', [pBtn.getAttribute('data-act'), Number(pBtn.getAttribute('data-adm-pin')), 0, '']);
+          await executeCircleCall('mod_action', [pBtn.getAttribute('data-act'), num(pBtn.getAttribute('data-adm-pin')), 0, '']);
         } catch (err) { pBtn.disabled = false; flashBanner('tx-banner', err.message || String(err), 'err'); }
       }
     };
@@ -1919,13 +2307,13 @@
         try {
           polSave.disabled = true;
           await executeCircleCall('set_policy', [
-            Math.max(0, Number($('pol-reg').value) || 0),
-            Math.max(0, Number($('pol-post').value) || 0),
-            Number($('pol-rep-topic').value) || 0,
-            Number($('pol-rep-media').value) || 0,
-            Number($('pol-rep-vote').value) || 0,
+            Math.max(0, num($('pol-reg').value)),
+            Math.max(0, num($('pol-post').value)),
+            num($('pol-rep-topic').value),
+            num($('pol-rep-media').value),
+            num($('pol-rep-vote').value),
             flags,
-            Math.min(60, Math.max(8, Number($('pol-media-kb').value) || 60))
+            Math.min(60, Math.max(8, num($('pol-media-kb').value, 60)))
           ]);
         } catch (err) {
           polSave.disabled = false;
@@ -1971,7 +2359,7 @@
     const pinGo = $('adm-pin-go');
     if (pinGo) {
       pinGo.onclick = async () => {
-        const tid = Number($('adm-pin-sel').value);
+        const tid = num($('adm-pin-sel').value);
         if (!tid) return;
         try {
           pinGo.disabled = true;
@@ -1987,7 +2375,7 @@
   async function renderFaq(route) {
     const m = route.active.meta;
     const title = m.title || st.cfg.title || 'This Forum';
-    const unit = st.cfg.unit || 'OCT';
+    const unit = unitLabel();
     const cad = await fetchEpochCadence();
     const sec = cad.sec || 10;
     const fmtCd = (ep) => ep > 0 ? `${ep} epochs (≈ ${fmtDuration(ep * sec)})` : 'None';
@@ -1998,20 +2386,20 @@
         a: `${title} is a community discussion board running directly onchain. Every topic, reply, vote, tip, uploaded image, moderation log entry, and encrypted account vault is stored inside linked WASM Circles with no central backend or database.`
       },
       {
-        q: `How do I create an account, and why is 1 ${unit} required to register?`,
-        a: `Click Sign In / Register, pick a username and password, and send 1 ${unit} from your wallet to the generated forum address. Requiring 1 ${unit} deters automated spam while funding your own transaction fees and tips. Your balance remains 100% yours and can be withdrawn back anytime.`
+        q: `How do I create an account, and why does registration ask for 1 ${unit}?`,
+        a: `Click Sign In / Register, pick a username and strong passphrase (12+ characters), and send 1 ${unit} from your wallet to the generated forum address. The 1 ${unit} funding threshold is enforced by the web client to deter spam while funding your own transaction fees and tips. Your balance remains 100% yours and can be withdrawn back anytime.`
       },
       {
-        q: 'Can I sign in from another device or browser?',
-        a: 'Yes. Your account key is encrypted locally in your browser (PBKDF2-SHA256 + AES-256-GCM) and stored onchain inside the forum Circle, so signing in with your username and password restores your account on any browser.'
+        q: 'Can I sign in from another device, and what if my password is ever exposed?',
+        a: 'Yes. Your account key is encrypted locally in your browser (PBKDF2-SHA256 600k iterations + AES-256-GCM) and stored onchain inside the forum Circle. Because historical onchain transactions are immutable, changing your password does not erase older vault ciphertexts from chain history — if a password is ever leaked, withdraw your funds to a brand-new account.'
       },
       {
-        q: 'What is the difference between Wallet Balance in the header and Holder Weight in posts?',
-        a: `The top-right header displays your forum account spendable balance used for posting fees and tips. Holder Weight shown next to posts and inside your Account panel sums your forum balance plus every confirmed wallet that has funded your forum address with at least 0.1 ${unit} (marked with a checkmark).`
+        q: 'What is the difference between Wallet Balance in the header and Weight in posts?',
+        a: `The top-right header displays your forum account spendable balance used for posting fees and tips. Weight shown next to posts and inside your Account panel sums your forum balance plus wallets that have sent at least 0.1 ${unit} to your forum address (informational; self-custody wallets only, never fund or withdraw via an exchange hot wallet).`
       },
       {
         q: `How do upvotes, reputation, and ${unit} tips work?`,
-        a: `Upvoting or downvoting another member updates the post score directly underneath the post and adjusts that author's onchain reputation. Tipping sends ${unit} atomically to the post author through the Circle program (you cannot vote on or tip your own posts).`
+        a: `Upvoting or downvoting another member updates the post score directly underneath the post and adjusts that author's onchain reputation. Tipping opens a confirmation dialog and sends ${unit} atomically to the post author through the Circle program (you cannot vote on or tip your own posts).`
       },
       {
         q: 'How are images handled and what happens to my photo metadata?',
@@ -2019,7 +2407,7 @@
       },
       {
         q: 'How do roles, moderation, and linked circles work?',
-        a: 'Forum owners and admins can configure onchain posting limits, create boards, pin topics, promote moderators or admins, and ban abusive accounts. Every moderation action is recorded permanently in the public Moderation Log. As a circle fills up, a new linked circle is spawned automatically so older history stays readable in the Circles tab.'
+        a: 'Forum owners and admins can configure onchain posting limits, create boards, pin topics, promote moderators or admins, and ban abusive accounts. Every moderation action (including moderator edits) is recorded permanently in the public Moderation Log. Note that hiding a post is cosmetic in the UI — historical chain data remains on the ledger. When a circle approaches its storage budget, the circle owner rolls over via two-phase spawn/migrate/seal so older history stays readable in the Circles tab.'
       }
     ];
 
@@ -2036,12 +2424,12 @@
       <table class="board">
         <tbody>
           <tr><th class="th-label">Status</th><td>${m.read_only ? '<span class="badge err">Read-Only</span>' : '<span class="badge ok">Open</span>'}${m.reg_paused ? ' <span class="badge arch">Registrations Paused</span>' : ''}</td></tr>
-          <tr><th>New-Account Cooldown</th><td>${esc(fmtCd(m.reg_cooldown || 0))}</td></tr>
-          <tr><th>Post Cooldown</th><td>${esc(fmtCd(m.post_cooldown || 0))}</td></tr>
-          <tr><th>Min Reputation (Topics)</th><td>${m.min_rep_topic || 0}</td></tr>
-          <tr><th>Min Reputation (Images)</th><td>${m.min_rep_media || 0}</td></tr>
-          <tr><th>Min Reputation (Voting)</th><td>${m.min_rep_vote || 0}</td></tr>
-          <tr><th>Image Uploads</th><td>${m.media_enabled !== false ? `Enabled (max ${m.max_media_kb || 60} KB base64 onchain)` : 'Disabled'}</td></tr>
+          <tr><th>New-Account Cooldown</th><td>${esc(fmtCd(m.reg_cooldown))}</td></tr>
+          <tr><th>Post Cooldown</th><td>${esc(fmtCd(m.post_cooldown))}</td></tr>
+          <tr><th>Min Reputation (Topics)</th><td>${m.min_rep_topic}</td></tr>
+          <tr><th>Min Reputation (Images)</th><td>${m.min_rep_media}</td></tr>
+          <tr><th>Min Reputation (Voting)</th><td>${m.min_rep_vote}</td></tr>
+          <tr><th>Image Uploads</th><td>${m.media_enabled !== false ? `Enabled (max ${m.max_media_kb} KB base64 onchain)` : 'Disabled'}</td></tr>
           <tr><th>Active Circle</th><td class="mono">${esc(route.active.circle)}</td></tr>
         </tbody>
       </table>`;
@@ -2050,6 +2438,7 @@
   function renderDocs() {
     const src = st.cfg.source_url || '';
     const srcLink = src ? `<a href="${esc(src)}" target="_blank" rel="noopener noreferrer">${esc(src)}</a>` : 'the open-source repository';
+    const wasmSha = st.ver?.wasm_sha256 ? `<code>${esc(st.ver.wasm_sha256.slice(0, 16))}...</code>` : '';
     $('app').innerHTML = `
       <div class="cat-bar"><span>Forum Engine Documentation</span><span>Open Source (MIT)</span></div>
       <div class="box docs-box">
@@ -2060,22 +2449,22 @@
         <table class="board">
           <thead><tr><th>Layer</th><th>Technology</th><th>Role</th></tr></thead>
           <tbody>
-            <tr><td><strong>Onchain Program</strong></td><td><code>wasm_v1</code> WebAssembly (<code>#![no_std]</code> Rust → <code>wasm32-unknown-unknown</code>, Binaryen <code>wasm-opt -Oz</code>, zero crates)</td><td>Enforces board rules, anti-spam cooldowns, reputation gates, roles, packed binary KV storage, encrypted account vaults, native tipping, media storage, and linked circle spawning (~29 KB binary).</td></tr>
-            <tr><td><strong>Linked Circles</strong></td><td>Native <code>circle_spawn</code> (<code>spawn_next</code>)</td><td>Links archived circles to fresh successor circles (<code>prev_circle</code> / <code>next_circle</code>) for unbounded history.</td></tr>
-            <tr><td><strong>Account Vaults &amp; Signing</strong></td><td>Browser WebCrypto API (<code>Ed25519</code>, <code>PBKDF2-SHA256</code> 210k iterations, <code>AES-256-GCM</code>)</td><td>Encrypts per-user signing keys client-side and persists the ciphertext onchain so accounts work across devices without downloads.</td></tr>
-            <tr><td><strong>Native Media &amp; Privacy</strong></td><td>In-Circle KV (<code>put_media</code> / <code>get_media</code>), HTML5 <code>&lt;canvas&gt;</code> WebP/JPEG encoder, Blob URLs</td><td>Compresses uploaded or pasted images and strips EXIF, GPS, and camera metadata client-side prior to submission.</td></tr>
-            <tr><td><strong>Privacy Modes</strong></td><td>Public (<code>0</code>), Passphrase-Encrypted E2E (<code>1</code>, <code>AES-256-GCM</code>), Passphrase-Sealed (<code>2</code>, native <code>sealed_read</code> <code>OCRS1</code>)</td><td>Supports open boards, private allowlisted groups, and native sealed Circles from the same program binary.</td></tr>
-            <tr><td><strong>Static Web Client</strong></td><td>Zero-dependency HTML/CSS/JS SPA with strict CSP (<code>script-src 'self'</code>, <code>style-src 'self'</code>)</td><td>Hostable on any static CDN or Pages host; fully customizable via <code>forum.config.json</code>.</td></tr>
-            <tr><td><strong>CLI &amp; Automation</strong></td><td>Zero-dependency Node 20+ ESM CLI (<code>cli/forum.mjs</code>), <a href="/llms.txt">/llms.txt</a>, <a href="/agent.json">/agent.json</a></td><td>Supports deployment, upgrades, administration, moderation, linked circle rollover, and machine-readable agent discovery.</td></tr>
+            <tr><td><strong>Onchain Program</strong></td><td><code>wasm_v1</code> WebAssembly (<code>#![no_std]</code> Rust → <code>wasm32-unknown-unknown</code>, Binaryen <code>wasm-opt -Oz</code>, zero crates)</td><td>Enforces board rules, indexed boards, anti-spam cooldowns, reputation gates, roles, hash-sharded voting, encrypted account vaults, native tipping, media storage, and staged linked-circle rollover (~30 KB binary ${wasmSha}).</td></tr>
+            <tr><td><strong>Linked Circles</strong></td><td>Owner-triggered two-phase rollover (<code>spawn_next</code> → <code>init</code> → <code>set_policy</code> → <code>import_user</code> → <code>seal_next</code>)</td><td>Preserves policies, roles, bans, allowlists, and account vaults across successor circles (<code>prev_circle</code> / <code>next_circle</code>) without premature archival.</td></tr>
+            <tr><td><strong>Account Vaults &amp; Signing</strong></td><td>Browser WebCrypto API (<code>Ed25519</code>, <code>PBKDF2-SHA256</code> 600k iterations <code>V2:</code>, <code>AES-256-GCM</code>)</td><td>Encrypts per-user signing keys client-side and persists ciphertext onchain so accounts work across devices without downloads.</td></tr>
+            <tr><td><strong>Native Media &amp; Privacy</strong></td><td>In-Circle KV (<code>put_media</code> / <code>get_media</code>), HTML5 <code>&lt;canvas&gt;</code> WebP/JPEG encoder, Blob URLs</td><td>Compresses uploaded or pasted images to the configured onchain ceiling and strips EXIF, GPS, and camera metadata client-side.</td></tr>
+            <tr><td><strong>Privacy Modes</strong></td><td>Public (<code>0</code>), Passphrase-Encrypted E2E (<code>1</code>, <code>E2E2:</code> AES-256-GCM with AAD), Passphrase-Sealed (<code>2</code>, native <code>sealed_read</code> <code>OCRS1</code> assets)</td><td>Note: Mode 1 enforces ciphertext onchain for posts and media; Mode 2 encrypts Circle assets via <code>OCRS1</code> while transaction call parameters remain visible onchain unless encrypted client-side.</td></tr>
+            <tr><td><strong>Static Web Client</strong></td><td>Zero-dependency HTML/CSS/JS SPA with strict CSP (<code>_headers</code> + <code>&lt;meta&gt;</code>)</td><td>Hostable on any root-path static CDN or Pages host; fully customizable via <code>forum.config.json</code>.</td></tr>
+            <tr><td><strong>CLI &amp; Automation</strong></td><td>Zero-dependency Node 20+ ESM CLI (<code>cli/forum.mjs</code>), <a href="/llms.txt">/llms.txt</a>, <a href="/agent.json">/agent.json</a></td><td>Supports deployment, upgrades, administration, moderation, staged rollover, and machine-readable agent discovery.</td></tr>
           </tbody>
         </table>
 
         <h3>Deploy &amp; Customize Your Own Instance</h3>
         <ul>
           <li><strong>Launch a Circle:</strong> Deploy a new Public, Encrypted, or Sealed forum directly from the <a href="${esc(routeHref('/launch'))}">Launch page</a> (which also generates a ready-to-use <code>forum.config.json</code>) or via <code>node cli/forum.mjs deploy</code>.</li>
-          <li><strong>Fork &amp; brand:</strong> Clone ${srcLink}, drop in your generated <code>mirror/forum.config.json</code> (title, subtitle, theme colors, disclaimer, FAQ, RPC endpoint, and root circle), and run <code>node scripts/stamp-version.mjs</code>.</li>
+          <li><strong>Fork &amp; brand:</strong> Clone ${srcLink}, drop in your generated <code>mirror/forum.config.json</code> (title, subtitle, theme colors, disclaimer, FAQ, RPC endpoint, and root circle), and run <code>node scripts/stamp-version.mjs</code> to sync version, cache keys, and CSP origins automatically.</li>
           <li><strong>Administer onchain:</strong> The deploying account starts as Owner (<code>role = 2</code>) and can add boards, pin topics, promote admins/moderators, ban abusive accounts, and tune cooldowns and reputation minimums from <code>/admin</code> and <code>/users</code>.</li>
-          <li><strong>Host anywhere:</strong> Publish the static <code>mirror/</code> directory on Cloudflare Pages, GitHub Pages, IPFS, or any static file server.</li>
+          <li><strong>Host anywhere:</strong> Publish the static <code>mirror/</code> directory on Cloudflare Pages or any root-path static host with SPA fallback to <code>index.html</code>.</li>
         </ul>
       </div>`;
   }
@@ -2083,7 +2472,7 @@
   function renderLaunch() {
     const app = $('app');
     const eff = effectiveAddr();
-    const unit = st.cfg.unit || 'OCT';
+    const unit = unitLabel();
     const th = st.cfg.theme || {};
     app.innerHTML = `
       <div class="cat-bar"><span>Launch Your Own Forum</span><span>wasm_v1 Circle</span></div>
@@ -2093,8 +2482,8 @@
           <label class="field-label" for="ln-mode">Privacy Mode</label>
           <select id="ln-mode" class="input">
             <option value="public">Public Forum (open read, mirrorable at /?c=&lt;id&gt;, public_resources)</option>
-            <option value="encrypted">Passphrase-Encrypted Private Group (E2E AES-256-GCM posts, multi-user + optional allowlist)</option>
-            <option value="sealed">Passphrase-Sealed Circle (native sealed_read OCRS1 encrypted assets, owner-gated state)</option>
+            <option value="encrypted">Passphrase-Encrypted Private Group (onchain-enforced E2E AES-256-GCM posts &amp; media + optional allowlist)</option>
+            <option value="sealed">Passphrase-Sealed Circle (native sealed_read OCRS1 encrypted assets; note: circle_call tx params stay visible onchain)</option>
           </select>
         </div>
         <div class="admin-grid">
@@ -2169,10 +2558,10 @@
             </div>
           </div>
         </details>
-        <label class="check-row"><input id="ln-ui" type="checkbox" checked> Upload built-in onchain Circle UI (/index.html)</label>
+        <label class="check-row" id="ln-ui-wrap"><input id="ln-ui" type="checkbox" checked> Upload built-in onchain Circle UI (/index.html)</label>
         <div class="form-row">
           <button type="button" id="ln-go" class="btn btn-primary">${eff ? 'Deploy Forum Onchain' : 'Sign In to Deploy'}</button>
-          <span class="muted">Deploys audited 29 KB wasm_v1 program (~0.62 ${esc(unit)} deploy + init + UI).</span>
+          <span class="muted">Deploys compact ~30 KB wasm_v1 program (~0.66 ${esc(unit)} deploy + init + UI).</span>
         </div>
         <div id="ln-out" class="code-box" hidden></div>
         <div id="ln-cfg-wrap" class="form-grid" hidden>
@@ -2200,8 +2589,8 @@
         disclaimer: $('ln-disc').value.trim() || 'Independent open-source interface provided as is, with no warranty or operator liability.',
         source_url: st.cfg.source_url || '',
         network: st.cfg.network || 'mainnet',
-        unit: st.cfg.unit || 'OCT',
-        unit_decimals: st.cfg.unit_decimals || 6,
+        unit: unitLabel(),
+        unit_decimals: num(st.cfg.unit_decimals, 6),
         rpc_url: rpcUrl,
         rpc_urls: [rpcUrl],
         root_circle: cid,
@@ -2215,7 +2604,7 @@
         },
         faq: [
           { q: `What is ${title}?`, a: `${title} is an independent onchain discussion board running on linked WASM Circles.` },
-          { q: 'How do accounts work?', a: `Register a username and password to create a locally encrypted onchain vault and fund it with 1 ${st.cfg.unit || 'OCT'} for posting fees and tips.` }
+          { q: 'How do accounts work?', a: `Register a username and strong passphrase to create a locally encrypted onchain vault and fund it with 1 ${unitLabel()} for posting fees and tips.` }
         ]
       };
     };
@@ -2225,9 +2614,11 @@
       $('ln-pass-wrap').hidden = m === 'public';
       $('ln-gate-wrap').hidden = m !== 'encrypted';
       $('ln-seal-opts').hidden = m !== 'sealed';
-      const flag = m === 'sealed' ? 'deploy-sealed --passphrase "<passphrase>"'
-        : (m === 'encrypted' ? 'deploy --encrypted --gated --passphrase "<passphrase>"' : 'deploy');
-      $('ln-cli').textContent = `node cli/forum.mjs ${flag} --rpc ${$('ln-rpc').value.trim() || st.cfg.rpc_url} --wallet ./wallet.json --title "${$('ln-title').value}" --cats "${$('ln-cats').value}"`;
+      $('ln-ui-wrap').hidden = m === 'encrypted';
+      const flag = m === 'sealed' ? 'deploy-sealed'
+        : (m === 'encrypted' ? 'deploy --encrypted --gated' : 'deploy');
+      const envPref = m === 'public' ? '' : 'OCTRA_FORUM_PASSPHRASE="<passphrase>" ';
+      $('ln-cli').textContent = `${envPref}node cli/forum.mjs ${flag} --rpc ${$('ln-rpc').value.trim() || st.cfg.rpc_url} --wallet ./wallet.json --title "${$('ln-title').value}" --cats "${$('ln-cats').value}"`;
     };
     $('ln-mode').onchange = syncUi;
     $('ln-title').oninput = syncUi;
@@ -2242,13 +2633,13 @@
       const desc = $('ln-desc').value.trim();
       const cats = $('ln-cats').value.trim();
       const pass = $('ln-pass').value;
-      const withUi = $('ln-ui').checked;
       const isSealed = mode === 'sealed';
       const isEnc = mode === 'encrypted';
-      const regCd = Math.max(0, Number($('ln-reg-cd').value) || 0);
-      const postCd = Math.max(0, Number($('ln-post-cd').value) || 0);
-      const repTop = Number($('ln-rep-topic').value) || 0;
-      const repMed = Number($('ln-rep-media').value) || 0;
+      const withUi = !isEnc && $('ln-ui').checked;
+      const regCd = Math.max(0, num($('ln-reg-cd').value));
+      const postCd = Math.max(0, num($('ln-post-cd').value));
+      const repTop = num($('ln-rep-topic').value);
+      const repMed = num($('ln-rep-media').value);
       const medOn = $('ln-media-on').checked;
       const hasCustomPolicy = Boolean(regCd || postCd || repTop || repMed || !medOn);
       if (!title) return flashBanner('tx-banner', 'Forum title is required.', 'err');
@@ -2286,7 +2677,8 @@
           limits: { max_stable_bytes: '33554432', max_assets_bytes: '33554432', max_inline_value: '65536', max_wasm_bytes: '33554432' }
         });
         const bal = await fetchBalance(st.account.address, true);
-        const nonce = (bal?.nonce || 0) + 1;
+        if (!bal) throw new Error('Unable to fetch current nonce from RPC.');
+        const nonce = bal.nonce + 1;
         const cid = await deriveCircleId(st.account.address, nonce, body);
         const depTx = await submitSignedTx(st.account, cid, '0', deployOu, 'deploy_circle', null, body, nonce);
         out.textContent = `Step 1 confirming ${cid} (${depTx.slice(0, 12)}...)...`;
@@ -2295,6 +2687,11 @@
         out.textContent = 'Step 2: initializing forum metadata...';
         const initTx = await submitSignedTx(st.account, cid, '0', 10000, 'circle_call', 'init', JSON.stringify([title, desc, cats, '', 1, pmode, gated ? 1 : 0, salt]));
         await waitTxConfirmed(initTx, 'circle_call');
+
+        const verifyMeta = normMeta(await view(cid, 'get_meta', [], true));
+        if (!verifyMeta.initialized || verifyMeta.owner !== st.account.address) {
+          throw new Error(`Circle init ownership verification failed (owner=${verifyMeta.owner}). Do not publish this Circle ID.`);
+        }
 
         if (hasCustomPolicy) {
           out.textContent = 'Applying initial anti-spam policy onchain...';
@@ -2318,7 +2715,7 @@
         }
         out.innerHTML = `Forum deployed: <strong>${esc(cid)}</strong>\n` +
           (isSealed
-            ? `Open in webcli Circles: oct://${esc(cid)}/index.html (with your passphrase)`
+            ? `Open in Circles: oct://${esc(cid)}/index.html (with your passphrase)`
             : `Open now: <a href="/?c=${esc(cid)}">${esc(location.origin)}/?c=${esc(cid)}</a>\nCircle URI: oct://${esc(cid)}/index.html`);
 
         const cfgText = JSON.stringify(buildConfigObj(cid), null, 2);
@@ -2359,49 +2756,56 @@
     modal.classList.remove('hidden');
     let pending = loadPendingReg();
     let tab = st.account.signedIn ? 'account' : (initialTab || (pending ? 'register' : 'signin'));
+    const unit = unitLabel();
 
     const draw = async () => {
       stopRegPoll();
       const body = $('wm-body');
       if (st.account.signedIn) {
         $('wm-title').textContent = st.account.handle ? `Account @${st.account.handle}` : 'Forum Account';
-        const holder = await resolveHolderInfo(st.account.address, true);
+        const holder = await resolveHolderInfo(st.account.address, true, true);
         const funderHtml = holder.funders.length
-          ? holder.funders.map((f) => `<div>${esc(f.addr)} — <strong>${esc(fmtUnit(f.raw, true))}</strong></div>`).join('')
-          : '<div class="muted">None linked yet (send &ge; 0.1 OCT from any wallet below).</div>';
+          ? holder.funders.map((f) => `<div class="form-row"><span class="mono">${esc(f.addr)}</span> <strong>${esc(fmtUnit(f.raw, true))}</strong> <button type="button" class="btn btn-sm" data-use-wd="${esc(f.addr)}">Use for Withdraw</button></div>`).join('')
+          : `<div class="muted">None detected yet (send &ge; 0.1 ${esc(unit)} from any self-custody wallet below).</div>`;
         body.innerHTML = `
           <div class="code-box">Username: <strong>${esc(st.account.handle ? '@' + st.account.handle : '(imported key)')}</strong>
 Forum Wallet Balance: <strong>${esc(fmtUnit(holder.posterRaw))}</strong> (for fees and tipping)
-Total Holder Weight: <strong>${esc(fmtUnit(holder.totalRaw))}${holder.verified ? ' ✓' : ''}</strong></div>
+Combined Balance: <strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.hasFunders ? ` (${holder.funders.length} funding sender${holder.funders.length > 1 ? 's' : ''})` : ''}</div>
           <div class="form-grid">
-            <strong>Add OCT (Top Up &amp; Auto-Link Funder Wallet)</strong>
-            <div class="muted">Send OCT from any of your wallets to your forum address below. Any wallet sending &ge; 0.1 OCT is automatically linked to your holder weight.</div>
+            <strong>Add ${esc(unit)} (Top Up)</strong>
+            <div class="muted">Send ${esc(unit)} from any self-custody wallet you control to your forum address below.</div>
             <div class="copy-row">
               <span class="copy-val">${esc(st.account.address)}</span>
               <button type="button" id="ac-copy-addr" class="btn btn-sm">Copy</button>
             </div>
             <div class="form-row">
-              <button type="button" id="ac-check-topup" class="btn btn-primary btn-sm">Refresh Balance &amp; Linked Wallets</button>
+              <button type="button" id="ac-check-topup" class="btn btn-primary btn-sm">Refresh Balance &amp; Funding Senders</button>
             </div>
             <div>
-              <div class="field-label">Linked Funder Wallets (${holder.funders.length})</div>
+              <div class="field-label">Funding Sender Wallets (${holder.funders.length})</div>
               <div class="code-box funder-list">${funderHtml}</div>
             </div>
           </div>
           <div class="form-grid">
-            <strong>Withdraw OCT</strong>
+            <strong>Withdraw ${esc(unit)}</strong>
+            <div class="muted">Enter a self-custody wallet address you control. Never withdraw directly to an exchange hot wallet.</div>
             <div class="form-row">
-              <input id="wd-to" class="input flex-1" type="text" placeholder="Recipient address (oct...)" value="${esc(holder.mainAddr || '')}">
-              <input id="wd-amt" class="input input-inline" type="text" placeholder="OCT (e.g. 0.5)">
+              <input id="wd-to" class="input flex-1" type="text" placeholder="Destination self-custody address (oct...)" value="">
+              <input id="wd-amt" class="input input-inline" type="text" placeholder="${esc(unit)} (e.g. 0.5)">
               <button type="button" id="wd-go" class="btn">Send</button>
             </div>
           </div>
           ${st.account.handle ? `
           <details>
-            <summary class="muted">Change forum password (re-encrypts onchain vault)</summary>
+            <summary class="muted">Change forum passphrase (re-encrypts onchain vault)</summary>
             <div class="form-grid mt-8">
-              <input id="cp-pass1" class="input" type="password" placeholder="New password (min 8 chars)" autocomplete="new-password">
-              <input id="cp-pass2" class="input" type="password" placeholder="Confirm new password" autocomplete="new-password">
+              <div class="muted">Note: older vault ciphertexts stay in immutable chain history. If your old passphrase was leaked, withdraw funds to a brand-new account instead.</div>
+              <div class="form-row">
+                <input id="cp-pass1" class="input flex-1" type="password" placeholder="New passphrase (min 12 chars)" autocomplete="new-password">
+                <button type="button" id="cp-gen" class="btn btn-sm">Generate</button>
+              </div>
+              <input id="cp-pass2" class="input" type="password" placeholder="Confirm new passphrase" autocomplete="new-password">
+              <div id="cp-gen-show" class="code-box" hidden></div>
               <div class="form-row"><button type="button" id="cp-go" class="btn">Update Onchain Vault</button></div>
             </div>
           </details>` : ''}
@@ -2416,13 +2820,20 @@ Total Holder Weight: <strong>${esc(fmtUnit(holder.totalRaw))}${holder.verified ?
           el.className = txt ? cls : '';
           el.textContent = txt;
         };
+        body.onclick = (e) => {
+          const chip = e.target.closest('[data-use-wd]');
+          if (chip) {
+            $('wd-to').value = chip.getAttribute('data-use-wd');
+            setMsg('Filled withdrawal destination. Double-check this is your self-custody wallet, not an exchange.', 'status-wait');
+          }
+        };
         $('ac-copy-addr').onclick = async () => {
           try { await navigator.clipboard.writeText(st.account.address); } catch (_) {}
-          setMsg('Copied account address. Send OCT from any wallet to top up and auto-link its holder weight.', 'status-ok');
+          setMsg(`Copied account address. Send ${unit} from any self-custody wallet to top up.`, 'status-ok');
         };
         $('ac-check-topup').onclick = async () => {
           $('ac-check-topup').disabled = true;
-          setMsg('Checking onchain balance and incoming funder transfers...', 'status-wait');
+          setMsg('Checking onchain balance and incoming transfers...', 'status-wait');
           st.balCache.clear();
           st.funderCache.clear();
           st.acctCache.clear();
@@ -2432,9 +2843,9 @@ Total Holder Weight: <strong>${esc(fmtUnit(holder.totalRaw))}${holder.verified ?
         };
         $('wd-go').onclick = async () => {
           const to = $('wd-to').value.trim();
-          const raw = parseOctRaw($('wd-amt').value.trim());
+          const raw = parseUnitRaw($('wd-amt').value.trim());
           if (!CIRCLE_RE.test(to)) return setMsg('Invalid recipient wallet address.', 'status-err');
-          if (!raw || BigInt(raw) <= 0n) return setMsg('Enter a valid OCT amount.', 'status-err');
+          if (!raw || BigInt(raw) <= 0n) return setMsg(`Enter a valid ${unit} amount.`, 'status-err');
           try {
             $('wd-go').disabled = true;
             setMsg('Submitting withdrawal...', 'status-wait');
@@ -2447,18 +2858,26 @@ Total Holder Weight: <strong>${esc(fmtUnit(holder.totalRaw))}${holder.verified ?
             draw();
           } catch (err) { setMsg(err.message || String(err), 'status-err'); $('wd-go').disabled = false; }
         };
+        const cpGen = $('cp-gen');
+        if (cpGen) cpGen.onclick = () => {
+          const g = genStrongPassphrase();
+          $('cp-pass1').value = g;
+          $('cp-pass2').value = g;
+          $('cp-gen-show').textContent = `Generated passphrase (save in your password manager): ${g}`;
+          $('cp-gen-show').hidden = false;
+        };
         const cpGo = $('cp-go');
         if (cpGo) cpGo.onclick = async () => {
           const p1 = $('cp-pass1').value;
           const p2 = $('cp-pass2').value;
-          if (p1.length < 8) return setMsg('Password must be at least 8 characters.', 'status-err');
-          if (p1 !== p2) return setMsg('Passwords do not match.', 'status-err');
+          if (p1.length < 12) return setMsg('Passphrase must be at least 12 characters.', 'status-err');
+          if (p1 !== p2) return setMsg('Passphrases do not match.', 'status-err');
           try {
             cpGo.disabled = true;
-            setMsg('Re-encrypting vault and updating onchain...', 'status-wait');
+            setMsg('Re-encrypting V2 vault (600k PBKDF2) and updating onchain...', 'status-wait');
             const newVault = await encryptVault(b64ToBytes(st.account.privB64), b64ToBytes(st.account.pubB64), p1);
             await executeCircleCall('register_account', [st.account.handle, newVault, st.account.mainAddr || '', st.account.proofTx || '']);
-            setMsg('Password updated onchain.', 'status-ok');
+            setMsg('Passphrase updated onchain (V2 vault).', 'status-ok');
           } catch (err) { setMsg(err.message || String(err), 'status-err'); }
           finally { cpGo.disabled = false; }
         };
@@ -2473,6 +2892,7 @@ Total Holder Weight: <strong>${esc(fmtUnit(holder.totalRaw))}${holder.verified ?
           a.href = URL.createObjectURL(blob);
           a.download = `forum-account-${st.account.handle || st.account.address.slice(0, 10)}.json`;
           a.click();
+          URL.revokeObjectURL(a.href);
         };
         $('ac-logout').onclick = async () => {
           st.account = { signedIn: false, handle: '', address: '', mainAddr: '', proofTx: '', verifiedMain: false, privB64: '', pubB64: '', cryptoKey: null, persist: false };
@@ -2505,16 +2925,16 @@ Total Holder Weight: <strong>${esc(fmtUnit(holder.totalRaw))}${holder.verified ?
       if (tab === 'signin') {
         pane.innerHTML = `
           <div class="form-grid">
-            <div class="muted">Your encrypted forum wallet lives permanently inside the onchain Circle. Sign in from any browser or device with your username and password.</div>
+            <div class="muted">Your encrypted forum wallet lives permanently inside the onchain Circle. Sign in from any browser or device with your username and passphrase.</div>
             <div>
               <label class="field-label" for="si-user">Username or Account Address</label>
               <input id="si-user" class="input" type="text" placeholder="Username or account address" autocomplete="username">
             </div>
             <div>
-              <label class="field-label" for="si-pass">Password</label>
-              <input id="si-pass" class="input" type="password" placeholder="your forum password" autocomplete="current-password">
+              <label class="field-label" for="si-pass">Passphrase</label>
+              <input id="si-pass" class="input" type="password" placeholder="your forum passphrase" autocomplete="current-password">
             </div>
-            <label><input type="checkbox" id="si-persist" checked> Stay signed in on this browser</label>
+            <label><input type="checkbox" id="si-persist"> Stay signed in on this browser (uses localStorage; unchecked = session only)</label>
             <div class="form-row">
               <button type="button" id="si-go" class="btn btn-primary">Sign In</button>
             </div>
@@ -2530,7 +2950,7 @@ Total Holder Weight: <strong>${esc(fmtUnit(holder.totalRaw))}${holder.verified ?
         const doSignIn = async () => {
           const q = $('si-user').value.trim();
           const pw = $('si-pass').value;
-          if (!q || !pw) return setMsg('Enter username and password.', 'status-err');
+          if (!q || !pw) return setMsg('Enter username and passphrase.', 'status-err');
           try {
             $('si-go').disabled = true;
             setMsg('Fetching encrypted account from Circle...', 'status-wait');
@@ -2541,10 +2961,10 @@ Total Holder Weight: <strong>${esc(fmtUnit(holder.totalRaw))}${holder.verified ?
             if (k.address !== acc.poster) throw new Error('Account key mismatch.');
             st.account = {
               signedIn: true,
-              handle: acc.handle || '',
+              handle: str(acc.handle),
               address: k.address,
-              mainAddr: acc.main_addr || '',
-              proofTx: acc.proof_tx || '',
+              mainAddr: str(acc.main_addr),
+              proofTx: str(acc.proof_tx),
               verifiedMain: false,
               privB64: k.privB64,
               pubB64: k.pubB64,
@@ -2558,7 +2978,7 @@ Total Holder Weight: <strong>${esc(fmtUnit(holder.totalRaw))}${holder.verified ?
             setTimeout(() => flashBanner('tx-banner', ''), 4000);
             render();
           } catch (err) {
-            setMsg(err.message === 'The operation failed for an operation-specific reason' ? 'Wrong password.' : (err.message || String(err)), 'status-err');
+            setMsg(err?.name === 'OperationError' ? 'Wrong passphrase.' : (err.message || String(err)), 'status-err');
             $('si-go').disabled = false;
           }
         };
@@ -2569,9 +2989,11 @@ Total Holder Weight: <strong>${esc(fmtUnit(holder.totalRaw))}${holder.verified ?
             const j = JSON.parse($('si-raw').value.trim());
             const cryptoKey = await importEd25519Key(j.private_key);
             const pubBytes = b64ToBytes(j.public_key);
-            const address = CIRCLE_RE.test(j.address || '') ? j.address : await deriveAddressFromPub(pubBytes);
+            await verifyKeypairMatch(cryptoKey, pubBytes);
+            const derived = await deriveAddressFromPub(pubBytes);
+            if (j.address && j.address !== derived) throw new Error('address does not match public key');
             st.account = {
-              signedIn: true, handle: j.handle || '', address,
+              signedIn: true, handle: str(j.handle), address: derived,
               mainAddr: '', proofTx: '', verifiedMain: false,
               privB64: j.private_key, pubB64: j.public_key, cryptoKey,
               persist: $('si-persist').checked
@@ -2586,24 +3008,36 @@ Total Holder Weight: <strong>${esc(fmtUnit(holder.totalRaw))}${holder.verified ?
         if (!pending) {
           pane.innerHTML = `
             <div class="form-grid">
-              <div class="muted">Creates a persistent onchain forum wallet encrypted with your password. Fund it once from your regular wallet (e.g. <code>webcli</code> → <strong>send</strong>) — zero downloads, works on every device.</div>
+              <div class="muted">Creates a persistent onchain forum wallet encrypted locally (V2: 600k PBKDF2-SHA256 + AES-256-GCM). Fund it once from a self-custody wallet — works on every device.</div>
               <div>
                 <label class="field-label" for="rg-handle">Username (3–32 chars: letters, numbers, _ or -)</label>
                 <input id="rg-handle" class="input" type="text" maxlength="32" placeholder="Choose a username" autocomplete="username">
               </div>
               <div>
-                <label class="field-label" for="rg-p1">Forum Password (min 8 chars, encrypts your key locally)</label>
-                <input id="rg-p1" class="input" type="password" placeholder="choose a strong password" autocomplete="new-password">
+                <label class="field-label" for="rg-p1">Forum Passphrase (min 12 chars — save in a password manager)</label>
+                <div class="form-row">
+                  <input id="rg-p1" class="input flex-1" type="password" placeholder="choose a strong passphrase" autocomplete="new-password">
+                  <button type="button" id="rg-gen" class="btn btn-sm">Generate</button>
+                </div>
               </div>
               <div>
-                <label class="field-label" for="rg-p2">Confirm Password</label>
-                <input id="rg-p2" class="input" type="password" placeholder="repeat password" autocomplete="new-password">
+                <label class="field-label" for="rg-p2">Confirm Passphrase</label>
+                <input id="rg-p2" class="input" type="password" placeholder="repeat passphrase" autocomplete="new-password">
               </div>
-              <label><input type="checkbox" id="rg-persist" checked> Stay signed in on this browser</label>
+              <div id="rg-gen-show" class="code-box" hidden></div>
+              <label><input type="checkbox" id="rg-persist"> Stay signed in on this browser (unchecked = session only)</label>
               <div class="form-row">
                 <button type="button" id="rg-next" class="btn btn-primary">Continue to Fund Account</button>
               </div>
             </div>`;
+
+          $('rg-gen').onclick = () => {
+            const g = genStrongPassphrase();
+            $('rg-p1').value = g;
+            $('rg-p2').value = g;
+            $('rg-gen-show').textContent = `Generated passphrase (copy to your password manager): ${g}`;
+            $('rg-gen-show').hidden = false;
+          };
 
           $('rg-next').onclick = async () => {
             const handle = $('rg-handle').value.trim();
@@ -2611,14 +3045,14 @@ Total Holder Weight: <strong>${esc(fmtUnit(holder.totalRaw))}${holder.verified ?
             const p2 = $('rg-p2').value;
             if (!HANDLE_RE.test(handle)) return setMsg('Username must be 3–32 chars (letters, numbers, _ or -).', 'status-err');
             if (isReservedName(handle)) return setMsg('This username is reserved and cannot be used.', 'status-err');
-            if (p1.length < 8) return setMsg('Password must be at least 8 characters.', 'status-err');
-            if (p1 !== p2) return setMsg('Passwords do not match.', 'status-err');
+            if (p1.length < 12) return setMsg('Passphrase must be at least 12 characters.', 'status-err');
+            if (p1 !== p2) return setMsg('Passphrases do not match.', 'status-err');
             try {
               $('rg-next').disabled = true;
               setMsg('Checking username availability...', 'status-wait');
               const existing = await findAccount(handle, true);
               if (existing && existing.exists) throw new Error(`Username "${handle}" is already taken.`);
-              setMsg('Generating and encrypting your in-circle account key...', 'status-wait');
+              setMsg('Generating and encrypting your in-circle V2 account vault...', 'status-wait');
               const kp = await generateKeypair();
               const vault = await encryptVault(kp.privRaw, kp.pubRaw, p1);
               pending = {
@@ -2639,7 +3073,7 @@ Total Holder Weight: <strong>${esc(fmtUnit(holder.totalRaw))}${holder.verified ?
         } else {
           pane.innerHTML = `
             <div class="form-grid">
-              <div class="muted">In your wallet (e.g. <code>webcli</code> → <strong>send</strong> tab), send <strong>1 OCT</strong> to your new forum account below. Your funder wallet's balance automatically counts toward your holder weight, and your 1 OCT stays yours for posting fees, tips, or withdrawal back anytime.</div>
+              <div class="muted">From a self-custody wallet you control, send <strong>1 ${esc(unit)}</strong> to your new forum account below. Your 1 ${esc(unit)} stays yours for posting fees, tips, or withdrawal anytime.</div>
               <div>
                 <div class="field-label">1. Recipient Address</div>
                 <div class="copy-row">
@@ -2650,10 +3084,10 @@ Total Holder Weight: <strong>${esc(fmtUnit(holder.totalRaw))}${holder.verified ?
               <div>
                 <div class="field-label">2. Amount</div>
                 <div class="copy-row">
-                  <span class="copy-val">1 OCT</span>
+                  <span class="copy-val">1 ${esc(unit)}</span>
                 </div>
               </div>
-              <div id="rg-status" class="status-wait">Waiting for 1 OCT transfer to confirm onchain...</div>
+              <div id="rg-status" class="status-wait">Waiting for 1 ${esc(unit)} transfer to confirm onchain...</div>
               <div class="form-row">
                 <button type="button" id="rg-check" class="btn btn-primary">Check Now</button>
                 <button type="button" id="rg-reset" class="btn">Start Over</button>
@@ -2669,38 +3103,45 @@ Total Holder Weight: <strong>${esc(fmtUnit(holder.totalRaw))}${holder.verified ?
             busy = true;
             try {
               const acctInfo = await rpcCall('octra_account', [pending.address, 10]).catch(() => null);
-              const balRaw = BigInt(acctInfo?.balance_raw || 0);
-              if (balRaw < 1000000n) {
+              const balRaw = BigInt(bigStr(acctInfo?.balance_raw));
+              const reqRaw = 10n ** BigInt(Math.max(0, num(st.cfg?.unit_decimals, 6)));
+              if (balRaw < reqRaw) {
                 const sEl = $('rg-status');
                 if (sEl) {
                   sEl.textContent = balRaw > 0n
-                    ? `Received ${fmtUnit(balRaw)} — send ${fmtUnit(1000000n - balRaw)} more to reach 1 OCT.`
-                    : `Waiting for 1 OCT transfer to ${shortAddr(pending.address)}...`;
+                    ? `Received ${fmtUnit(balRaw)} — send ${fmtUnit(reqRaw - balRaw)} more to reach 1 ${unit}.`
+                    : `Waiting for 1 ${unit} transfer to ${shortAddr(pending.address)}...`;
                 }
                 busy = false;
                 return;
               }
               stopRegPoll();
               const sEl = $('rg-status');
-              if (sEl) sEl.textContent = `Received ${fmtUnit(balRaw)}! Linking original funder wallet and registering @${pending.handle} onchain...`;
+              if (sEl) sEl.textContent = `Received ${fmtUnit(balRaw)}! Registering @${pending.handle} onchain...`;
 
               let mainAddr = '';
               let proofTx = '';
-              const txs = [...(acctInfo?.recent_txs || [])].sort((a, b) => (a.epoch || 0) - (b.epoch || 0));
+              const txs = [...(acctInfo?.recent_txs || [])].sort((a, b) => num(a.epoch) - num(b.epoch));
               for (const t of txs) {
                 const full = await rpcCall('octra_transaction', [t.hash]).catch(() => null);
-                if (full && full.status === 'confirmed' && full.to === pending.address && CIRCLE_RE.test(full.from || '') && full.from !== pending.address && BigInt(full.amount_raw || 0) > 0n) {
+                if (full && full.status === 'confirmed' && full.to === pending.address && CIRCLE_RE.test(full.from || '') && full.from !== pending.address && BigInt(bigStr(full.amount_raw)) > 0n) {
                   mainAddr = full.from;
                   proofTx = full.tx_hash || t.hash;
-                  if (BigInt(full.amount_raw || 0) >= 1000000n) break;
+                  if (BigInt(bigStr(full.amount_raw)) >= reqRaw) break;
                 }
               }
 
               const cryptoKey = await importEd25519Key(pending.privB64);
               const signer = { address: pending.address, pubB64: pending.pubB64, cryptoKey };
               const txHash = await submitSignedTx(signer, st.active.circle, '0', 10000, 'circle_call', 'register_account', JSON.stringify([pending.handle, pending.vault, mainAddr, proofTx]));
-              if (sEl) sEl.textContent = `Registering @${pending.handle} (${txHash.slice(0, 12)}...), waiting for epoch confirmation...`;
+              if (sEl) sEl.textContent = `Registering @${pending.handle} (${txHash.slice(0, 12)}...), waiting for execution receipt...`;
               await waitTxConfirmed(txHash, 'circle_call');
+
+              // Verify account actually exists onchain before clearing pending registration!
+              const verifyAcc = await findAccount(pending.address, true);
+              if (!verifyAcc || !verifyAcc.exists) {
+                throw new Error('Registration receipt confirmed, but account record not yet visible. Click Check Now to verify.');
+              }
 
               st.account = {
                 signedIn: true,
@@ -2724,12 +3165,12 @@ Total Holder Weight: <strong>${esc(fmtUnit(holder.totalRaw))}${holder.verified ?
               await walkShards();
               await refreshAccountContext();
               closeAccountModal();
-              flashBanner('tx-banner', `Account @${st.account.handle} registered onchain${mainAddr ? ` (holder weight includes ${shortAddr(mainAddr)})` : ''}!`, 'ok');
+              flashBanner('tx-banner', `Account @${st.account.handle} registered onchain!`, 'ok');
               setTimeout(() => flashBanner('tx-banner', ''), 6000);
               render();
             } catch (err) {
               const sEl = $('rg-status');
-              if (sEl) { sEl.className = 'status-err'; sEl.textContent = `Registration error: ${err.message || err}`; }
+              if (sEl) { sEl.className = 'status-err'; sEl.textContent = `Registration status: ${err.message || err}`; }
             } finally {
               busy = false;
             }
@@ -2760,8 +3201,8 @@ Total Holder Weight: <strong>${esc(fmtUnit(holder.totalRaw))}${holder.verified ?
       else if (route.p === '/recent') await renderFeed(route, -1);
       else if (route.p === '/mod') await renderMod(route);
       else if (route.p === '/search') await renderSearch(route, route.sp.get('q') || '');
-      else if (mCat) await renderFeed(route, Number(mCat[1]));
-      else if (mThr) await renderThread(route, Number(mThr[1]));
+      else if (mCat) await renderFeed(route, num(mCat[1]));
+      else if (mThr) await renderThread(route, num(mThr[1]));
       else if (mUsr) await renderUser(mUsr[1]);
       else await renderFeed(route, -1);
     } catch (err) {
@@ -2802,7 +3243,6 @@ Total Holder Weight: <strong>${esc(fmtUnit(holder.totalRaw))}${holder.verified ?
       st.cfg = await res.json();
       if (vRes && vRes.ok) st.ver = await vRes.json().catch(() => null);
       applyTheme();
-      await restoreSession();
       const qCircle = new URLSearchParams(location.search).get('c') || '';
       if (qCircle && CIRCLE_RE.test(qCircle)) {
         st.customCircle = qCircle;
@@ -2810,6 +3250,8 @@ Total Holder Weight: <strong>${esc(fmtUnit(holder.totalRaw))}${holder.verified ?
       } else {
         st.rootCircle = st.cfg.root_circle;
       }
+      // Restore session ONLY AFTER rootCircle is known so sessions stay isolated per circle!
+      await restoreSession();
       await walkShards();
       st.active = st.shards[st.shards.length - 1];
       await refreshAccountContext();

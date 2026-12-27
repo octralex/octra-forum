@@ -26,20 +26,20 @@
       "a": "Octra Forum is a community discussion board running directly on the Octra network. Every topic, reply, vote, tip, uploaded image, moderation log entry, and encrypted account vault lives onchain inside linked Octra Circles with no central backend or database."
     },
     {
-      "q": "How do I create an account, and why is 1 OCT required to register?",
-      "a": "Click Sign In / Register, pick a username and password, and send 1 OCT from your wallet to the generated forum address. Requiring 1 OCT deters automated spam while funding your own transaction fees and tips. Your balance remains 100% yours and can be withdrawn back anytime."
+      "q": "How do I create an account, and why does registration ask for 1 OCT?",
+      "a": "Click Sign In / Register, pick a username and strong passphrase (12+ characters), and send 1 OCT from a self-custody wallet to the generated forum address. The 1 OCT threshold is enforced in the web client to deter spam while funding your own transaction fees and tips. Your balance remains 100% yours and can be withdrawn back anytime."
     },
     {
-      "q": "Can I sign in from another device or browser?",
-      "a": "Yes. Your account key is encrypted locally in your browser (PBKDF2-SHA256 + AES-256-GCM) and stored onchain inside the forum Circle, so signing in with your username and password restores your account on any browser."
+      "q": "Can I sign in from another device, and what if my passphrase is ever leaked?",
+      "a": "Yes. Your account key is encrypted locally in your browser (V2: PBKDF2-SHA256 600k iterations + AES-256-GCM) and stored onchain inside the forum Circle. Because historical onchain transactions are immutable, changing your passphrase does not delete older vault ciphertexts from chain history — if a passphrase is ever exposed, withdraw funds to a brand-new account."
     },
     {
-      "q": "What is the difference between Wallet Balance in the header and Holder Weight in posts?",
-      "a": "The top-right header displays your forum account spendable balance used for posting fees and tips. Holder Weight shown next to posts and inside your Account panel sums your forum balance plus every confirmed wallet that has funded your forum address with at least 0.1 OCT (marked with a checkmark). You can top up from additional wallets inside Account -> Add OCT to link them automatically."
+      "q": "What is the difference between Wallet Balance in the header and Weight in posts?",
+      "a": "The top-right header displays your forum account spendable balance used for posting fees and tips. Weight shown next to posts and inside your Account panel sums your forum balance plus wallets that sent at least 0.1 OCT to your forum address (informational; self-custody wallets only — never fund from or withdraw directly to an exchange hot wallet)."
     },
     {
       "q": "How do upvotes, reputation, and tips work?",
-      "a": "Upvoting or downvoting another member updates the score directly underneath the post and adjusts that author's onchain reputation. Tipping sends OCT atomically to the post author through the Circle program (you cannot vote on or tip your own posts)."
+      "a": "Upvoting or downvoting another member updates the score directly underneath the post and adjusts that author's onchain reputation. Tipping opens a confirmation dialog with the exact amount, recipient, and Circle ID, then sends OCT atomically to the post author through the Circle program (you cannot vote on or tip your own posts)."
     },
     {
       "q": "How are images handled and what happens to my photo metadata?",
@@ -47,7 +47,7 @@
     },
     {
       "q": "How do roles, moderation, and linked circles work?",
-      "a": "Forum owners and admins can configure onchain posting limits, create boards, pin topics, promote moderators or admins, and ban abusive accounts. Every moderation action is recorded permanently in the public Moderation Log. As a circle fills up, a new linked circle is spawned automatically so older history stays readable in the Circles tab."
+      "a": "Forum owners and admins can configure onchain posting limits, create boards, pin topics, promote moderators or admins, and ban abusive accounts. Every moderation action (including moderator edits) is recorded permanently in the public Moderation Log; hiding posts is cosmetic in the UI since historical chain data remains on the ledger. When a circle nears its storage budget, the owner performs a two-phase rollover that migrates policies, roles, bans, and accounts to a new linked circle while older history stays readable in the Circles tab."
     }
   ]
 }

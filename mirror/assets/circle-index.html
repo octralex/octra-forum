@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Octra Forum Circle</title>
+<title>Forum Circle</title>
 <style>
 :root{--bg:#f6f7f9;--card:#fff;--bar:#e2e8f0;--border:#cbd5e1;--text:#1e293b;--muted:#64748b;--accent:#2b4f81}
 @media(prefers-color-scheme:dark){:root{--bg:#16191f;--card:#1e222a;--bar:#272c36;--border:#384152;--text:#e6edf7;--muted:#94a3b8;--accent:#516e9a}}
@@ -31,6 +31,7 @@ input,textarea,select{width:100%;padding:7px 8px;border:1px solid var(--border);
 .reply{border-top:1px solid var(--border);padding-top:10px;margin-top:10px}
 .reply.nested{margin-left:18px;padding-left:10px;border-left:2px solid var(--border)}
 img.media{max-width:100%;max-height:360px;border-radius:4px;border:1px solid var(--border);margin-top:6px;display:block}
+.pager{display:flex;justify-content:space-between;align-items:center;margin-top:10px}
 </style>
 </head>
 <body>
@@ -41,7 +42,7 @@ img.media{max-width:100%;max-height:360px;border-radius:4px;border:1px solid var
       <p id="desc" class="muted"></p>
     </div>
     <div class="acts">
-      <button id="btn-new" class="primary" type="button">new thread</button>
+      <button id="btn-new" class="primary" type="button">new topic</button>
       <button id="btn-prof" type="button">profile</button>
       <button id="btn-ref" type="button">refresh</button>
     </div>
@@ -50,12 +51,11 @@ img.media{max-width:100%;max-height:360px;border-radius:4px;border:1px solid var
   <div id="cats" class="cats"></div>
   <div id="status" class="status">connecting to circle bridge...</div>
   <div id="new-form" class="card" hidden>
-    <div class="t-title">new thread</div>
+    <div class="t-title">new topic</div>
     <select id="f-cat"></select>
-    <input id="f-title" type="text" maxlength="140" placeholder="thread title">
+    <input id="f-title" type="text" maxlength="140" placeholder="topic title">
     <textarea id="f-body" rows="4" maxlength="4096" placeholder="write post..."></textarea>
-    <input id="f-media" type="text" maxlength="256" placeholder="optional /media/... path">
-    <div class="meta">note: when webcli asks for OCT amount, enter 0, then enter your PIN</div>
+    <input id="f-media" type="text" maxlength="256" placeholder="optional /kv/<id> or /media/... path">
     <div class="row">
       <button id="btn-pub" class="primary" type="button">publish</button>
       <button id="btn-pub-cancel" type="button">cancel</button>
@@ -65,7 +65,6 @@ img.media{max-width:100%;max-height:360px;border-radius:4px;border:1px solid var
     <div class="t-title">profile</div>
     <input id="p-name" type="text" maxlength="48" placeholder="display name">
     <input id="p-bio" type="text" maxlength="200" placeholder="bio">
-    <div class="meta">note: when webcli asks for OCT amount, enter 0, then enter your PIN</div>
     <div class="row">
       <button id="btn-psave" class="primary" type="button">save profile</button>
       <button id="btn-pcancel" type="button">cancel</button>
@@ -77,7 +76,7 @@ img.media{max-width:100%;max-height:360px;border-radius:4px;border:1px solid var
 (() => {
   'use strict';
   const $ = (id) => document.getElementById(id);
-  const st = { meta: null, cat: -1, page: 1, openTid: 0 };
+  const st = { meta: null, cat: -1, page: 1, openTid: 0, replyOffset: 0 };
 
   const setStatus = (m) => { $('status').textContent = m; };
   const shortAddr = (a) => a && a.length > 14 ? `${a.slice(0, 8)}..${a.slice(-4)}` : (a || '');
@@ -87,17 +86,26 @@ img.media{max-width:100%;max-height:360px;border-radius:4px;border:1px solid var
   };
   const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
-  async function view(method, params = []) {
+  async function viewRaw(method, params = []) {
     const r = await window.OctraCircle.request('program.view', { method, params });
-    const v = r && typeof r === 'object' && 'result' in r ? r.result : r;
+    return r && typeof r === 'object' && 'result' in r ? r.result : r;
+  }
+
+  async function view(method, params = []) {
+    const v = await viewRaw(method, params);
     return typeof v === 'string' ? JSON.parse(v) : v;
   }
 
   async function call(method, params = [], isTip = false) {
+    if (st.meta?.privacy_mode === 1 && (method === 'create_thread' || method === 'create_reply')) {
+      throw new Error('This private E2E forum requires a passphrase-capable web or CLI client to encrypt posts.');
+    }
     setStatus(isTip
-      ? `confirm ${method} in webcli: enter OCT tip amount (e.g. 0.05), then PIN`
-      : `confirm ${method} in webcli: enter 0 for OCT amount, then PIN`);
-    return window.OctraCircle.request('program.call', { method, params, ou: '10000' });
+      ? `confirm ${method} in wallet: enter tip amount, then PIN`
+      : `confirm ${method} in wallet (0 attached value), then PIN`);
+    const req = { method, params, ou: '10000' };
+    if (!isTip) req.amount = '0';
+    return window.OctraCircle.request('program.call', req);
   }
 
   async function pollRefresh(prevMeta, tid = 0) {
@@ -108,29 +116,49 @@ img.media{max-width:100%;max-height:360px;border-radius:4px;border:1px solid var
         const m = await view('get_meta', []);
         if (m.epoch !== prevMeta.epoch || m.thread_count !== prevMeta.thread_count || m.post_count !== prevMeta.post_count) {
           st.meta = m;
-          if (tid > 0) await openThread(tid);
+          if (tid > 0) await openThread(tid, st.replyOffset);
           else await loadFeed();
           return;
         }
       } catch (_) {}
     }
-    if (tid > 0) await openThread(tid);
+    if (tid > 0) await openThread(tid, st.replyOffset);
     else await loadFeed();
   }
 
   async function mediaNode(path) {
-    if (!path || !path.startsWith('/media/')) return null;
-    try {
-      const a = await window.OctraCircle.request('circle.asset', { path });
-      if (a && a.body_b64) {
-        const ct = /^image\/(svg\+xml|png|jpeg|webp|gif)$/i.test(a.content_type || '') ? a.content_type : 'image/svg+xml';
-        const img = document.createElement('img');
-        img.className = 'media';
-        img.src = `data:${ct};base64,${a.body_b64}`;
-        img.alt = path;
-        return img;
-      }
-    } catch (_) {}
+    if (!path) return null;
+    const kv = path.match(/^\/kv\/(\d+)$/);
+    if (kv) {
+      try {
+        const raw = await viewRaw('get_media', [Number(kv[1])]);
+        if (typeof raw === 'string') {
+          const nl = raw.indexOf('\n');
+          if (nl > 0) {
+            const ct = raw.slice(0, nl);
+            if (/^image\/(webp|jpeg|png|gif)$/i.test(ct)) {
+              const img = document.createElement('img');
+              img.className = 'media';
+              img.src = `data:${ct};base64,${raw.slice(nl + 1)}`;
+              img.alt = path;
+              return img;
+            }
+          }
+        }
+      } catch (_) {}
+    }
+    if (path.startsWith('/media/')) {
+      try {
+        const a = await window.OctraCircle.request('circle.asset', { path });
+        if (a && a.body_b64 && /^image\/(svg\+xml|png|jpeg|webp|gif)$/i.test(a.content_type || '')) {
+          const img = document.createElement('img');
+          img.className = 'media';
+          img.src = `data:${a.content_type};base64,${a.body_b64}`;
+          img.alt = path;
+          return img;
+        }
+      } catch (_) {}
+    }
     const tag = document.createElement('div');
     tag.className = 'meta';
     tag.textContent = `[attached media: ${path}]`;
@@ -150,7 +178,7 @@ img.media{max-width:100%;max-height:360px;border-radius:4px;border:1px solid var
       b.onclick = () => { st.cat = idx; st.page = 1; renderCats(); loadFeed().catch((e) => setStatus(e.message)); };
       bar.append(b);
     };
-    mk('all', -1);
+    mk('recent', -1);
     (st.meta.categories || []).forEach((c, i) => {
       mk(c, i);
       const o = document.createElement('option');
@@ -162,12 +190,12 @@ img.media{max-width:100%;max-height:360px;border-radius:4px;border:1px solid var
 
   async function loadFeed() {
     st.openTid = 0;
-    setStatus('loading threads...');
+    setStatus('loading topics...');
     const d = await view('get_threads', [st.cat, st.page, 20]);
     const main = $('main');
     main.replaceChildren();
     if (!d.threads.length) {
-      main.textContent = 'no threads yet';
+      main.textContent = 'no topics yet';
       setStatus('ready');
       return;
     }
@@ -175,26 +203,51 @@ img.media{max-width:100%;max-height:360px;border-radius:4px;border:1px solid var
     for (const t of d.threads) {
       const el = document.createElement('div');
       el.className = 'item';
-      el.onclick = () => openThread(t.tid).catch((e) => setStatus(e.message));
+      el.onclick = () => openThread(t.tid, 0).catch((e) => setStatus(e.message));
       const ti = document.createElement('div');
       ti.className = 't-title';
-      ti.textContent = `${t.pinned ? '[pin] ' : ''}${t.locked ? '[locked] ' : ''}${t.hidden ? '[hidden] ' : ''}${t.title}`;
+      ti.textContent = `${t.pinned ? '[pin] ' : ''}${t.locked ? '[locked] ' : ''}${t.hidden ? '[hidden]' : t.title}`;
       const me = document.createElement('div');
       me.className = 'meta';
       me.textContent = `#${t.tid} | ${cats[t.cat] || 'General'} | ${t.author_name || shortAddr(t.author)} | score ${t.score} | tips ${fmtOct(t.tips)} | ${t.replies} replies`;
       el.append(ti, me);
       main.append(el);
     }
-    setStatus(`shard #${st.meta.shard_index} | ${st.meta.thread_count} threads | ${st.meta.post_count} replies`);
+    const totalPages = Math.max(1, Math.ceil((d.total || 0) / 20));
+    if (totalPages > 1) {
+      const pg = document.createElement('div');
+      pg.className = 'pager';
+      const lbl = document.createElement('span');
+      lbl.className = 'meta';
+      lbl.textContent = `page ${st.page} / ${totalPages} (${d.total} topics)`;
+      const btns = document.createElement('div');
+      btns.className = 'row';
+      if (st.page > 1) {
+        const prev = document.createElement('button');
+        prev.type = 'button'; prev.textContent = 'prev';
+        prev.onclick = () => { st.page -= 1; loadFeed().catch((e) => setStatus(e.message)); };
+        btns.append(prev);
+      }
+      if (st.page < totalPages) {
+        const next = document.createElement('button');
+        next.type = 'button'; next.textContent = 'next';
+        next.onclick = () => { st.page += 1; loadFeed().catch((e) => setStatus(e.message)); };
+        btns.append(next);
+      }
+      pg.append(lbl, btns);
+      main.append(pg);
+    }
+    setStatus(`circle #${st.meta.shard_index} | ${st.meta.thread_count} topics | ${st.meta.post_count} replies`);
   }
 
-  async function openThread(tid) {
+  async function openThread(tid, offset = 0) {
     st.openTid = tid;
+    st.replyOffset = offset;
     $('new-form').hidden = true;
     $('prof-form').hidden = true;
     setStatus(`loading #${tid}...`);
     const th = await view('get_thread', [tid]);
-    const rp = await view('get_replies', [tid, 0, 50]);
+    const rp = await view('get_replies', [tid, offset, 50]);
     const main = $('main');
     main.replaceChildren();
     const card = document.createElement('div');
@@ -203,15 +256,15 @@ img.media{max-width:100%;max-height:360px;border-radius:4px;border:1px solid var
     topRow.className = 'row';
     const back = document.createElement('button');
     back.type = 'button';
-    back.textContent = 'back to threads';
+    back.textContent = 'back to topics';
     back.onclick = () => loadFeed().catch((e) => setStatus(e.message));
     topRow.append(back);
     const h = document.createElement('div');
     h.className = 't-title';
-    h.textContent = `#${th.tid} ${th.title}`;
+    h.textContent = `#${th.tid} ${th.hidden ? '[hidden]' : th.title}`;
     const m = document.createElement('div');
     m.className = 'meta';
-    m.textContent = `${th.author_name || shortAddr(th.author)} | epoch ${th.created} | score ${th.score} | tips ${fmtOct(th.tips)}`;
+    m.textContent = `${th.author_name || shortAddr(th.author)} (${shortAddr(th.author)}) | epoch ${th.created} | score ${th.score} | tips ${fmtOct(th.tips)}`;
     const b = document.createElement('div');
     b.className = 'body';
     b.textContent = th.hidden ? '[hidden]' : th.body;
@@ -239,7 +292,7 @@ img.media{max-width:100%;max-height:360px;border-radius:4px;border:1px solid var
       d.className = `reply${r.parent > 0 ? ' nested' : ''}`;
       const rm = document.createElement('div');
       rm.className = 'meta';
-      rm.textContent = `#${r.seq}${r.parent ? ` -> #${r.parent}` : ''} | ${r.author_name || shortAddr(r.author)} | score ${r.score} | tips ${fmtOct(r.tips)}`;
+      rm.textContent = `#${r.seq}${r.parent ? ` -> #${r.parent}` : ''} | ${r.author_name || shortAddr(r.author)} (${shortAddr(r.author)}) | score ${r.score} | tips ${fmtOct(r.tips)}`;
       const rb = document.createElement('div');
       rb.className = 'body';
       rb.textContent = r.hidden ? '[hidden]' : r.body;
@@ -264,16 +317,36 @@ img.media{max-width:100%;max-height:360px;border-radius:4px;border:1px solid var
       }
       card.append(d);
     }
-    if (!st.meta.archived && !th.locked) {
+    if (offset > 0 || rp.next_offset > 0) {
+      const pg = document.createElement('div');
+      pg.className = 'pager';
+      const lbl = document.createElement('span');
+      lbl.className = 'meta';
+      lbl.textContent = `showing replies ${offset + 1}-${offset + rp.replies.length} of ${rp.total}`;
+      const btns = document.createElement('div');
+      btns.className = 'row';
+      if (offset > 0) {
+        const prev = document.createElement('button');
+        prev.type = 'button'; prev.textContent = 'prev replies';
+        prev.onclick = () => openThread(tid, Math.max(0, offset - 50)).catch((e) => setStatus(e.message));
+        btns.append(prev);
+      }
+      if (rp.next_offset > 0) {
+        const next = document.createElement('button');
+        next.type = 'button'; next.textContent = 'more replies';
+        next.onclick = () => openThread(tid, rp.next_offset).catch((e) => setStatus(e.message));
+        btns.append(next);
+      }
+      pg.append(lbl, btns);
+      card.append(pg);
+    }
+    if (!st.meta.archived && !th.locked && st.meta.privacy_mode !== 1) {
       const box = document.createElement('div');
       box.className = 'card';
       box.style.marginTop = '10px';
       const ta = document.createElement('textarea');
       ta.rows = 3;
       ta.placeholder = 'write a reply...';
-      const hint = document.createElement('div');
-      hint.className = 'meta';
-      hint.textContent = 'note: when webcli asks for OCT amount, enter 0, then enter your PIN';
       const row = document.createElement('div');
       row.className = 'row';
       const sb = document.createElement('button');
@@ -289,32 +362,38 @@ img.media{max-width:100%;max-height:360px;border-radius:4px;border:1px solid var
         } catch (e) { setStatus(e.message); }
       };
       row.append(sb);
-      box.append(ta, hint, row);
+      box.append(ta, row);
       card.append(box);
     }
     main.append(card);
-    setStatus(`thread #${tid} | ${rp.total} replies`);
+    setStatus(`topic #${tid} | ${rp.total} replies`);
   }
 
   async function boot() {
     if (!window.OctraCircle) {
-      setStatus('open this circle inside octra webcli circle browser');
+      setStatus('open this circle inside a compatible circle browser');
       return;
     }
     st.meta = await view('get_meta', []);
+    document.title = st.meta.title || 'Forum';
     $('title').textContent = st.meta.title || 'Forum';
     $('desc').textContent = st.meta.description || '';
-    if (st.meta.next_circle) {
+    if (st.meta.privacy_mode === 1) {
+      const bn = $('banner');
+      bn.hidden = false;
+      bn.textContent = 'Passphrase-encrypted private forum: use the passphrase-capable web client or CLI to decrypt and post.';
+      $('btn-new').hidden = true;
+    } else if (st.meta.next_circle) {
       const bn = $('banner');
       bn.hidden = false;
       const a = document.createElement('a');
       a.href = `oct://${st.meta.next_circle}/index.html`;
-      a.textContent = `this shard is archived, open successor shard ${shortAddr(st.meta.next_circle)}`;
+      a.textContent = `this circle is archived, open successor circle ${shortAddr(st.meta.next_circle)}`;
       bn.replaceChildren(a);
       $('btn-new').hidden = true;
     }
     renderCats();
-    if (st.openTid > 0) await openThread(st.openTid);
+    if (st.openTid > 0) await openThread(st.openTid, st.replyOffset);
     else await loadFeed();
   }
 

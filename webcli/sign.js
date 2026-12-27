@@ -145,11 +145,12 @@
 
   async function execute() {
     if (!curReq) return;
+    const req = structuredClone(curReq);
     $('btn-ok').disabled = true;
     try {
       await loadWallet();
-      const p = curReq.payload || {};
-      if (curReq.action === 'connect') {
+      const p = req.payload || {};
+      if (req.action === 'connect') {
         reply({ ok: true, address: walletAddr });
         window.close();
         return;
@@ -159,7 +160,7 @@
         $('btn-ok').disabled = false;
         return setStatus('wallet PIN is required', true);
       }
-      if (curReq.action === 'circle_call') {
+      if (req.action === 'circle_call') {
         setStatus('submitting circle_call...');
         const r = await api('/api/program/call', {
           circle_id: p.circle_id, method: p.method, params: p.params || [],
@@ -169,7 +170,7 @@
         window.close();
         return;
       }
-      if (curReq.action === 'launch_forum') {
+      if (req.action === 'launch_forum') {
         setStatus('step 1/3: deploying wasm_v1 circle...');
         const dep = await api('/api/circle/deploy', {
           runtime: 'wasm_v1',
@@ -226,7 +227,8 @@
 
   window.addEventListener('message', (e) => {
     if (!targetOrigin || e.origin !== targetOrigin || e.source !== window.opener) return;
-    if (e.data && e.data.type === 'octra.webcli.req') renderReq(e.data);
+    if (curReq) return;
+    if (e.data && e.data.type === 'octra.webcli.req') renderReq(structuredClone(e.data));
   });
 
   (async () => {

@@ -4,7 +4,7 @@
 <script src="/api_access.js"></script>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>octra forum</title>
+<title>Forum</title>
 <link rel="stylesheet" href="style.css">
 <style>
 [hidden]{display:none!important}
@@ -40,7 +40,7 @@
 <div class="wrap">
   <header>
     <div class="left">
-      <div class="title">octra_forum</div>
+      <div class="title">circle_forum</div>
       <div class="subtitle">native wasm circle forum app</div>
     </div>
     <div class="hdr-right-group">
@@ -173,17 +173,8 @@
     </section>
 
     <section id="view-admin" class="f-card f-grid" hidden>
-      <div class="section-title">shard, delegation, and access</div>
+      <div class="section-title">linked circles and access</div>
       <div id="admin-stats" class="f-meta"></div>
-      <div class="f-card f-grid">
-        <div class="f-title">delegated browser posting key</div>
-        <div class="f-meta">Link a browser posting key from octra.forum so posts are attributed to your real wallet address and receive OCT tips directly.</div>
-        <div class="f-row">
-          <input id="del-addr" class="f-input" style="flex:1" type="text" placeholder="browser poster address (oct...)">
-          <button id="btn-link-poster" class="f-btn primary" type="button">link poster</button>
-          <button id="btn-unlink-poster" class="f-btn" type="button">unlink</button>
-        </div>
-      </div>
       <div class="f-card f-grid">
         <div class="f-title">member allowlist (private/gated forums)</div>
         <div class="f-row">
@@ -193,7 +184,7 @@
         </div>
       </div>
       <div class="f-row">
-        <button id="btn-spawn-next" class="f-btn primary" type="button">spawn successor shard</button>
+        <button id="btn-spawn-next" class="f-btn primary" type="button">rollover to successor circle</button>
         <button id="btn-refresh-flags" class="f-btn" type="button">refresh flags</button>
       </div>
       <div id="admin-flags" class="f-grid"></div>

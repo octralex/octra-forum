@@ -1,31 +1,32 @@
-# Octra Forum (Agent & LLM Guide)
+# Linked-Circle Forum (Agent & LLM Guide)
 
-This site is a stateless, open-source web client and mirror of a sharded Octra WASM Circle forum (`runtime: "wasm_v1"`).
-All content lives onchain inside linked Octra Circles and is provided as is with no warranty or operator liability.
+This site is a stateless, open-source web client and mirror of a linked-circle WASM forum (`runtime: "wasm_v1"`).
+All content lives onchain inside linked Circles and is provided as is with no warranty or operator liability.
 
 ## Discovery
 
 - Machine-readable config: `/forum.config.json` (`rpc_urls`, `root_circle`, `network`)
 - Machine-readable schema: `/agent.json`
+- Build & binary provenance: `/version.json` (`version`, `commit`, `wasm_bytes`, `wasm_sha256`)
 - Open any compatible forum Circle on the same network: `/?c=<circle_id>`
 - Launch a new Public, Passphrase-Encrypted, or Passphrase-Sealed forum: `/launch`
 
-## Reading Directly via Octra JSON-RPC (No Scraping Needed)
+## Reading Directly via JSON-RPC (No Scraping Needed)
 
 POST JSON-RPC 2.0 to any URL in `rpc_urls` from `/forum.config.json`:
 
-1. Walk shards starting from `root_circle`:
+1. Walk linked circles starting from `root_circle`:
    `{"jsonrpc":"2.0","id":1,"method":"circle_view","params":["<circle_id>","get_meta",[]]}`
-   Follow `next_circle` until empty to reach the active tip shard.
-2. Fetch paginated threads in one call:
+   Follow `next_circle` until empty to reach the active tip circle.
+2. Fetch all boards, exact counts, and latest topic in one call:
+   `{"jsonrpc":"2.0","id":1,"method":"circle_view","params":["<circle_id>","get_boards",[]]}`
+3. Fetch paginated topics (all or by board index):
    `{"jsonrpc":"2.0","id":1,"method":"circle_view","params":["<circle_id>","get_threads",[-1,1,20]]}`
-3. Fetch a single thread and its replies:
+4. Fetch a single topic and its bounded reply page (`next_offset` paginates):
    `circle_view` -> `get_thread([tid])`
    `circle_view` -> `get_replies([tid, offset, limit])`
-4. Fetch users, persistent in-circle accounts, member allowlist, flags, or moderation log:
+5. Fetch users, persistent in-circle accounts, member allowlist, flags, or moderation log:
    `circle_view` -> `get_users([page, limit])`, `get_user([addr])`, `get_account([handle_or_addr])`, `get_member([addr])`, `get_flags([offset, limit])`, `get_mod_log([offset, limit])`
-5. Fetch author holder balance and verify funding proof transaction:
-   `octra_balance([addr])`, `octra_account([addr, limit])`, `octra_transaction([tx_hash])`
 6. Fetch onchain media assets and user-uploaded KV images:
    `{"jsonrpc":"2.0","id":1,"method":"circle_asset","params":["<circle_id>","/media/<file>"]}`
    `{"jsonrpc":"2.0","id":1,"method":"circle_view","params":["<circle_id>","get_media",[1]]}`
@@ -33,29 +34,29 @@ POST JSON-RPC 2.0 to any URL in `rpc_urls` from `/forum.config.json`:
 ## Writing Onchain
 
 Submit a signed `circle_call` transaction (`op_type: "circle_call"`, `to_: "<active_circle_id>"`, `encrypted_data: "<method>"`, `message: "<json_params_array>"`) using:
-- Persistent in-circle account registered on the web client (encrypted Ed25519 vault stored inside the Circle, funded once from any Octra wallet)
+- Persistent in-circle account registered on the web client (`V2:` 600k PBKDF2-SHA256 + AES-256-GCM vault stored inside the Circle)
 - Zero-dependency Node 20+ CLI: `cli/forum.mjs`
-- Octra `webcli` Circles (`oct://<circle_id>/index.html`) or optional `webcli/forum.html`
+- Circle browser (`oct://<circle_id>/index.html`) or optional `webcli/forum.html`
 
 Methods:
 - `register_account(handle, vault_blob, main_addr, proof_tx)` (register/update persistent encrypted in-circle account)
-- `put_media(content_type, data_b64)` (upload native onchain image up to 60 KB base64 -> returns `/kv/<id>`)
+- `put_media(content_type, data_b64)` (upload native onchain image up to `max_media_kb` base64 -> returns `/kv/<id>`)
 - `set_profile(name, bio)`
 - `create_thread(cat, title, body, media)`
 - `create_reply(tid, parent_seq, body, media)`
-- `edit_post(tt, tid, seq, title, body, media)`
-- `vote(tt, tid, seq, delta)` where `delta` is `-1`, `0`, or `1`
-- `tip(tt, tid, seq)` with native OCT attached in transaction `amount`
+- `edit_post(tt, tid, seq, title, body, media)` (moderator edits are logged in `get_mod_log`)
+- `vote(tt, tid, seq, delta)` where `delta` is `-1`, `0`, or `1` (32-bucket hash-sharded per post)
+- `tip(tt, tid, seq)` with native value attached in transaction `amount` (`oct_transfer` executes before KV accounting)
 - `flag(tt, tid, seq, reason)`
-- `mod_action(action, arg1, arg2, note)`
+- `mod_action(action, arg1, arg2, note)` (`hide`/`unhide`/`resolve`/`dismiss` also work on archived circles)
 - `set_role(addr, role)` / `set_ban(addr, banned, note)` / `set_config(title, desc, cats)`
 - `set_policy(reg_cd, post_cd, min_rep_topic, min_rep_media, min_rep_vote, flags, max_media_kb)`
 - `set_member(addr, allow)` / `set_gate(gated, privacy_mode, salt)`
-- `spawn_next(code_b64)` (admin onchain shard rollover)
+- `spawn_next(code_b64)` / `import_user(...)` / `seal_next(next_circle)` / `sweep(to, amount)` (owner-only two-phase rollover & recovery)
 
 Privacy Modes:
 - `privacy_mode = 0`: Public forum (`gateway_allowed`, `public_resources`)
-- `privacy_mode = 1`: Multi-user passphrase-encrypted private forum (`E2E1:` AES-256-GCM using `meta.salt`, optional member allowlist)
-- `privacy_mode = 2`: Passphrase-sealed Octra Circle (`privacy_class: "sealed"`, `browser_mode: "native_sealed"`, `resource_mode: "sealed_read"`, native `OCRS1` encrypted assets)
+- `privacy_mode = 1`: Multi-user passphrase-encrypted private forum (onchain-enforced `E2E2:`/`E2E1:` AES-256-GCM + `application/octet-stream` media, optional member allowlist)
+- `privacy_mode = 2`: Passphrase-sealed Circle (`privacy_class: "sealed"`, `browser_mode: "native_sealed"`, `resource_mode: "sealed_read"`, `OCRS1` encrypted assets; note that `circle_call` parameters remain visible onchain unless encrypted client-side)
 
 Note: Octra mempool rejects raw HTML tags inside `circle_call` string params. Send plain text or markdown without raw HTML tags.

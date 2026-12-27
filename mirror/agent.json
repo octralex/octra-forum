@@ -1,9 +1,10 @@
 {
   "name": "octra-forum",
-  "version": "2.3.0",
+  "version": "2.5.0",
   "runtime": "wasm_v1",
   "license": "MIT",
   "config_url": "/forum.config.json",
+  "version_url": "/version.json",
   "llms_txt": "/llms.txt",
   "read_rpc_method": "circle_view",
   "auth_read_rpc_method": "octra_circleViewAuth",
@@ -12,6 +13,7 @@
   "balance_rpc_method": "octra_balance",
   "account_rpc_method": "octra_account",
   "tx_rpc_method": "octra_transaction",
+  "receipt_rpc_method": "contract_receipt",
   "write_tx_op_type": "circle_call",
   "privacy_modes": {
     "0": "public",
@@ -20,6 +22,7 @@
   },
   "views": [
     { "name": "get_meta", "params": [] },
+    { "name": "get_boards", "params": [] },
     { "name": "get_threads", "params": ["cat:int (-1=all)", "page:int", "limit:int (1..25)"] },
     { "name": "get_thread", "params": ["tid:int"] },
     { "name": "get_replies", "params": ["tid:int", "offset:int", "limit:int (1..50)"] },
@@ -49,6 +52,9 @@
     { "name": "set_config", "params": ["title", "description", "categories"] },
     { "name": "set_policy", "params": ["reg_cd:int", "post_cd:int", "min_rep_topic:int", "min_rep_media:int", "min_rep_vote:int", "flags:int", "max_media_kb:int"] },
     { "name": "index_users", "params": ["addrs_csv"] },
+    { "name": "index_boards", "params": [] },
+    { "name": "import_user", "params": ["addr", "role_flags:int", "rep:int", "posts:int", "name", "bio", "handle", "acct_packed"] },
+    { "name": "sweep", "params": ["to_addr", "amount_raw:int"] },
     { "name": "set_member", "params": ["addr", "allow:0|1"] },
     { "name": "set_gate", "params": ["gated:0|1", "privacy_mode?:0|1|2", "salt?"] },
     { "name": "seal_next", "params": ["next_circle"] },

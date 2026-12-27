@@ -21,6 +21,7 @@ const MIME = {
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
   '.webp': 'image/webp',
+  '.gif': 'image/gif',
   '.txt': 'text/plain'
 };
 
@@ -145,16 +146,20 @@ export function deriveForumKey(passphrase, salt) {
   return crypto.pbkdf2Sync(Buffer.from(passphrase, 'utf8'), Buffer.from(`octra:forum:e2e:v1:${salt}`, 'utf8'), 120000, 32, 'sha256');
 }
 
-export function e2eEncrypt(text, key) {
+export function e2eEncrypt(text, key, aad = '') {
   if (!text) return '';
   const nonce = crypto.randomBytes(12);
   const c = crypto.createCipheriv('aes-256-gcm', key, nonce);
+  if (aad) c.setAAD(Buffer.from(aad, 'utf8'));
   const enc = Buffer.concat([c.update(Buffer.from(text, 'utf8')), c.final(), c.getAuthTag()]);
-  return 'E2E1:' + Buffer.concat([nonce, enc]).toString('base64');
+  return (aad ? 'E2E2:' : 'E2E1:') + Buffer.concat([nonce, enc]).toString('base64');
 }
 
-export function e2eDecrypt(val, key) {
-  if (typeof val !== 'string' || !val.startsWith('E2E1:')) return val;
+export function e2eDecrypt(val, key, aad = '') {
+  if (typeof val !== 'string') return val;
+  const isV2 = val.startsWith('E2E2:');
+  const isV1 = val.startsWith('E2E1:');
+  if (!isV1 && !isV2) return val;
   if (!key) return '[encrypted]';
   try {
     const raw = Buffer.from(val.slice(5), 'base64');
@@ -163,6 +168,7 @@ export function e2eDecrypt(val, key) {
     const tag = raw.subarray(raw.length - 16);
     const ct = raw.subarray(12, raw.length - 16);
     const d = crypto.createDecipheriv('aes-256-gcm', key, nonce);
+    if (isV2 && aad) d.setAAD(Buffer.from(aad, 'utf8'));
     d.setAuthTag(tag);
     return Buffer.concat([d.update(ct), d.final()]).toString('utf8');
   } catch (_) {
@@ -195,8 +201,9 @@ export class Rpc {
 
   async call(method, params = [], retries = 5) {
     const body = JSON.stringify({ jsonrpc: '2.0', id: 1, method, params });
+    const maxAttempts = method === 'octra_submit' ? Math.min(retries, this.urls.length) : retries;
     let lastErr;
-    for (let i = 0; i < retries; i++) {
+    for (let i = 0; i < maxAttempts; i++) {
       const url = this.urls[i % this.urls.length];
       try {
         const res = await fetch(url, {
@@ -205,15 +212,20 @@ export class Rpc {
           body,
           signal: AbortSignal.timeout(30000)
         });
+        if ((res.status === 429 || res.status >= 500) && i + 1 < maxAttempts) {
+          const ra = Number(res.headers.get('retry-after') || 0);
+          await sleep(ra > 0 ? Math.min(ra * 1000, 10000) : 400 * (2 ** i));
+          continue;
+        }
         const data = await res.json();
-        if (data.error && (data.error.code === -32012 || data.error.code === -32005) && i + 1 < retries) {
-          await sleep(350 * (i + 1));
+        if (data.error && (data.error.code === -32012 || data.error.code === -32005) && i + 1 < maxAttempts) {
+          await sleep(400 * (2 ** i));
           continue;
         }
         return data;
       } catch (err) {
         lastErr = err;
-        if (i + 1 < retries) await sleep(400 * (i + 1));
+        if (i + 1 < maxAttempts) await sleep(400 * (2 ** i));
       }
     }
     throw lastErr || new Error('rpc failed');
@@ -242,6 +254,9 @@ export class Rpc {
       const meta = await this.viewJson(cur, 'get_meta', [], signer);
       out.push({ circle: cur, meta });
       cur = meta.next_circle || '';
+    }
+    if (cur && !seen.has(cur)) {
+      throw new Error(`linked circle chain exceeded max_hops (${maxHops})`);
     }
     return out;
   }
@@ -296,7 +311,8 @@ export class Signer {
 
   async balance() {
     const r = await this.rpc.call('octra_balance', [this.address]);
-    return r.result || {};
+    if (r.error || !r.result) throw new Error(`octra_balance failed: ${JSON.stringify(r.error || r)}`);
+    return r.result;
   }
 
   async nextNonce() {
@@ -321,45 +337,60 @@ export class Signer {
     const sig = crypto.sign(null, Buffer.from(canonicalTx(tx), 'utf8'), this.key).toString('base64');
     const env = { ...tx, signature: sig, public_key: this.pubB64 };
     const sub = await this.rpc.call('octra_submit', [env]);
-    if (sub.error) return { ok: false, stage: 'submit', error: sub.error, elapsed_ms: Date.now() - t0 };
+    if (sub.error) return { ok: false, stage: 'submit', state: 'failed', error: sub.error, elapsed_ms: Date.now() - t0 };
     const txHash = sub.result?.tx_hash || sub.result?.hash;
-    if (!txHash) return { ok: false, stage: 'submit', result: sub.result, elapsed_ms: Date.now() - t0 };
+    if (!txHash) return { ok: false, stage: 'submit', state: 'failed', result: sub.result, elapsed_ms: Date.now() - t0 };
 
     let last = {};
     let rcpt = null;
     for (let i = 0; i < 45; i++) {
       await sleep(3000);
-      last = (await this.rpc.call('octra_transaction', [txHash])).result || {};
-      if (last.status && last.status !== 'pending') break;
-      if (opType === 'circle_call' && i >= 2) {
-        const r = (await this.rpc.call('contract_receipt', [txHash])).result;
-        if (r && typeof r === 'object' && 'success' in r) {
+      last = (await this.rpc.call('octra_transaction', [txHash]).catch(() => ({}))).result || {};
+      if (opType === 'circle_call') {
+        const r = (await this.rpc.call('contract_receipt', [txHash]).catch(() => ({}))).result;
+        if (r && typeof r === 'object' && typeof r.success === 'boolean') {
           rcpt = r;
-          last = { status: 'confirmed', epoch: r.epoch };
+          if (!last.status || last.status === 'pending') last = { status: r.success ? 'confirmed' : 'rejected', epoch: r.epoch };
           break;
         }
+        if (last.status && last.status !== 'pending' && last.status !== 'confirmed') break;
+      } else if (last.status && last.status !== 'pending') {
+        break;
       }
     }
+
     const out = {
-      ok: last.status === 'confirmed',
+      ok: false,
+      state: 'unknown',
       tx_hash: txHash,
       nonce: useNonce,
       ou,
       op_type: opType,
-      status: last.status,
+      status: last.status || 'pending',
       epoch: last.epoch,
       tx_error: last.error,
       elapsed_ms: Date.now() - t0
     };
-    if (opType === 'circle_call' && out.ok) {
-      rcpt = rcpt || (await this.rpc.call('contract_receipt', [txHash])).result;
-      if (rcpt && typeof rcpt === 'object') {
+
+    if (opType === 'circle_call') {
+      if (rcpt && typeof rcpt.success === 'boolean') {
         out.receipt_success = rcpt.success;
         out.receipt_return = rcpt.return_value;
         out.receipt_effort = rcpt.effort;
         out.receipt_error = rcpt.error;
-        if (rcpt.success === false) out.ok = false;
+        out.ok = rcpt.success === true;
+        out.state = out.ok ? 'confirmed' : 'failed';
+      } else if (last.status && last.status !== 'pending' && last.status !== 'confirmed') {
+        out.ok = false;
+        out.state = 'failed';
+      } else {
+        out.ok = false;
+        out.state = 'unknown';
+        out.receipt_error = 'execution receipt unavailable';
       }
+    } else {
+      out.ok = last.status === 'confirmed';
+      out.state = out.ok ? 'confirmed' : (last.status && last.status !== 'pending' ? 'failed' : 'pending');
     }
     return out;
   }
@@ -455,6 +486,12 @@ function parseFlags(argv) {
   return { opts, pos };
 }
 
+function getPassphrase(opts) {
+  if (typeof opts.passphrase === 'string' && opts.passphrase) return opts.passphrase;
+  if (process.env.OCTRA_FORUM_PASSPHRASE) return process.env.OCTRA_FORUM_PASSPHRASE;
+  return '';
+}
+
 function loadConfig(opts) {
   const cfgPath = opts.config || path.join(ROOT, 'mirror', 'forum.config.json');
   let cfg = {};
@@ -474,13 +511,21 @@ function parseOctRaw(val) {
 async function resolveTip(rpc, rootCircle, opts, signer = null) {
   if (opts.shard) return opts.shard;
   const shards = await rpc.walkShards(rootCircle, 64, signer);
-  if (!shards.length) throw new Error('no shard found');
+  if (!shards.length) throw new Error('no circle found');
   return shards[shards.length - 1].circle;
 }
 
-function decryptThreadObj(t, key) {
+function e2eAad(circle, author, field) {
+  return `octra:e2e2:${circle}:${author}:${field}`;
+}
+
+function decryptThreadObj(circle, t, key) {
   if (!t || !key) return t;
-  return { ...t, title: e2eDecrypt(t.title, key), body: e2eDecrypt(t.body, key) };
+  return {
+    ...t,
+    title: e2eDecrypt(t.title, key, e2eAad(circle, t.author, 'title')),
+    body: e2eDecrypt(t.body, key, e2eAad(circle, t.author, 'body'))
+  };
 }
 
 function print(data) {
@@ -491,41 +536,42 @@ async function main() {
   const { opts, pos } = parseFlags(process.argv.slice(2));
   const cmd = pos[0];
   if (!cmd || cmd === 'help' || opts.help) {
-    console.log(`octra-forum cli (zero-dependency node 20+)
+    console.log(`forum cli (zero-dependency node 20+)
 
 reads:
-  meta | shards | feed [--cat N] [--page N] [--limit N] [--passphrase "..."]
-  thread <tid> [--offset N] [--limit N] [--passphrase "..."]
-  user <addr> | account <handle_or_addr> | delegate <addr> | is-member <addr> | flags | mod-log | watch [--interval MS]
-  read-sealed <remote_path> --wallet <json> --passphrase "..."
+  meta | boards | shards | feed [--cat N] [--page N] [--limit N]
+  thread <tid> [--offset N] [--limit N]
+  user <addr> | users [--page N] [--limit N] | account <handle_or_addr> | is-member <addr> | flags | mod-log | watch [--interval MS]
+  read-sealed <remote_path> --wallet <json>
 
 writes (requires --wallet <json> [--account <name>]):
-  deploy --title "..." [--desc "..."] [--cats "General,Dev,Meta"] [--encrypted --passphrase "..." [--gated]] [--sealed --passphrase "..." [--key-id k1]] [--wasm dist/forum.wasm] [--ui circle|none]
-  deploy-sealed --title "..." --passphrase "..." [--key-id k1] [--padding 4k]
+  deploy --title "..." [--desc "..."] [--cats "General,Dev,Meta"] [--encrypted [--gated]] [--sealed [--key-id k1]] [--wasm dist/forum.wasm] [--ui circle|none]
+  deploy-sealed --title "..." [--key-id k1] [--padding 4k]
   upgrade [--wasm dist/forum.wasm]
-  post --cat <n> --title "..." --body "..." [--media "/media/..."] [--passphrase "..."]
-  reply <tid> --body "..." [--parent <seq>] [--media "/media/..."] [--passphrase "..."]
-  edit <tt:0|1> <tid> <seq> --body "..." [--title "..."] [--media "..."] [--passphrase "..."]
+  post --cat <n> --title "..." --body "..." [--media "/media/..."]
+  reply <tid> --body "..." [--parent <seq>] [--media "/media/..."]
+  edit <tt:0|1> <tid> <seq> --body "..." [--title "..."] [--media "..."]
   vote <tt:0|1> <tid> <seq> <delta:-1|0|1>
   tip <tt:0|1> <tid> <seq> --amount <oct_or_raw>
   flag <tt:0|1> <tid> <seq> --reason "..."
   profile --name "..." [--bio "..."]
-  link-poster <poster_addr> | unlink-poster
+  policy [--reg-cooldown N] [--post-cooldown N] [--min-rep-topic N] [--min-rep-media N] [--min-rep-vote N] [--media-disabled] [--reg-paused] [--read-only] [--max-media-kb N]
   member <addr> <0|1> | gate <gated:0|1> [privacy_mode:0|1|2] [--salt <hex>]
   mod <action> <arg1> [arg2] [--note "..."]
   role <addr> <0|1|2> | ban <addr> <0|1> [--note "..."]
-  upload-asset <remote_path> <local_file>
-  upload-media <local_image_file>
-  upload-sealed <remote_path> <local_file> --passphrase "..." [--key-id k1] [--padding 4k]
-  rollover [--wasm dist/forum.wasm] [--ui circle|none] [--max-bytes N] [--force] [--passphrase "..."]
+  config --title "..." [--desc "..."] [--cats "..."]
+  index-boards | index-users <csv> | sweep <to_addr> --amount <oct_or_raw> | seal-next <next_circle>
+  upload-asset <remote_path> <local_file> | upload-media <local_image_file> | upload-sealed <remote_path> <local_file> [--key-id k1] [--padding 4k]
+  rollover [--next <existing_child>] [--wasm dist/forum.wasm] [--ui circle|none] [--max-storage-cost N] [--max-bytes N] [--max-entries N] [--force]
 
-global flags:
-  --rpc <url>  --circle <oct...>  --config <path>  --wallet <path>  --account <key>  --ou <n>  --exact`);
+passphrase: set OCTRA_FORUM_PASSPHRASE env var (recommended) or pass --passphrase "..."
+global flags: --rpc <url> --circle <oct...> --config <path> --wallet <path> --account <key> --ou <n> --exact`);
     return;
   }
 
   const { rpcUrls, circle } = loadConfig(opts);
   const rpc = new Rpc(rpcUrls);
+  const pass = getPassphrase(opts);
   const optSigner = () => (opts.wallet ? Signer.fromFile(rpc, opts.wallet, opts.account) : null);
   const needSigner = () => {
     if (!opts.wallet) throw new Error('--wallet <file.json> required');
@@ -536,8 +582,8 @@ global flags:
     const signer = needSigner();
     const isSealed = cmd === 'deploy-sealed' || Boolean(opts.sealed);
     const isEncrypted = !isSealed && Boolean(opts.encrypted);
-    if ((isSealed || isEncrypted) && !opts.passphrase) {
-      throw new Error('--passphrase is required for --sealed or --encrypted');
+    if ((isSealed || isEncrypted) && !pass) {
+      throw new Error('passphrase required (set OCTRA_FORUM_PASSPHRASE or --passphrase) for --sealed or --encrypted');
     }
     const wasmPath = opts.wasm || path.join(ROOT, 'dist', 'forum.wasm');
     const dep = await signer.deployWasmCircle(wasmPath, isSealed);
@@ -547,7 +593,7 @@ global flags:
     const salt = isEncrypted ? (opts.salt || crypto.randomBytes(16).toString('hex')) : '';
     const init = await signer.circleCall(dep.circle_id, 'init', [
       opts.title || (isSealed ? 'Sealed Forum' : (isEncrypted ? 'Private Forum' : 'Community Forum')),
-      opts.desc || 'Decentralized forum on Octra',
+      opts.desc || 'Independent onchain discussion board',
       opts.cats || 'General\nDevelopment\nMeta',
       opts.prev || '',
       Number(opts['shard-index'] || 1),
@@ -556,20 +602,26 @@ global flags:
       salt
     ], Number(opts.ou || 10000));
     if (!init.ok) { print({ deploy: dep, init }); process.exit(1); }
+    const mCheck = await rpc.viewJson(dep.circle_id, 'get_meta', [], signer);
+    if (!mCheck.initialized || mCheck.owner !== signer.address) {
+      throw new Error(`init ownership check failed (owner=${mCheck.owner}, expected=${signer.address})`);
+    }
     let ui = null;
-    if (opts.ui !== 'none') {
+    if (opts.ui !== 'none' && !isEncrypted) {
       const uiDir = opts.ui && opts.ui !== true ? opts.ui : path.join(ROOT, 'circle');
       if (fs.existsSync(uiDir)) {
         ui = await signer.uploadDir(
           dep.circle_id,
           uiDir,
-          isSealed ? { passphrase: opts.passphrase, keyId: opts['key-id'] || 'k1', padding: opts.padding || '4k' } : null
+          isSealed ? { passphrase: pass, keyId: opts['key-id'] || 'k1', padding: opts.padding || '4k' } : null
         );
+        if (!ui.ok) { print({ ok: false, stage: 'ui', circle_id: dep.circle_id, ui }); process.exit(1); }
       }
     }
     print({
       ok: true,
       circle_id: dep.circle_id,
+      owner: mCheck.owner,
       privacy_mode: pmode,
       gated: Boolean(gated),
       salt,
@@ -591,15 +643,23 @@ global flags:
   }
 
   const target = opts.exact ? circle : await resolveTip(rpc, circle, opts, readSigner);
-  const getE2eKey = async () => {
-    if (!opts.passphrase) return null;
+  const getE2eKey = async (requireOnPrivate = false) => {
     const m = await rpc.viewJson(target, 'get_meta', [], readSigner);
-    if (m.privacy_mode !== 1 || !m.salt) return null;
-    return deriveForumKey(opts.passphrase, m.salt);
+    if (m.privacy_mode !== 1) return null;
+    if (!pass) {
+      if (requireOnPrivate) throw new Error('private E2E forum requires OCTRA_FORUM_PASSPHRASE or --passphrase');
+      return null;
+    }
+    if (!m.salt) throw new Error('private E2E forum missing salt');
+    return deriveForumKey(pass, m.salt);
   };
 
   if (cmd === 'meta') {
     print(await rpc.viewJson(target, 'get_meta', [], readSigner));
+    return;
+  }
+  if (cmd === 'boards') {
+    print(await rpc.viewJson(target, 'get_boards', [], readSigner));
     return;
   }
   if (cmd === 'feed') {
@@ -607,8 +667,8 @@ global flags:
     const page = Number(opts.page || 1);
     const limit = Number(opts.limit || 20);
     const feed = await rpc.viewJson(target, 'get_threads', [cat, page, limit], readSigner);
-    const key = await getE2eKey();
-    if (key) feed.threads = feed.threads.map((t) => decryptThreadObj(t, key));
+    const key = await getE2eKey(false);
+    if (key) feed.threads = feed.threads.map((t) => decryptThreadObj(target, t, key));
     print(feed);
     return;
   }
@@ -616,12 +676,12 @@ global flags:
     const tid = Number(pos[1]);
     let thread = await rpc.viewJson(target, 'get_thread', [tid], readSigner);
     const replies = await rpc.viewJson(target, 'get_replies', [tid, Number(opts.offset || 0), Number(opts.limit || 50)], readSigner);
-    const key = await getE2eKey();
+    const key = await getE2eKey(false);
     if (key) {
-      thread = decryptThreadObj(thread, key);
-      replies.replies = replies.replies.map((r) => ({ ...r, body: e2eDecrypt(r.body, key) }));
+      thread = decryptThreadObj(target, thread, key);
+      replies.replies = replies.replies.map((r) => ({ ...r, body: e2eDecrypt(r.body, key, e2eAad(target, r.author, 'body')) }));
     }
-    print({ circle: target, thread, replies: replies.replies, total_replies: replies.total });
+    print({ circle: target, thread, replies: replies.replies, total_replies: replies.total, next_offset: replies.next_offset || 0 });
     return;
   }
   if (cmd === 'user') {
@@ -650,8 +710,8 @@ global flags:
   }
   if (cmd === 'read-sealed') {
     const signer = needSigner();
-    if (!opts.passphrase) throw new Error('--passphrase required');
-    const { asset, plaintext } = await signer.readSealedAsset(target, pos[1] || '/index.html', opts.passphrase);
+    if (!pass) throw new Error('passphrase required (OCTRA_FORUM_PASSPHRASE or --passphrase)');
+    const { asset, plaintext } = await signer.readSealedAsset(target, pos[1] || '/index.html', pass);
     print({
       ok: true,
       circle: target,
@@ -674,7 +734,7 @@ global flags:
         const shards = await rpc.walkShards(circle, 64, readSigner);
         const tip = shards[shards.length - 1];
         if (tip.circle !== cur) {
-          console.log(JSON.stringify({ event: 'shard_rollover', circle: tip.circle, shard: tip.meta.shard_index }));
+          console.log(JSON.stringify({ event: 'circle_rollover', circle: tip.circle, shard: tip.meta.shard_index }));
           cur = tip.circle;
           lastT = 0;
           lastP = 0;
@@ -703,36 +763,37 @@ global flags:
 
   const signer = needSigner();
   const ou = Number(opts.ou || 10000);
+  const runAndExit = (res) => { print(res); if (!res.ok) process.exit(1); };
 
   if (cmd === 'upgrade') {
     const wasmPath = opts.wasm || path.join(ROOT, 'dist', 'forum.wasm');
-    print(await signer.upgradeProgram(target, wasmPath));
+    runAndExit(await signer.upgradeProgram(target, wasmPath));
   } else if (cmd === 'post') {
-    const key = await getE2eKey();
-    const title = key ? e2eEncrypt(opts.title || '', key) : (opts.title || '');
-    const body = key ? e2eEncrypt(opts.body || '', key) : (opts.body || '');
-    print(await signer.circleCall(target, 'create_thread', [Number(opts.cat || 0), title, body, opts.media || ''], ou));
+    const key = await getE2eKey(true);
+    const title = key ? e2eEncrypt(opts.title || '', key, e2eAad(target, signer.address, 'title')) : (opts.title || '');
+    const body = key ? e2eEncrypt(opts.body || '', key, e2eAad(target, signer.address, 'body')) : (opts.body || '');
+    runAndExit(await signer.circleCall(target, 'create_thread', [Number(opts.cat || 0), title, body, opts.media || ''], ou));
   } else if (cmd === 'reply') {
-    const key = await getE2eKey();
-    const body = key ? e2eEncrypt(opts.body || '', key) : (opts.body || '');
-    print(await signer.circleCall(target, 'create_reply', [Number(pos[1]), Number(opts.parent || 0), body, opts.media || ''], ou));
+    const key = await getE2eKey(true);
+    const body = key ? e2eEncrypt(opts.body || '', key, e2eAad(target, signer.address, 'body')) : (opts.body || '');
+    runAndExit(await signer.circleCall(target, 'create_reply', [Number(pos[1]), Number(opts.parent || 0), body, opts.media || ''], ou));
   } else if (cmd === 'edit') {
-    const key = await getE2eKey();
-    const title = opts.title ? (key ? e2eEncrypt(opts.title, key) : opts.title) : '';
-    const body = key ? e2eEncrypt(opts.body || '', key) : (opts.body || '');
-    print(await signer.circleCall(target, 'edit_post', [Number(pos[1]), Number(pos[2]), Number(pos[3] || 0), title, body, opts.media || ''], ou));
+    const key = await getE2eKey(true);
+    const title = opts.title ? (key ? e2eEncrypt(opts.title, key, e2eAad(target, signer.address, 'title')) : opts.title) : '';
+    const body = key ? e2eEncrypt(opts.body || '', key, e2eAad(target, signer.address, 'body')) : (opts.body || '');
+    runAndExit(await signer.circleCall(target, 'edit_post', [Number(pos[1]), Number(pos[2]), Number(pos[3] || 0), title, body, opts.media || ''], ou));
   } else if (cmd === 'vote') {
-    print(await signer.circleCall(target, 'vote', [Number(pos[1]), Number(pos[2]), Number(pos[3]), Number(pos[4])], ou));
+    runAndExit(await signer.circleCall(target, 'vote', [Number(pos[1]), Number(pos[2]), Number(pos[3]), Number(pos[4])], ou));
   } else if (cmd === 'tip') {
     const raw = parseOctRaw(opts.amount || '0');
-    print(await signer.circleCall(target, 'tip', [Number(pos[1]), Number(pos[2]), Number(pos[3])], ou, raw));
+    runAndExit(await signer.circleCall(target, 'tip', [Number(pos[1]), Number(pos[2]), Number(pos[3])], ou, raw));
   } else if (cmd === 'flag') {
-    print(await signer.circleCall(target, 'flag', [Number(pos[1]), Number(pos[2]), Number(pos[3]), opts.reason || ''], ou));
+    runAndExit(await signer.circleCall(target, 'flag', [Number(pos[1]), Number(pos[2]), Number(pos[3]), opts.reason || ''], ou));
   } else if (cmd === 'profile') {
-    print(await signer.circleCall(target, 'set_profile', [opts.name || '', opts.bio || ''], ou));
+    runAndExit(await signer.circleCall(target, 'set_profile', [opts.name || '', opts.bio || ''], ou));
   } else if (cmd === 'policy') {
     const flags = (opts['media-disabled'] ? 1 : 0) | (opts['reg-paused'] ? 2 : 0) | (opts['read-only'] ? 4 : 0);
-    print(await signer.circleCall(target, 'set_policy', [
+    runAndExit(await signer.circleCall(target, 'set_policy', [
       Number(opts['reg-cooldown'] || 0),
       Number(opts['post-cooldown'] || 0),
       Number(opts['min-rep-topic'] || 0),
@@ -742,9 +803,15 @@ global flags:
       Number(opts['max-media-kb'] || 60)
     ], ou));
   } else if (cmd === 'index-users') {
-    print(await signer.circleCall(target, 'index_users', [pos[1] || ''], ou));
+    runAndExit(await signer.circleCall(target, 'index_users', [pos[1] || ''], ou));
+  } else if (cmd === 'index-boards') {
+    runAndExit(await signer.circleCall(target, 'index_boards', [], ou));
+  } else if (cmd === 'sweep') {
+    runAndExit(await signer.circleCall(target, 'sweep', [pos[1], Number(parseOctRaw(opts.amount || '0'))], ou));
+  } else if (cmd === 'seal-next') {
+    runAndExit(await signer.circleCall(target, 'seal_next', [pos[1]], ou));
   } else if (cmd === 'member') {
-    print(await signer.circleCall(target, 'set_member', [pos[1], Number(pos[2] ?? 1)], ou));
+    runAndExit(await signer.circleCall(target, 'set_member', [pos[1], Number(pos[2] ?? 1)], ou));
   } else if (cmd === 'gate') {
     const p = [Number(pos[1] ?? 1)];
     if (pos[2] !== undefined) p.push(Number(pos[2]));
@@ -752,75 +819,181 @@ global flags:
       if (p.length < 2) p.push(1);
       p.push(opts.salt);
     }
-    print(await signer.circleCall(target, 'set_gate', p, ou));
+    runAndExit(await signer.circleCall(target, 'set_gate', p, ou));
   } else if (cmd === 'mod') {
-    print(await signer.circleCall(target, 'mod_action', [pos[1], Number(pos[2]), Number(pos[3] || 0), opts.note || ''], ou));
+    runAndExit(await signer.circleCall(target, 'mod_action', [pos[1], Number(pos[2]), Number(pos[3] || 0), opts.note || ''], ou));
   } else if (cmd === 'role') {
-    print(await signer.circleCall(target, 'set_role', [pos[1], Number(pos[2])], ou));
+    runAndExit(await signer.circleCall(target, 'set_role', [pos[1], Number(pos[2])], ou));
   } else if (cmd === 'ban') {
-    print(await signer.circleCall(target, 'set_ban', [pos[1], Number(pos[2]), opts.note || ''], ou));
+    runAndExit(await signer.circleCall(target, 'set_ban', [pos[1], Number(pos[2]), opts.note || ''], ou));
   } else if (cmd === 'config') {
-    print(await signer.circleCall(target, 'set_config', [opts.title || '', opts.desc || '', opts.cats || ''], ou));
+    runAndExit(await signer.circleCall(target, 'set_config', [opts.title || '', opts.desc || '', opts.cats || ''], ou));
   } else if (cmd === 'upload-asset') {
-    print(await signer.uploadAsset(target, pos[1], pos[2]));
+    runAndExit(await signer.uploadAsset(target, pos[1], pos[2]));
   } else if (cmd === 'upload-media') {
     const file = pos[1];
+    const meta = await rpc.viewJson(target, 'get_meta', [], signer);
+    const maxKb = Number(meta.max_media_kb || 60);
     const ct = MIME[path.extname(file).toLowerCase()] || 'image/png';
     const b64 = fs.readFileSync(file).toString('base64');
-    if (b64.length > 60000) throw new Error(`base64 size ${b64.length} exceeds 60000 byte onchain media limit`);
+    if (b64.length > maxKb * 1000) throw new Error(`base64 size ${b64.length} exceeds ${maxKb * 1000} byte onchain media limit`);
     const r = await signer.circleCall(target, 'put_media', [ct, b64], ou);
-    const m = await rpc.viewJson(target, 'get_meta', [], signer);
-    print({ ...r, path: `/kv/${m.media_count}` });
+    if (!r.ok || typeof r.receipt_return !== 'string' || !/^\/kv\/\d+$/.test(r.receipt_return)) {
+      print({ ...r, ok: false, error: 'missing /kv/<id> receipt return_value' });
+      process.exit(1);
+    }
+    print({ ...r, path: r.receipt_return });
   } else if (cmd === 'upload-sealed') {
-    if (!opts.passphrase) throw new Error('--passphrase required');
-    print(await signer.uploadSealedAsset(target, pos[1], pos[2], opts.passphrase, opts['key-id'] || 'k1', opts.padding || '4k'));
+    if (!pass) throw new Error('passphrase required (OCTRA_FORUM_PASSPHRASE or --passphrase)');
+    runAndExit(await signer.uploadSealedAsset(target, pos[1], pos[2], pass, opts['key-id'] || 'k1', opts.padding || '4k'));
   } else if (cmd === 'rollover') {
     const meta = await rpc.viewJson(target, 'get_meta', [], signer);
-    const maxBytes = Number(opts['max-bytes'] || 320000);
-    const maxEntries = Number(opts['max-entries'] || 1500);
-    if (!opts.force && meta.kv_bytes < maxBytes && meta.kv_entries < maxEntries) {
-      print({ ok: true, action: 'noop', circle: target, kv_entries: meta.kv_entries, kv_bytes: meta.kv_bytes });
+    const storageCost = Number(meta.kv_entries || 0) * 32 + Math.ceil(Number(meta.kv_bytes || 0) / 16);
+    const maxCost = Number(opts['max-storage-cost'] || 14000);
+    const maxBytes = Number(opts['max-bytes'] || 180000);
+    const maxEntries = Number(opts['max-entries'] || 400);
+    if (!opts.force && !opts.next && storageCost < maxCost && meta.kv_bytes < maxBytes && meta.kv_entries < maxEntries) {
+      print({ ok: true, action: 'noop', circle: target, storage_cost: storageCost, kv_entries: meta.kv_entries, kv_bytes: meta.kv_bytes });
       return;
     }
-    const wasmPath = opts.wasm || path.join(ROOT, 'dist', 'forum.wasm');
-    const codeB64 = fs.readFileSync(wasmPath).toString('base64');
-    const sp = await signer.circleCall(target, 'spawn_next', [codeB64], Number(opts.ou || 10000));
-    if (!sp.ok) { print(sp); process.exit(1); }
-    const nextMeta = await rpc.viewJson(target, 'get_meta', [], signer);
-    const nextId = nextMeta.next_circle;
-    const init = await signer.circleCall(nextId, 'init', [
-      meta.title,
-      meta.description,
-      (meta.categories || ['General']).join('\n'),
-      target,
-      Number(meta.shard_index || 1) + 1,
-      Number(meta.privacy_mode || 0),
-      meta.gated ? 1 : 0,
-      meta.salt || ''
-    ], 10000);
-    if (init.ok && (meta.reg_cooldown || meta.post_cooldown || meta.min_rep_topic || meta.min_rep_media || meta.min_rep_vote || meta.media_enabled === false || meta.reg_paused || meta.read_only || (meta.max_media_kb && meta.max_media_kb !== 60))) {
-      const pFlags = (meta.media_enabled === false ? 1 : 0) | (meta.reg_paused ? 2 : 0) | (meta.read_only ? 4 : 0);
-      await signer.circleCall(nextId, 'set_policy', [
-        Number(meta.reg_cooldown || 0),
-        Number(meta.post_cooldown || 0),
-        Number(meta.min_rep_topic || 0),
-        Number(meta.min_rep_media || 0),
-        Number(meta.min_rep_vote || 0),
-        pFlags,
-        Number(meta.max_media_kb || 60)
-      ], 10000);
+    if (meta.owner !== signer.address) {
+      throw new Error(`rollover requires circle owner (${meta.owner}), signer is ${signer.address}`);
     }
-    let ui = null;
-    if (init.ok && opts.ui !== 'none') {
-      const uiDir = opts.ui && opts.ui !== true ? opts.ui : path.join(ROOT, 'circle');
-      if (fs.existsSync(uiDir)) {
-        const sOpts = meta.privacy_mode === 2 && opts.passphrase
-          ? { passphrase: opts.passphrase, keyId: opts['key-id'] || 'k1', padding: opts.padding || '4k' }
-          : null;
-        ui = await signer.uploadDir(nextId, uiDir, sOpts);
+    const report = { ok: false, prev_circle: target, next_circle: '', stages: {} };
+    let nextId = opts.next || '';
+
+    // Stage 1: spawn successor (parent stays unarchived until final seal_next!)
+    if (!nextId) {
+      const wasmPath = opts.wasm || path.join(ROOT, 'dist', 'forum.wasm');
+      const codeB64 = fs.readFileSync(wasmPath).toString('base64');
+      const sp = await signer.circleCall(target, 'spawn_next', [codeB64], ou);
+      report.stages.spawn = sp;
+      if (!sp.ok || !CIRCLE_RE.test(sp.receipt_return || '')) {
+        print(report);
+        process.exit(1);
+      }
+      nextId = sp.receipt_return;
+    }
+    if (!CIRCLE_RE.test(nextId)) throw new Error(`invalid successor circle id: ${nextId}`);
+    report.next_circle = nextId;
+
+    // Stage 2: initialize successor (idempotent if resuming via --next) & verify owner/prev_circle
+    let childMeta = await rpc.viewJson(nextId, 'get_meta', [], signer).catch(() => null);
+    if (!childMeta || !childMeta.initialized) {
+      const init = await signer.circleCall(nextId, 'init', [
+        meta.title,
+        meta.description,
+        (meta.categories || ['General']).join('\n'),
+        target,
+        Number(meta.shard_index || 1) + 1,
+        Number(meta.privacy_mode || 0),
+        meta.gated ? 1 : 0,
+        meta.salt || ''
+      ], ou);
+      report.stages.init = init;
+      if (!init.ok) { print(report); process.exit(1); }
+      childMeta = await rpc.viewJson(nextId, 'get_meta', [], signer);
+    } else {
+      report.stages.init = { ok: true, skipped: 'already_initialized' };
+    }
+    if (!childMeta?.initialized || childMeta.owner !== signer.address || childMeta.prev_circle !== target) {
+      report.stages.verify_init = { ok: false, owner: childMeta?.owner, prev_circle: childMeta?.prev_circle };
+      print(report);
+      process.exit(1);
+    }
+
+    // Stage 3: restore full anti-spam policy and verify read-back
+    const pFlags = (meta.media_enabled === false ? 1 : 0) | (meta.reg_paused ? 2 : 0) | (meta.read_only ? 4 : 0);
+    const polRes = await signer.circleCall(nextId, 'set_policy', [
+      Number(meta.reg_cooldown || 0),
+      Number(meta.post_cooldown || 0),
+      Number(meta.min_rep_topic || 0),
+      Number(meta.min_rep_media || 0),
+      Number(meta.min_rep_vote || 0),
+      pFlags,
+      Number(meta.max_media_kb || 60)
+    ], ou);
+    report.stages.policy = polRes;
+    if (!polRes.ok) { print(report); process.exit(1); }
+    const polCheck = await rpc.viewJson(nextId, 'get_meta', [], signer);
+    if (
+      polCheck.reg_cooldown !== meta.reg_cooldown ||
+      polCheck.post_cooldown !== meta.post_cooldown ||
+      polCheck.min_rep_topic !== meta.min_rep_topic ||
+      polCheck.min_rep_media !== meta.min_rep_media ||
+      polCheck.min_rep_vote !== meta.min_rep_vote ||
+      polCheck.media_enabled !== meta.media_enabled ||
+      polCheck.reg_paused !== meta.reg_paused ||
+      polCheck.read_only !== meta.read_only ||
+      polCheck.max_media_kb !== meta.max_media_kb
+    ) {
+      report.stages.verify_policy = { ok: false, expected: meta, actual: polCheck };
+      print(report);
+      process.exit(1);
+    }
+
+    // Stage 4: migrate all users (roles, bans, allowlist, rep, posts, profiles, handles, vaults)
+    const migrated = [];
+    const totalUsers = Number(meta.indexed_users || meta.user_count || 0);
+    const pages = Math.max(1, Math.ceil(totalUsers / 50));
+    for (let page = 1; page <= pages; page++) {
+      const pageData = await rpc.viewJson(target, 'get_users', [page, 50], signer);
+      for (const u of (pageData.users || [])) {
+        if (!CIRCLE_RE.test(u.addr || '')) continue;
+        const existingChild = await rpc.viewJson(nextId, 'get_user', [u.addr], signer).catch(() => null);
+        if (existingChild && existingChild.exists && u.addr !== signer.address) {
+          migrated.push({ addr: u.addr, skipped: true });
+          continue;
+        }
+        const allowed = meta.gated ? Boolean(await rpc.viewJson(target, 'get_member', [u.addr], signer).catch(() => false)) : false;
+        const acc = await rpc.viewJson(target, 'get_account', [u.addr], signer).catch(() => null);
+        const rf = (Number(u.role || 0) & 3) | (u.banned ? 4 : 0) | (allowed ? 8 : 0);
+        const handle = acc?.exists ? (acc.handle || '') : (u.handle || '');
+        const packed = acc?.exists && acc.vault ? `${acc.main_addr || ''}\n${acc.proof_tx || ''}\n${acc.vault}` : '';
+        const imp = await signer.circleCall(nextId, 'import_user', [
+          u.addr, rf, Number(u.rep || 0), Number(u.posts || 0),
+          u.name || '', u.bio || '', handle, packed
+        ], ou);
+        migrated.push({ addr: u.addr, ok: imp.ok, tx_hash: imp.tx_hash, error: imp.receipt_error || imp.tx_error });
+        if (!imp.ok) {
+          report.stages.migrate_users = { ok: false, migrated };
+          print(report);
+          process.exit(1);
+        }
       }
     }
-    print({ ok: init.ok, prev_circle: target, next_circle: nextId, spawn_tx: sp.tx_hash, init_tx: init.tx_hash, ui });
+    report.stages.migrate_users = { ok: true, count: migrated.length };
+
+    // Stage 5: upload onchain UI assets (skip plaintext UI for mode-1 E2E circles)
+    if (opts.ui !== 'none' && Number(meta.privacy_mode || 0) !== 1) {
+      const uiDir = opts.ui && opts.ui !== true ? opts.ui : path.join(ROOT, 'circle');
+      if (fs.existsSync(uiDir)) {
+        const sOpts = meta.privacy_mode === 2
+          ? (pass ? { passphrase: pass, keyId: opts['key-id'] || 'k1', padding: opts.padding || '4k' } : null)
+          : null;
+        if (meta.privacy_mode === 2 && !sOpts) {
+          report.stages.ui = { ok: false, error: 'passphrase required to upload sealed UI' };
+          print(report);
+          process.exit(1);
+        }
+        const ui = await signer.uploadDir(nextId, uiDir, sOpts);
+        report.stages.ui = ui;
+        if (!ui.ok) { print(report); process.exit(1); }
+      }
+    }
+
+    // Stage 6: seal and archive parent ONLY after child is 100% verified
+    const seal = await signer.circleCall(target, 'seal_next', [nextId], ou);
+    report.stages.seal = seal;
+    if (!seal.ok) { print(report); process.exit(1); }
+    const parentAfter = await rpc.viewJson(target, 'get_meta', [], signer);
+    if (!parentAfter.archived || parentAfter.next_circle !== nextId) {
+      report.stages.verify_seal = { ok: false, archived: parentAfter.archived, next_circle: parentAfter.next_circle };
+      print(report);
+      process.exit(1);
+    }
+    report.ok = true;
+    print(report);
   } else {
     throw new Error(`unknown command: ${cmd}`);
   }

@@ -1,4 +1,7 @@
 {
-  "version": "0.2.23",
-  "updated": "2026-12-27"
+  "version": "0.3.24",
+  "updated": "2026-12-27",
+  "commit": "6f56378",
+  "wasm_bytes": 30581,
+  "wasm_sha256": "255de8a429e07c81a9e5f45b41d7e90960e16ba8207ad4c668d25512375894fe"
 }
