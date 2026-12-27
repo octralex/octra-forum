@@ -11,7 +11,7 @@ OUT="$ROOT/dist/forum.wasm"
 mkdir -p "$ROOT/dist"
 
 if command -v wasm-opt >/dev/null 2>&1; then
-  wasm-opt -Oz --converge --enable-bulk-memory --enable-sign-ext --enable-mutable-globals --enable-nontrapping-float-to-int "$RAW" -o "$OUT"
+  wasm-opt -Oz --converge --low-memory-unused --enable-bulk-memory --enable-sign-ext --enable-mutable-globals --enable-nontrapping-float-to-int "$RAW" -o "$OUT"
 else
   cp "$RAW" "$OUT"
 fi

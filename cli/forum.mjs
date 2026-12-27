@@ -496,7 +496,7 @@ async function main() {
 reads:
   meta | shards | feed [--cat N] [--page N] [--limit N] [--passphrase "..."]
   thread <tid> [--offset N] [--limit N] [--passphrase "..."]
-  user <addr> | delegate <addr> | is-member <addr> | flags | mod-log | watch [--interval MS]
+  user <addr> | account <handle_or_addr> | delegate <addr> | is-member <addr> | flags | mod-log | watch [--interval MS]
   read-sealed <remote_path> --wallet <json> --passphrase "..."
 
 writes (requires --wallet <json> [--account <name>]):
@@ -625,6 +625,10 @@ global flags:
   }
   if (cmd === 'user') {
     print(await rpc.viewJson(target, 'get_user', [pos[1]], readSigner));
+    return;
+  }
+  if (cmd === 'account') {
+    print(await rpc.viewJson(target, 'get_account', [pos[1]], readSigner));
     return;
   }
   if (cmd === 'delegate') {

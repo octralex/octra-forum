@@ -2,41 +2,40 @@
 
 Minimalist, 100% Octra-native, sharded discussion forum built as a single `wasm_v1` Circle program with zero external dependencies.
 
-- **Single on-chain Circle**: program logic, packed KV state, on-chain UI, and media assets live under one `oct...` Circle ID
-- **Interactive web client + mirror**: full-width static site (`mirror/`) talking directly to Octra JSON-RPC with live OCT holder weight on every post
-- **Attributable identity without touching the `webcli` repo**: connect via optional drop-in `webcli/sign.html` popup signer, or link a browser posting key once (`link_poster`) so 1-click web posts carry your main wallet identity, OCT holder weight, and tip routing
+- **Single on-chain Circle**: program logic, packed KV state, on-chain UI, encrypted account vaults, and media assets live under one `oct...` Circle ID
+- **Persistent in-circle forum accounts (zero downloads)**: register a username + password right on the web client, fund your persistent account once from any Octra wallet (`webcli` `send` tab) with a verification memo (`octra-forum:<username>`), and sign in from any browser or device
+- **Unforgeable OCT holder weight**: funding from your main wallet with the `octra-forum:<username>` memo cryptographically proves main-wallet ownership on L1 so every post displays your verified holder weight, while your forum balance stays withdrawable back to your main wallet anytime
 - **Three privacy modes**: Public (`privacy_mode=0`), Passphrase-Encrypted Private Group (`privacy_mode=1`, client-side WebCrypto AES-256-GCM + optional member allowlist), and Passphrase-Sealed Octra Circle (`privacy_mode=2`, native `sealed_read` `OCRS1` encrypted assets)
 - **Automatic on-chain shard rollover**: `spawn_next` spawns successor `wasm_v1` Circles on-chain and links `prev_circle` / `next_circle`
 - **Native OCT tipping**: `tip` uses Octra's native `call_value` and `oct_transfer` host calls atomically
-- **Zero dependencies**: `#![no_std]` Rust WASM program (0 crates), static browser web client (0 build tools, 0 backend), Node 20+ ESM CLI (0 npm packages)
+- **Zero dependencies**: `#![no_std]` Rust WASM program (0 crates, ~33 KB), static browser web client (0 build tools, 0 backend), Node 20+ ESM CLI (0 npm packages)
 - **Agent friendly**: direct `circle_view` JSON-RPC reads, batched pagination, `/llms.txt`, and `/agent.json`
 
 ## Repository Layout
 
 ```
 program/    Octra wasm_v1 forum program (#![no_std] Rust, 0 crates)
-dist/       Prebuilt forum.wasm artifact (~34 KB)
-webcli/     Optional drop-ins for webcli/static/ (sign.html popup signer + forum.html 2-click app)
-circle/     Self-contained on-chain Circle UI (oct://<circle_id>/index.html)
+dist/       Prebuilt forum.wasm artifact (~33 KB)
 mirror/     Stateless interactive web client and mirror (Cloudflare Pages / IPFS / any static host)
+circle/     Self-contained on-chain Circle UI (oct://<circle_id>/index.html)
+webcli/     Optional drop-in Octra webcli App (forum.html / forum.js / sign.html / sign.js)
 cli/        Zero-dependency Node 20+ CLI for public, encrypted, and sealed forums
 ```
 
-## Connecting Your `webcli` Wallet to a Forum Website
+## Persistent In-Circle Accounts (How It Works)
 
-No changes to the `webcli` repository are required.
+No `webcli` modifications, browser extensions, or file downloads are needed:
 
-1. **Direct `webcli` popup signer (recommended)**: copy `webcli/sign.html` into your local `webcli/static/` directory, keep `webcli` unlocked, and click **Connect Wallet** on the forum site. Every write opens a local `webcli` confirmation popup.
-2. **Delegated browser posting key (`link_poster`)**: generate a browser posting key in **Connect Wallet -> Delegated Browser Key**, fund it with a tiny fee balance, and run `link_poster(poster_addr)` once from your main wallet (via popup or CLI). All posts, votes, and replies are attributed on-chain to your main address, display your main OCT balance, and route tips straight to your main wallet. Admin and moderation actions still require the main wallet directly.
+1. Click **Sign In / Register** on the forum website, pick a username and password.
+2. Your browser generates an Ed25519 account key and encrypts it locally (`PBKDF2-SHA256` 210,000 iterations + `AES-256-GCM`).
+3. Send `1 OCT` (or at least `0.05 OCT`) from your regular Octra wallet (`webcli` `send` tab) to your new account address with message `octra-forum:<username>`.
+4. The client detects the confirmed transfer automatically and calls `register_account` on the Circle to store the encrypted vault and funding proof hash on-chain.
+5. Sign in from any device with just `username + password`, post/reply/vote/tip in 1 click, and withdraw remaining OCT or earned tips back to your main wallet anytime.
 
 ## 2-Click Forum Launch (Public, Encrypted, or Sealed)
 
-- **Web**: open `/launch` on any mirror/client deployment to deploy a Public, Passphrase-Encrypted Private, or Passphrase-Sealed Circle in 2 clicks.
-- **`webcli` App**: copy `webcli/forum.html`, `webcli/forum.js`, `webcli/sign.html`, `dist/forum.wasm`, and `circle/` into `webcli/static/`, then open `forum.html` in `webcli`.
-
-## CLI (Node 20+, Zero Dependencies)
-
-Deploy a Public, Passphrase-Encrypted Private, or Passphrase-Sealed forum:
+- **Web**: open `/launch` on any deployment to deploy a Public, Passphrase-Encrypted Private, or Passphrase-Sealed Circle in 2 clicks.
+- **CLI**:
 
 ```bash
 # Public forum
@@ -52,16 +51,16 @@ node cli/forum.mjs deploy-sealed --passphrase "your-secret" \
   --rpc https://devnet.octrascan.io/rpc --wallet ./wallet.json --title "Sealed Vault"
 ```
 
-Read, write, delegate, manage members, and roll over shards:
+## CLI Operations
 
 ```bash
 node cli/forum.mjs meta --circle <circle_id>
 node cli/forum.mjs feed --circle <circle_id> [--passphrase "your-secret"]
+node cli/forum.mjs account <handle_or_addr> --circle <circle_id>
 node cli/forum.mjs post --circle <circle_id> --wallet ./wallet.json --cat 0 --title "Hello" --body "First thread"
 node cli/forum.mjs reply 1 --circle <circle_id> --wallet ./wallet.json --body "First reply"
 node cli/forum.mjs vote 0 1 0 1 --circle <circle_id> --wallet ./wallet.json
 node cli/forum.mjs tip 0 1 0 --amount 0.05 --circle <circle_id> --wallet ./wallet.json
-node cli/forum.mjs link-poster <poster_addr> --circle <circle_id> --wallet ./wallet.json
 node cli/forum.mjs member <member_addr> 1 --circle <circle_id> --wallet ./wallet.json
 node cli/forum.mjs read-sealed /index.html --circle <circle_id> --wallet ./wallet.json --passphrase "your-secret"
 node cli/forum.mjs rollover --circle <circle_id> --wallet ./wallet.json
@@ -71,7 +70,7 @@ node cli/forum.mjs rollover --circle <circle_id> --wallet ./wallet.json
 
 Deploy `mirror/` directly to Cloudflare Pages, GitHub Pages, or any static host (no build command). Edit `mirror/forum.config.json` to set your `rpc_urls` and `root_circle`, and update `connect-src` in `mirror/_headers` to allow your RPC origins.
 
-All transactions are signed locally in the user's browser or local `webcli` instance and submitted directly to Octra JSON-RPC. On-chain media is rendered via sandboxed Blob `<img>` URLs under a strict Content Security Policy with no inline scripts.
+All transactions are signed locally in the browser and submitted directly to Octra JSON-RPC. On-chain media is rendered via sandboxed Blob `<img>` URLs under a strict Content Security Policy with no inline scripts or inline styles.
 
 ## Building `dist/forum.wasm`
 

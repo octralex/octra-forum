@@ -23,8 +23,10 @@ const MANIFEST: &[u8] = concat!(
     r#"{"name":"get_mod_log","view":true},"#,
     r#"{"name":"get_delegate","view":true},"#,
     r#"{"name":"get_member","view":true},"#,
+    r#"{"name":"get_account","view":true},"#,
     r#"{"name":"init","view":false},"#,
     r#"{"name":"set_profile","view":false},"#,
+    r#"{"name":"register_account","view":false},"#,
     r#"{"name":"link_poster","view":false},"#,
     r#"{"name":"unlink_poster","view":false},"#,
     r#"{"name":"create_thread","view":false},"#,
@@ -140,21 +142,10 @@ struct Buf {
 }
 
 impl Buf {
-    fn new() -> Self {
-        Self { ptr: ptr::null_mut(), len: 0, cap: 0 }
-    }
-
     #[inline(never)]
     fn with_cap(cap: usize) -> Self {
         let p = bump_alloc(cap);
         Self { ptr: p, len: 0, cap }
-    }
-
-    #[inline(never)]
-    fn from_slice(s: &[u8]) -> Self {
-        let mut b = Self::with_cap(s.len().max(1));
-        b.ext(s);
-        b
     }
 
     #[inline(never)]
@@ -264,50 +255,46 @@ impl Buf {
 struct BinR<'a> {
     b: &'a [u8],
     i: usize,
+    ok: bool,
 }
 
 impl<'a> BinR<'a> {
-    fn new(b: &'a [u8]) -> Self { Self { b, i: 0 } }
+    fn new(b: &'a [u8]) -> Self { Self { b, i: 0, ok: true } }
     #[inline(never)]
-    fn u8(&mut self) -> Option<u8> {
-        if self.i >= self.b.len() { return None; }
-        let v = self.b[self.i];
-        self.i += 1;
-        Some(v)
-    }
-    #[inline(never)]
-    fn u16(&mut self) -> Option<u16> {
-        if self.i + 2 > self.b.len() { return None; }
-        let v = u16::from_le_bytes([self.b[self.i], self.b[self.i + 1]]);
-        self.i += 2;
-        Some(v)
-    }
-    #[inline(never)]
-    fn u32(&mut self) -> Option<u32> {
-        if self.i + 4 > self.b.len() { return None; }
-        let v = u32::from_le_bytes([self.b[self.i], self.b[self.i + 1], self.b[self.i + 2], self.b[self.i + 3]]);
-        self.i += 4;
-        Some(v)
-    }
-    fn i32(&mut self) -> Option<i32> {
-        self.u32().map(|v| v as i32)
-    }
-    #[inline(never)]
-    fn u64(&mut self) -> Option<u64> {
-        if self.i + 8 > self.b.len() { return None; }
-        let mut a = [0u8; 8];
-        a.copy_from_slice(&self.b[self.i..self.i + 8]);
-        self.i += 8;
-        Some(u64::from_le_bytes(a))
-    }
-    #[inline(never)]
-    fn bstr(&mut self) -> Option<&'a [u8]> {
-        let n = self.u16()? as usize;
-        if self.i + n > self.b.len() { return None; }
+    fn take(&mut self, n: usize) -> &'a [u8] {
+        if !self.ok || self.i + n > self.b.len() { self.ok = false; return &[]; }
         let s = &self.b[self.i..self.i + n];
         self.i += n;
-        Some(s)
+        s
     }
+    #[inline(never)]
+    fn u8(&mut self) -> u8 { let s = self.take(1); if s.is_empty() { 0 } else { s[0] } }
+    #[inline(never)]
+    fn u16(&mut self) -> u16 { let s = self.take(2); if s.len() < 2 { 0 } else { u16::from_le_bytes([s[0], s[1]]) } }
+    #[inline(never)]
+    fn u32(&mut self) -> u32 { let s = self.take(4); if s.len() < 4 { 0 } else { u32::from_le_bytes([s[0], s[1], s[2], s[3]]) } }
+    fn i32(&mut self) -> i32 { self.u32() as i32 }
+    #[inline(never)]
+    fn u64(&mut self) -> u64 {
+        let s = self.take(8);
+        if s.len() < 8 { return 0; }
+        let mut a = [0u8; 8];
+        a.copy_from_slice(s);
+        u64::from_le_bytes(a)
+    }
+    #[inline(never)]
+    fn bstr(&mut self) -> &'a [u8] {
+        let n = self.u16() as usize;
+        self.take(n)
+    }
+}
+
+#[inline(never)]
+fn find_method(list: &[&[u8]], m: &[u8]) -> Option<usize> {
+    for (i, &name) in list.iter().enumerate() {
+        if name == m { return Some(i); }
+    }
+    None
 }
 
 #[derive(Copy, Clone)]
@@ -490,13 +477,8 @@ fn parse_i64(s: &[u8]) -> Option<i64> {
 }
 
 fn parse_u64(s: &[u8]) -> Option<u64> {
-    if s.is_empty() { return None; }
-    let mut acc: u64 = 0;
-    for &b in s {
-        if !b.is_ascii_digit() { return None; }
-        acc = acc.checked_mul(10)?.checked_add((b - b'0') as u64)?;
-    }
-    Some(acc)
+    let v = parse_i64(s)?;
+    if v < 0 { None } else { Some(v as u64) }
 }
 
 #[inline(never)]
@@ -527,16 +509,9 @@ fn param_u32(req: &Request, idx: usize) -> Result<u32, i32> {
     if v < 0 || v > u32::MAX as i64 { Err(12) } else { Ok(v as u32) }
 }
 
-#[inline(never)]
 fn param_opt_u32(req: &Request, idx: usize, def: u32) -> u32 {
-    if idx >= req.pcnt { return def; }
-    let p = req.params[idx];
-    if p.tag == 3 || p.tag == 4 {
-        if let Some(v) = parse_i64(p.data) {
-            if v >= 0 && v <= u32::MAX as i64 { return v as u32; }
-        }
-    }
-    def
+    let v = param_opt_i64(req, idx, def as i64);
+    if v >= 0 && v <= u32::MAX as i64 { v as u32 } else { def }
 }
 
 fn param_opt_i64(req: &Request, idx: usize, def: i64) -> i64 {
@@ -582,34 +557,18 @@ fn is_valid_media(s: &[u8]) -> bool {
 }
 
 #[inline(never)]
-fn key_num(prefix: u8, n: u32) -> Buf {
-    let mut b = Buf::with_cap(16);
-    b.push(prefix);
-    b.dec_u64(n as u64);
-    b
-}
-
-#[inline(never)]
-fn key_pair(prefix: u8, a: u32, b: u32) -> Buf {
-    let mut k = Buf::with_cap(24);
-    k.push(prefix);
-    k.dec_u64(a as u64);
-    k.push(b':');
-    k.dec_u64(b as u64);
-    k
-}
-
-#[inline(never)]
-fn key_vote(tt: u8, tid: u32, seq: u32) -> Buf {
+fn key_ids(p: u8, ids: &[u32]) -> Buf {
     let mut k = Buf::with_cap(28);
-    k.push(b'v');
-    k.dec_u64(tt as u64);
-    k.push(b':');
-    k.dec_u64(tid as u64);
-    k.push(b':');
-    k.dec_u64(seq as u64);
+    k.push(p);
+    for (i, &v) in ids.iter().enumerate() {
+        if i > 0 { k.push(b':'); }
+        k.dec_u64(v as u64);
+    }
     k
 }
+fn key_num(prefix: u8, n: u32) -> Buf { key_ids(prefix, &[n]) }
+fn key_pair(prefix: u8, a: u32, b: u32) -> Buf { key_ids(prefix, &[a, b]) }
+fn key_vote(tt: u8, tid: u32, seq: u32) -> Buf { key_ids(b'v', &[tt as u32, tid, seq]) }
 
 #[inline(never)]
 fn key_pref(p: u8, addr: &[u8]) -> Buf {
@@ -634,9 +593,18 @@ fn bucket_start(key: &[u8], extra: usize) -> Buf {
     w
 }
 
+fn dup(s: &[u8]) -> &'static [u8] {
+    if s.is_empty() { return &[]; }
+    let p = bump_alloc(s.len());
+    unsafe {
+        ptr::copy_nonoverlapping(s.as_ptr(), p, s.len());
+        slice::from_raw_parts(p, s.len())
+    }
+}
+
 fn target_author(tt: u32, tid: u32, seq: u32) -> Result<&'static [u8], i32> {
     if tt == 0 {
-        Ok(Thread::load(tid).ok_or(161)?.author.as_slice_static())
+        Ok(Thread::load(tid).ok_or(161)?.author)
     } else if tt == 1 {
         if seq == 0 { return Err(162); }
         let mut items = [empty_reply(); 16];
@@ -659,7 +627,7 @@ fn resolve_actor(caller: &'static [u8]) -> &'static [u8] {
 }
 
 fn is_member_allowed(meta: &Meta, actor: &[u8], role: u8) -> bool {
-    if !meta.gated || role >= 1 || actor == meta.owner.as_slice() { return true; }
+    if !meta.gated || role >= 1 || actor == meta.owner { return true; }
     let k = key_pref(b'a', actor);
     matches!(kv_get(k.as_slice()), Some(v) if !v.is_empty() && v[0] != 0)
 }
@@ -675,15 +643,15 @@ struct Meta {
     user_count: u32,
     kv_entries: u32,
     kv_bytes: u64,
-    owner: Buf,
-    title: Buf,
-    desc: Buf,
-    cats: Buf,
-    prev: Buf,
-    next: Buf,
+    owner: &'static [u8],
+    title: &'static [u8],
+    desc: &'static [u8],
+    cats: &'static [u8],
+    prev: &'static [u8],
+    next: &'static [u8],
     privacy_mode: u8,
     gated: bool,
-    salt: Buf,
+    salt: &'static [u8],
 }
 
 impl Meta {
@@ -692,45 +660,45 @@ impl Meta {
             initialized: false, archived: false, shard_index: 1,
             thread_count: 0, post_count: 0, flag_count: 0, mod_count: 0,
             user_count: 0, kv_entries: 0, kv_bytes: 0,
-            owner: Buf::new(), title: Buf::new(), desc: Buf::new(),
-            cats: Buf::from_slice(b"General"), prev: Buf::new(), next: Buf::new(),
-            privacy_mode: 0, gated: false, salt: Buf::new(),
+            owner: &[], title: &[], desc: &[],
+            cats: b"General", prev: &[], next: &[],
+            privacy_mode: 0, gated: false, salt: &[],
         }
     }
 
+    #[inline(never)]
     fn load() -> Self {
         let Some(raw) = kv_get(b"m") else { return Self::empty(); };
         let mut r = BinR::new(raw);
-        let Some(init) = r.u8() else { return Self::empty(); };
-        let Some(arch) = r.u8() else { return Self::empty(); };
-        let Some(shard_index) = r.u32() else { return Self::empty(); };
-        let Some(thread_count) = r.u32() else { return Self::empty(); };
-        let Some(post_count) = r.u32() else { return Self::empty(); };
-        let Some(flag_count) = r.u32() else { return Self::empty(); };
-        let Some(mod_count) = r.u32() else { return Self::empty(); };
-        let Some(user_count) = r.u32() else { return Self::empty(); };
-        let Some(kv_entries) = r.u32() else { return Self::empty(); };
-        let Some(kv_bytes) = r.u64() else { return Self::empty(); };
-        let Some(owner) = r.bstr() else { return Self::empty(); };
-        let Some(title) = r.bstr() else { return Self::empty(); };
-        let Some(desc) = r.bstr() else { return Self::empty(); };
-        let Some(cats) = r.bstr() else { return Self::empty(); };
-        let Some(prev) = r.bstr() else { return Self::empty(); };
-        let Some(next) = r.bstr() else { return Self::empty(); };
-        let privacy_mode = r.u8().unwrap_or(0);
-        let gated = r.u8().unwrap_or(0) != 0;
-        let salt = r.bstr().map(Buf::from_slice).unwrap_or_else(Buf::new);
+        let init = r.u8();
+        let arch = r.u8();
+        let shard_index = r.u32();
+        let thread_count = r.u32();
+        let post_count = r.u32();
+        let flag_count = r.u32();
+        let mod_count = r.u32();
+        let user_count = r.u32();
+        let kv_entries = r.u32();
+        let kv_bytes = r.u64();
+        let owner = r.bstr();
+        let title = r.bstr();
+        let desc = r.bstr();
+        let cats = r.bstr();
+        let prev = r.bstr();
+        let next = r.bstr();
+        if !r.ok { return Self::empty(); }
+        let privacy_mode = r.u8();
+        let gated = r.u8() != 0;
+        let salt = r.bstr();
         Self {
             initialized: init != 0, archived: arch != 0, shard_index,
             thread_count, post_count, flag_count, mod_count, user_count,
-            kv_entries, kv_bytes,
-            owner: Buf::from_slice(owner), title: Buf::from_slice(title),
-            desc: Buf::from_slice(desc), cats: Buf::from_slice(cats),
-            prev: Buf::from_slice(prev), next: Buf::from_slice(next),
+            kv_entries, kv_bytes, owner, title, desc, cats, prev, next,
             privacy_mode, gated, salt,
         }
     }
 
+    #[inline(never)]
     fn save(&self) -> Result<(), i32> {
         let mut w = Buf::with_cap(288);
         w.u8(if self.initialized { 1 } else { 0 });
@@ -743,21 +711,21 @@ impl Meta {
         w.u32(self.user_count);
         w.u32(self.kv_entries);
         w.u64(self.kv_bytes);
-        w.bstr(self.owner.as_slice());
-        w.bstr(self.title.as_slice());
-        w.bstr(self.desc.as_slice());
-        w.bstr(self.cats.as_slice());
-        w.bstr(self.prev.as_slice());
-        w.bstr(self.next.as_slice());
+        w.bstr(self.owner);
+        w.bstr(self.title);
+        w.bstr(self.desc);
+        w.bstr(self.cats);
+        w.bstr(self.prev);
+        w.bstr(self.next);
         w.u8(self.privacy_mode);
         w.u8(if self.gated { 1 } else { 0 });
-        w.bstr(self.salt.as_slice());
+        w.bstr(self.salt);
         kv_put(b"m", w.as_slice())
     }
 
     fn cat_count(&self) -> u32 {
         let mut cnt = 0u32;
-        for part in self.cats.as_slice().split(|&b| b == b'\n') {
+        for part in self.cats.split(|&b| b == b'\n') {
             if !part.is_empty() { cnt += 1; }
         }
         cnt
@@ -773,10 +741,10 @@ struct Thread {
     score: i32,
     tips: u64,
     replies: u32,
-    author: Buf,
-    title: Buf,
-    body: Buf,
-    media: Buf,
+    author: &'static [u8],
+    title: &'static [u8],
+    body: &'static [u8],
+    media: &'static [u8],
 }
 
 impl Thread {
@@ -785,21 +753,20 @@ impl Thread {
         let k = key_num(b't', tid);
         let raw = kv_get(k.as_slice())?;
         let mut r = BinR::new(raw);
-        Some(Self {
-            tid: r.u32()?, cat: r.u16()?, created: r.u64()?, edited: r.u64()?,
-            flags: r.u8()?, score: r.i32()?, tips: r.u64()?, replies: r.u32()?,
-            author: Buf::from_slice(r.bstr()?), title: Buf::from_slice(r.bstr()?),
-            body: Buf::from_slice(r.bstr()?), media: Buf::from_slice(r.bstr()?),
-        })
+        let th = Self {
+            tid: r.u32(), cat: r.u16(), created: r.u64(), edited: r.u64(),
+            flags: r.u8(), score: r.i32(), tips: r.u64(), replies: r.u32(),
+            author: r.bstr(), title: r.bstr(), body: r.bstr(), media: r.bstr(),
+        };
+        if r.ok { Some(th) } else { None }
     }
 
     #[inline(never)]
     fn save(&self, meta: &mut Meta) -> Result<(), i32> {
-        let mut w = Buf::with_cap(128 + self.title.len + self.body.len);
+        let mut w = Buf::with_cap(128 + self.title.len() + self.body.len());
         w.u32(self.tid); w.u16(self.cat); w.u64(self.created); w.u64(self.edited);
         w.u8(self.flags); w.i32(self.score); w.u64(self.tips); w.u32(self.replies);
-        w.bstr(self.author.as_slice()); w.bstr(self.title.as_slice());
-        w.bstr(self.body.as_slice()); w.bstr(self.media.as_slice());
+        w.bstr(self.author); w.bstr(self.title); w.bstr(self.body); w.bstr(self.media);
         let k = key_num(b't', self.tid);
         kv_put_tracked(meta, k.as_slice(), w.as_slice())
     }
@@ -828,21 +795,17 @@ fn load_replies_bucket(tid: u32, bucket: u32, out: &mut [Reply<'static>; 16]) ->
     let k = key_pair(b'p', tid, bucket);
     let Some(raw) = kv_get(k.as_slice()) else { return 0; };
     let mut r = BinR::new(raw);
-    let Some(cnt) = r.u16() else { return 0; };
-    let n = (cnt as usize).min(16);
+    let n = (r.u16() as usize).min(16);
+    if !r.ok { return 0; }
     let mut got = 0;
     for i in 0..n {
-        let Some(seq) = r.u32() else { break; };
-        let Some(parent) = r.u32() else { break; };
-        let Some(created) = r.u64() else { break; };
-        let Some(edited) = r.u64() else { break; };
-        let Some(hid) = r.u8() else { break; };
-        let Some(score) = r.i32() else { break; };
-        let Some(tips) = r.u64() else { break; };
-        let Some(author) = r.bstr() else { break; };
-        let Some(body) = r.bstr() else { break; };
-        let Some(media) = r.bstr() else { break; };
-        out[i] = Reply { seq, parent, created, edited, hidden: hid != 0, score, tips, author, body, media };
+        let item = Reply {
+            seq: r.u32(), parent: r.u32(), created: r.u64(), edited: r.u64(),
+            hidden: r.u8() != 0, score: r.i32(), tips: r.u64(),
+            author: r.bstr(), body: r.bstr(), media: r.bstr(),
+        };
+        if !r.ok { break; }
+        out[i] = item;
         got += 1;
     }
     got
@@ -874,15 +837,15 @@ struct User {
     posts: u32,
     tips_in: u64,
     tips_out: u64,
-    name: Buf,
-    bio: Buf,
+    name: &'static [u8],
+    bio: &'static [u8],
 }
 
 impl User {
     fn empty() -> Self {
         Self {
             exists: false, role: 0, banned: false, joined: 0, rep: 0,
-            posts: 0, tips_in: 0, tips_out: 0, name: Buf::new(), bio: Buf::new(),
+            posts: 0, tips_in: 0, tips_out: 0, name: &[], bio: &[],
         }
     }
 
@@ -891,19 +854,12 @@ impl User {
         let k = key_pref(b'u', addr);
         let Some(raw) = kv_get(k.as_slice()) else { return Self::empty(); };
         let mut r = BinR::new(raw);
-        let Some(role) = r.u8() else { return Self::empty(); };
-        let Some(banned) = r.u8() else { return Self::empty(); };
-        let Some(joined) = r.u64() else { return Self::empty(); };
-        let Some(rep) = r.i32() else { return Self::empty(); };
-        let Some(posts) = r.u32() else { return Self::empty(); };
-        let Some(tips_in) = r.u64() else { return Self::empty(); };
-        let Some(tips_out) = r.u64() else { return Self::empty(); };
-        let Some(name) = r.bstr() else { return Self::empty(); };
-        let Some(bio) = r.bstr() else { return Self::empty(); };
-        Self {
-            exists: true, role, banned: banned != 0, joined, rep, posts,
-            tips_in, tips_out, name: Buf::from_slice(name), bio: Buf::from_slice(bio),
-        }
+        let u = Self {
+            exists: true, role: r.u8(), banned: r.u8() != 0, joined: r.u64(),
+            rep: r.i32(), posts: r.u32(), tips_in: r.u64(), tips_out: r.u64(),
+            name: r.bstr(), bio: r.bstr(),
+        };
+        if r.ok { u } else { Self::empty() }
     }
 
     #[inline(never)]
@@ -913,11 +869,11 @@ impl User {
             self.joined = ep;
             meta.user_count = meta.user_count.saturating_add(1);
         }
-        let mut w = Buf::with_cap(64 + self.name.len + self.bio.len);
+        let mut w = Buf::with_cap(64 + self.name.len() + self.bio.len());
         w.u8(self.role); w.u8(if self.banned { 1 } else { 0 });
         w.u64(self.joined); w.i32(self.rep); w.u32(self.posts);
         w.u64(self.tips_in); w.u64(self.tips_out);
-        w.bstr(self.name.as_slice()); w.bstr(self.bio.as_slice());
+        w.bstr(self.name); w.bstr(self.bio);
         let k = key_pref(b'u', addr);
         kv_put_tracked(meta, k.as_slice(), w.as_slice())
     }
@@ -926,11 +882,14 @@ impl User {
 fn load_pins(out: &mut [u32; 16]) -> usize {
     let Some(raw) = kv_get(b"pins") else { return 0; };
     let mut r = BinR::new(raw);
-    let Some(cnt) = r.u16() else { return 0; };
-    let n = (cnt as usize).min(16);
+    let n = (r.u16() as usize).min(16);
+    if !r.ok { return 0; }
     let mut got = 0;
     for i in 0..n {
-        if let Some(tid) = r.u32() { out[i] = tid; got += 1; } else { break; }
+        let tid = r.u32();
+        if !r.ok { break; }
+        out[i] = tid;
+        got += 1;
     }
     got
 }
@@ -972,6 +931,19 @@ fn append_mod_log(meta: &mut Meta, ep: u64, action: &[u8], target: &[u8], actor:
     Ok(())
 }
 
+#[inline(never)]
+fn norm_handle(s: &[u8]) -> Option<Buf> {
+    if s.len() < 3 || s.len() > 32 { return None; }
+    let mut b = Buf::with_cap(s.len());
+    for &c in s {
+        let lo = if (b'A'..=b'Z').contains(&c) { c + 32 } else { c };
+        if !(lo.is_ascii_lowercase() || lo.is_ascii_digit() || lo == b'_' || lo == b'-') { return None; }
+        b.push(lo);
+    }
+    Some(b)
+}
+
+#[inline(never)]
 fn require_open(meta: &Meta, actor: &[u8]) -> Result<User, i32> {
     if !meta.initialized { return Err(100); }
     if meta.archived { return Err(101); }
@@ -979,6 +951,13 @@ fn require_open(meta: &Meta, actor: &[u8]) -> Result<User, i32> {
     let u = User::load(actor);
     if u.banned { return Err(103); }
     if !is_member_allowed(meta, actor, u.role) { return Err(104); }
+    Ok(u)
+}
+
+#[inline(never)]
+fn require_role(meta: &Meta, caller: &[u8], min_role: u8) -> Result<User, i32> {
+    let u = require_open(meta, caller)?;
+    if u.role < min_role { return Err(190); }
     Ok(u)
 }
 
@@ -993,14 +972,26 @@ fn run_entry(ptr: i32, len: i32, is_view: bool) -> i32 {
     }
 }
 
+const U_METHODS: &[&[u8]] = &[
+    b"init", b"register_account", b"link_poster", b"unlink_poster", b"set_profile",
+    b"create_thread", b"create_reply", b"edit_post", b"vote", b"tip", b"flag",
+    b"mod_action", b"set_role", b"set_ban", b"set_config", b"set_member", b"set_gate",
+    b"seal_next", b"spawn_next",
+];
+const Q_METHODS: &[&[u8]] = &[
+    b"get_meta", b"get_delegate", b"get_member", b"get_account", b"get_thread",
+    b"get_threads", b"get_replies", b"get_user", b"get_vote", b"get_flags", b"get_mod_log",
+];
+
+#[inline(never)]
 fn handle_update(req: &Request) -> Result<(), i32> {
     let ep = current_epoch();
     let caller = caller_addr();
     let actor = resolve_actor(caller);
     let mut meta = Meta::load();
 
-    match req.method {
-        b"init" => {
+    match find_method(U_METHODS, req.method).ok_or(99)? {
+        0 => {
             if meta.initialized || !is_valid_addr(caller) { return Err(110); }
             let title = trim_ws(param_bytes(req, 0)?);
             let desc = trim_ws(param_opt_bytes(req, 1));
@@ -1013,21 +1004,21 @@ fn handle_update(req: &Request) -> Result<(), i32> {
             if title.is_empty() || title.len() > 80 || desc.len() > 280 || shard_idx == 0 || pmode > 2 || salt.len() > 64 { return Err(111); }
             if !prev.is_empty() && !is_valid_addr(prev) { return Err(112); }
             let cats = if trim_ws(cats_raw).is_empty() {
-                Buf::from_slice(b"General\nDevelopment\nMeta")
+                b"General\nDevelopment\nMeta".as_slice()
             } else {
-                clean_cats(cats_raw)?
+                clean_cats(cats_raw)?.as_slice_static()
             };
             meta.initialized = true;
             meta.archived = false;
             meta.shard_index = shard_idx;
-            meta.owner = Buf::from_slice(caller);
-            meta.title = Buf::from_slice(title);
-            meta.desc = Buf::from_slice(desc);
+            meta.owner = caller;
+            meta.title = dup(title);
+            meta.desc = dup(desc);
             meta.cats = cats;
-            meta.prev = Buf::from_slice(prev);
+            meta.prev = dup(prev);
             meta.privacy_mode = pmode as u8;
             meta.gated = gated;
-            meta.salt = Buf::from_slice(salt);
+            meta.salt = dup(salt);
             let mut admin = User::load(caller);
             admin.role = 2;
             admin.save(&mut meta, caller, ep)?;
@@ -1037,7 +1028,46 @@ fn handle_update(req: &Request) -> Result<(), i32> {
             Ok(())
         }
 
-        b"link_poster" => {
+        1 => {
+            if caller != actor { return Err(114); }
+            let mut u = require_open(&meta, caller)?;
+            let handle = trim_ws(param_bytes(req, 0)?);
+            let vault = trim_ws(param_bytes(req, 1)?);
+            let main_addr = trim_ws(param_opt_bytes(req, 2));
+            let proof_tx = trim_ws(param_opt_bytes(req, 3));
+            let lh = norm_handle(handle).ok_or(118)?;
+            if vault.len() < 16 || vault.len() > 320 || proof_tx.len() > 96 { return Err(118); }
+            if !main_addr.is_empty() && !is_valid_addr(main_addr) { return Err(118); }
+            let hk = key_pref(b'h', lh.as_slice());
+            if let Some(owner) = kv_get(hk.as_slice()) {
+                if owner != caller { return Err(119); }
+            }
+            let kk = key_pref(b'k', caller);
+            if let Some(old_raw) = kv_get(kk.as_slice()) {
+                let mut r = BinR::new(old_raw);
+                let old_h = r.bstr();
+                if r.ok {
+                    if let Some(old_lh) = norm_handle(old_h) {
+                        if old_lh.as_slice() != lh.as_slice() {
+                            let old_hk = key_pref(b'h', old_lh.as_slice());
+                            kv_del(old_hk.as_slice());
+                        }
+                    }
+                }
+            }
+            let mut w = Buf::with_cap(64 + vault.len());
+            w.bstr(handle); w.bstr(main_addr); w.bstr(proof_tx); w.bstr(vault);
+            kv_put_tracked(&mut meta, kk.as_slice(), w.as_slice())?;
+            kv_put_tracked(&mut meta, hk.as_slice(), caller)?;
+            if u.name.is_empty() { u.name = dup(handle); }
+            u.save(&mut meta, caller, ep)?;
+            meta.save()?;
+            emit_event(b"AccountRegistered", handle);
+            write_bool(true);
+            Ok(())
+        }
+
+        2 => {
             if caller != actor { return Err(115); }
             let _u = require_open(&meta, caller)?;
             let poster = trim_ws(param_bytes(req, 0)?);
@@ -1061,7 +1091,7 @@ fn handle_update(req: &Request) -> Result<(), i32> {
             Ok(())
         }
 
-        b"unlink_poster" => {
+        3 => {
             if !meta.initialized || meta.archived || !is_valid_addr(caller) { return Err(117); }
             let rk = key_pref(b'r', caller);
             if let Some(p) = kv_get(rk.as_slice()) {
@@ -1085,13 +1115,13 @@ fn handle_update(req: &Request) -> Result<(), i32> {
             Ok(())
         }
 
-        b"set_profile" => {
+        4 => {
             let mut u = require_open(&meta, actor)?;
             let name = trim_ws(param_bytes(req, 0)?);
             let bio = trim_ws(param_opt_bytes(req, 1));
             if name.len() > 48 || bio.len() > 200 { return Err(120); }
-            u.name = Buf::from_slice(name);
-            u.bio = Buf::from_slice(bio);
+            u.name = dup(name);
+            u.bio = dup(bio);
             u.save(&mut meta, actor, ep)?;
             meta.save()?;
             emit_event(b"ProfileUpdated", actor);
@@ -1099,7 +1129,7 @@ fn handle_update(req: &Request) -> Result<(), i32> {
             Ok(())
         }
 
-        b"create_thread" => {
+        5 => {
             let mut u = require_open(&meta, actor)?;
             let cat = param_u32(req, 0)?;
             let title = trim_ws(param_bytes(req, 1)?);
@@ -1115,8 +1145,7 @@ fn handle_update(req: &Request) -> Result<(), i32> {
             let th = Thread {
                 tid, cat: cat as u16, created: ep, edited: 0, flags: 0,
                 score: 0, tips: 0, replies: 0,
-                author: Buf::from_slice(actor), title: Buf::from_slice(title),
-                body: Buf::from_slice(body), media: Buf::from_slice(media),
+                author: actor, title: dup(title), body: dup(body), media: dup(media),
             };
             th.save(&mut meta)?;
             u.posts = u.posts.saturating_add(1);
@@ -1129,7 +1158,7 @@ fn handle_update(req: &Request) -> Result<(), i32> {
             Ok(())
         }
 
-        b"create_reply" => {
+        6 => {
             let mut u = require_open(&meta, actor)?;
             let tid = param_u32(req, 0)?;
             let parent = param_u32(req, 1)?;
@@ -1161,7 +1190,7 @@ fn handle_update(req: &Request) -> Result<(), i32> {
             Ok(())
         }
 
-        b"edit_post" => {
+        7 => {
             let u = require_open(&meta, actor)?;
             let tt = param_u32(req, 0)?;
             let tid = param_u32(req, 1)?;
@@ -1173,14 +1202,14 @@ fn handle_update(req: &Request) -> Result<(), i32> {
             let is_mod = caller == actor && u.role >= 1;
             if tt == 0 {
                 let mut th = Thread::load(tid).ok_or(151)?;
-                if th.author.as_slice() != actor && !is_mod { return Err(152); }
+                if th.author != actor && !is_mod { return Err(152); }
                 if (th.locked() || th.hidden()) && !is_mod { return Err(153); }
                 let max_title = if meta.privacy_mode == 1 { 512 } else { 140 };
                 let max_body = if meta.privacy_mode == 1 { 6144 } else { 4096 };
                 if body.is_empty() || body.len() > max_body || (!title.is_empty() && title.len() > max_title) { return Err(154); }
-                if !title.is_empty() { th.title = Buf::from_slice(title); }
-                th.body = Buf::from_slice(body);
-                th.media = Buf::from_slice(media);
+                if !title.is_empty() { th.title = dup(title); }
+                th.body = dup(body);
+                th.media = dup(media);
                 th.edited = ep;
                 th.save(&mut meta)?;
             } else if tt == 1 {
@@ -1196,8 +1225,8 @@ fn handle_update(req: &Request) -> Result<(), i32> {
                     if items[i].seq == seq {
                         if items[i].author != actor && !is_mod { return Err(152); }
                         if items[i].hidden && !is_mod { return Err(153); }
-                        items[i].body = Buf::from_slice(body).as_slice_static();
-                        items[i].media = Buf::from_slice(media).as_slice_static();
+                        items[i].body = dup(body);
+                        items[i].media = dup(media);
                         items[i].edited = ep;
                         found = true;
                         break;
@@ -1214,133 +1243,11 @@ fn handle_update(req: &Request) -> Result<(), i32> {
             Ok(())
         }
 
-        b"vote" => {
-            let _u = require_open(&meta, actor)?;
-            let tt = param_u32(req, 0)?;
-            let tid = param_u32(req, 1)?;
-            let seq = param_u32(req, 2)?;
-            let delta = param_i64(req, 3)?;
-            if delta != -1 && delta != 0 && delta != 1 { return Err(160); }
-            let new_val = delta as i8;
-            let author = target_author(tt, tid, seq)?;
-            let ttype = tt as u8;
-            if author == actor { return Err(165); }
+        8 => do_vote(req, &mut meta, actor, ep),
 
-            let vseq = if ttype == 0 { 0 } else { seq };
-            let vk = key_vote(ttype, tid, vseq);
-            let mut prev: i8 = 0;
-            let mut out = Buf::with_cap(128);
-            let mut new_cnt: u16 = 0;
-            let mut updated = false;
-            out.u16(0);
-            if let Some(raw) = kv_get(vk.as_slice()) {
-                let mut r = BinR::new(raw);
-                let cnt = r.u16().unwrap_or(0) as usize;
-                for _ in 0..cnt {
-                    let Some(a) = r.bstr() else { break; };
-                    let Some(v) = r.u8() else { break; };
-                    if a == actor {
-                        prev = v as i8;
-                        updated = true;
-                        if new_val != 0 {
-                            out.bstr(a);
-                            out.u8(new_val as u8);
-                            new_cnt += 1;
-                        }
-                    } else {
-                        out.bstr(a);
-                        out.u8(v);
-                        new_cnt += 1;
-                    }
-                }
-            }
-            if !updated && new_val != 0 {
-                if (new_cnt as usize) >= MAX_VOTERS { return Err(166); }
-                out.bstr(actor);
-                out.u8(new_val as u8);
-                new_cnt += 1;
-            }
-            let diff = (new_val as i32) - (prev as i32);
-            if diff != 0 {
-                let cb = new_cnt.to_le_bytes();
-                unsafe { *out.ptr = cb[0]; *out.ptr.add(1) = cb[1]; }
-                kv_put_tracked(&mut meta, vk.as_slice(), out.as_slice())?;
-                if ttype == 0 {
-                    let mut th = Thread::load(tid).ok_or(161)?;
-                    th.score = th.score.saturating_add(diff);
-                    th.save(&mut meta)?;
-                } else {
-                    let bucket = (seq - 1) / REPLY_BUCKET;
-                    let mut items = [empty_reply(); 16];
-                    let cnt = load_replies_bucket(tid, bucket, &mut items);
-                    for i in 0..cnt {
-                        if items[i].seq == seq { items[i].score = items[i].score.saturating_add(diff); break; }
-                    }
-                    save_replies_bucket(&mut meta, tid, bucket, &items[..cnt])?;
-                }
-                let mut au = User::load(author);
-                au.rep = au.rep.saturating_add(diff);
-                au.save(&mut meta, author, ep)?;
-                meta.save()?;
-                emit_event(b"Voted", author);
-            }
-            write_i64(diff as i64);
-            Ok(())
-        }
+        9 => do_tip(req, &mut meta, actor, ep),
 
-        b"tip" => {
-            let mut sender = require_open(&meta, actor)?;
-            let tt = param_u32(req, 0)?;
-            let tid = param_u32(req, 1)?;
-            let seq = param_u32(req, 2)?;
-            let (vtag, vbody, vlen) = circle_invoke_small(b"call_value", &[])?;
-            if vtag != 3 { return Err(170); }
-            let amount = parse_u64(&vbody[..vlen]).ok_or(170)?;
-            if amount == 0 { return Err(171); }
-            let recipient: &'static [u8] = if tt == 0 {
-                let mut th = Thread::load(tid).ok_or(172)?;
-                if th.author.as_slice() == actor { return Err(173); }
-                th.tips = th.tips.saturating_add(amount);
-                let rec = th.author.as_slice_static();
-                th.save(&mut meta)?;
-                rec
-            } else if tt == 1 {
-                if seq == 0 { return Err(174); }
-                let bucket = (seq - 1) / REPLY_BUCKET;
-                let mut items = [empty_reply(); 16];
-                let cnt = load_replies_bucket(tid, bucket, &mut items);
-                let mut rec: Option<&'static [u8]> = None;
-                for i in 0..cnt {
-                    if items[i].seq == seq {
-                        if items[i].author == actor { return Err(173); }
-                        items[i].tips = items[i].tips.saturating_add(amount);
-                        rec = Some(items[i].author);
-                        break;
-                    }
-                }
-                let rec = rec.ok_or(175)?;
-                save_replies_bucket(&mut meta, tid, bucket, &items[..cnt])?;
-                rec
-            } else { return Err(176); };
-
-            let mut amt_s = Buf::with_cap(24);
-            amt_s.dec_u64(amount);
-            let (ttag, _, _) = circle_invoke_small(b"oct_transfer", &[(4, recipient), (3, amt_s.as_slice())])?;
-            if ttag != 2 { return Err(177); }
-            let mut rec_u = User::load(recipient);
-            rec_u.tips_in = rec_u.tips_in.saturating_add(amount);
-            rec_u.save(&mut meta, recipient, ep)?;
-            sender.tips_out = sender.tips_out.saturating_add(amount);
-            sender.save(&mut meta, actor, ep)?;
-            meta.save()?;
-            let mut ev = Buf::with_cap(72);
-            ev.ext(recipient); ev.push(b':'); ev.ext(amt_s.as_slice());
-            emit_event(b"Tipped", ev.as_slice());
-            write_u64(amount);
-            Ok(())
-        }
-
-        b"flag" => {
+        10 => {
             let _u = require_open(&meta, actor)?;
             let tt = param_u32(req, 0)?;
             let tid = param_u32(req, 1)?;
@@ -1365,107 +1272,13 @@ fn handle_update(req: &Request) -> Result<(), i32> {
             Ok(())
         }
 
-        b"mod_action" => {
-            let u = require_open(&meta, caller)?;
-            if u.role < 1 { return Err(190); }
-            let action = param_bytes(req, 0)?;
-            let a1 = param_u32(req, 1)?;
-            let a2 = param_opt_u32(req, 2, 0);
-            let note = trim_ws(param_opt_bytes(req, 3));
-            if note.len() > 200 { return Err(191); }
-            let mut target = Buf::with_cap(24);
-            target.dec_u64(a1 as u64);
-            if a2 > 0 { target.push(b':'); target.dec_u64(a2 as u64); }
+        11 => do_mod_action(req, &mut meta, caller, ep),
 
-            match action {
-                b"lock" | b"unlock" => {
-                    let mut th = Thread::load(a1).ok_or(192)?;
-                    if action == b"lock" { th.flags |= 1; } else { th.flags &= !1; }
-                    th.save(&mut meta)?;
-                }
-                b"pin" | b"unpin" => {
-                    let mut th = Thread::load(a1).ok_or(192)?;
-                    let mut pins = [0u32; 16];
-                    let mut cnt = load_pins(&mut pins);
-                    if action == b"pin" {
-                        th.flags |= 2;
-                        let mut has = false;
-                        for i in 0..cnt { if pins[i] == a1 { has = true; break; } }
-                        if !has {
-                            if cnt >= 16 { return Err(193); }
-                            pins[cnt] = a1;
-                            cnt += 1;
-                        }
-                    } else {
-                        th.flags &= !2;
-                        let mut w = 0;
-                        for i in 0..cnt { if pins[i] != a1 { pins[w] = pins[i]; w += 1; } }
-                        cnt = w;
-                    }
-                    save_pins(&mut meta, &pins[..cnt])?;
-                    th.save(&mut meta)?;
-                }
-                b"hide" | b"unhide" => {
-                    let hide = action == b"hide";
-                    if a2 == 0 {
-                        let mut th = Thread::load(a1).ok_or(192)?;
-                        if hide { th.flags |= 4; } else { th.flags &= !4; }
-                        th.save(&mut meta)?;
-                    } else {
-                        let bucket = (a2 - 1) / REPLY_BUCKET;
-                        let mut items = [empty_reply(); 16];
-                        let cnt = load_replies_bucket(a1, bucket, &mut items);
-                        let mut found = false;
-                        for i in 0..cnt { if items[i].seq == a2 { items[i].hidden = hide; found = true; break; } }
-                        if !found { return Err(194); }
-                        save_replies_bucket(&mut meta, a1, bucket, &items[..cnt])?;
-                    }
-                }
-                b"resolve" | b"dismiss" => {
-                    if a1 == 0 || a1 > meta.flag_count { return Err(195); }
-                    let bucket = (a1 - 1) / FLAG_BUCKET;
-                    let k = key_num(b'f', bucket);
-                    let raw = kv_get(k.as_slice()).ok_or(195)?;
-                    let mut r = BinR::new(raw);
-                    let cnt = r.u16().ok_or(195)?;
-                    let mut w = Buf::with_cap(raw.len() + 64);
-                    w.u16(cnt);
-                    let mut found = false;
-                    for _ in 0..cnt {
-                        let fid = r.u32().ok_or(195)?;
-                        let mut st = r.u8().ok_or(195)?;
-                        let tt = r.u8().ok_or(195)?;
-                        let tid = r.u32().ok_or(195)?;
-                        let seq = r.u32().ok_or(195)?;
-                        let fep = r.u64().ok_or(195)?;
-                        let rep = r.bstr().ok_or(195)?;
-                        let reas = r.bstr().ok_or(195)?;
-                        let mut resv = r.bstr().ok_or(195)?;
-                        if fid == a1 {
-                            st = if action == b"resolve" { 1 } else { 2 };
-                            resv = caller;
-                            found = true;
-                        }
-                        w.u32(fid); w.u8(st); w.u8(tt); w.u32(tid); w.u32(seq);
-                        w.u64(fep); w.bstr(rep); w.bstr(reas); w.bstr(resv);
-                    }
-                    if !found { return Err(195); }
-                    kv_put_tracked(&mut meta, k.as_slice(), w.as_slice())?;
-                }
-                _ => return Err(196),
-            }
-            append_mod_log(&mut meta, ep, action, target.as_slice(), caller, note)?;
-            meta.save()?;
-            write_bool(true);
-            Ok(())
-        }
-
-        b"set_role" => {
-            let u = require_open(&meta, caller)?;
-            if u.role < 2 { return Err(200); }
+        12 => {
+            let _u = require_role(&meta, caller, 2)?;
             let target = param_bytes(req, 0)?;
             let role = param_u32(req, 1)?;
-            if !is_valid_addr(target) || role > 2 || target == meta.owner.as_slice() { return Err(201); }
+            if !is_valid_addr(target) || role > 2 || target == meta.owner { return Err(201); }
             let mut tu = User::load(target);
             tu.role = role as u8;
             tu.save(&mut meta, target, ep)?;
@@ -1477,15 +1290,14 @@ fn handle_update(req: &Request) -> Result<(), i32> {
             Ok(())
         }
 
-        b"set_ban" => {
-            let u = require_open(&meta, caller)?;
-            if u.role < 1 { return Err(210); }
+        13 => {
+            let _u = require_role(&meta, caller, 1)?;
             let target = param_bytes(req, 0)?;
             let ban = param_u32(req, 1)? != 0;
             let note = trim_ws(param_opt_bytes(req, 2));
-            if !is_valid_addr(target) || target == meta.owner.as_slice() || note.len() > 200 { return Err(211); }
+            if !is_valid_addr(target) || target == meta.owner || note.len() > 200 { return Err(211); }
             let mut tu = User::load(target);
-            if tu.role >= 2 && caller != meta.owner.as_slice() { return Err(212); }
+            if tu.role >= 2 && caller != meta.owner { return Err(212); }
             tu.banned = ban;
             tu.save(&mut meta, target, ep)?;
             append_mod_log(&mut meta, ep, if ban { b"ban" } else { b"unban" }, target, caller, note)?;
@@ -1494,25 +1306,23 @@ fn handle_update(req: &Request) -> Result<(), i32> {
             Ok(())
         }
 
-        b"set_config" => {
-            let u = require_open(&meta, caller)?;
-            if u.role < 2 { return Err(220); }
+        14 => {
+            let _u = require_role(&meta, caller, 2)?;
             let title = trim_ws(param_bytes(req, 0)?);
             let desc = trim_ws(param_opt_bytes(req, 1));
             let cats_raw = param_opt_bytes(req, 2);
             if title.is_empty() || title.len() > 80 || desc.len() > 280 { return Err(221); }
-            meta.title = Buf::from_slice(title);
-            meta.desc = Buf::from_slice(desc);
-            if !trim_ws(cats_raw).is_empty() { meta.cats = clean_cats(cats_raw)?; }
+            meta.title = dup(title);
+            meta.desc = dup(desc);
+            if !trim_ws(cats_raw).is_empty() { meta.cats = clean_cats(cats_raw)?.as_slice_static(); }
             meta.save()?;
             emit_event(b"ConfigUpdated", title);
             write_bool(true);
             Ok(())
         }
 
-        b"set_member" => {
-            let u = require_open(&meta, caller)?;
-            if u.role < 2 { return Err(225); }
+        15 => {
+            let _u = require_role(&meta, caller, 2)?;
             let target = param_bytes(req, 0)?;
             let allow = param_u32(req, 1)? != 0;
             if !is_valid_addr(target) { return Err(226); }
@@ -1524,28 +1334,26 @@ fn handle_update(req: &Request) -> Result<(), i32> {
             Ok(())
         }
 
-        b"set_gate" => {
-            let u = require_open(&meta, caller)?;
-            if u.role < 2 { return Err(227); }
+        16 => {
+            let _u = require_role(&meta, caller, 2)?;
             let gated = param_u32(req, 0)? != 0;
             let pmode = param_opt_u32(req, 1, meta.privacy_mode as u32);
             let salt = trim_ws(param_opt_bytes(req, 2));
             if pmode > 2 || salt.len() > 64 { return Err(228); }
             meta.gated = gated;
             meta.privacy_mode = pmode as u8;
-            if !salt.is_empty() { meta.salt = Buf::from_slice(salt); }
+            if !salt.is_empty() { meta.salt = dup(salt); }
             meta.save()?;
             emit_event(b"GateUpdated", caller);
             write_bool(true);
             Ok(())
         }
 
-        b"seal_next" => {
-            let u = require_open(&meta, caller)?;
-            if u.role < 2 { return Err(230); }
+        17 => {
+            let _u = require_role(&meta, caller, 2)?;
             let next = trim_ws(param_bytes(req, 0)?);
             if !is_valid_addr(next) { return Err(231); }
-            meta.next = Buf::from_slice(next);
+            meta.next = dup(next);
             meta.archived = true;
             meta.save()?;
             emit_event(b"ShardSealed", next);
@@ -1553,23 +1361,24 @@ fn handle_update(req: &Request) -> Result<(), i32> {
             Ok(())
         }
 
-        b"spawn_next" => {
-            let u = require_open(&meta, caller)?;
-            if u.role < 2 { return Err(240); }
+        18 => {
+            let _u = require_role(&meta, caller, 2)?;
             let code_b64 = trim_ws(param_bytes(req, 0)?);
             if code_b64.len() < 16 { return Err(241); }
             let mut payload = Buf::with_cap(code_b64.len() + 340);
-            if meta.privacy_mode == 2 {
-                payload.ext(br#"{"runtime":"wasm_v1","privacy_class":"sealed","browser_mode":"native_sealed","resource_mode":"sealed_read","code_b64":""#);
+            payload.ext(br#"{"runtime":"wasm_v1","privacy_class":""#);
+            payload.ext(if meta.privacy_mode == 2 {
+                br#"sealed","browser_mode":"native_sealed","resource_mode":"sealed_read"#
             } else {
-                payload.ext(br#"{"runtime":"wasm_v1","privacy_class":"public","browser_mode":"gateway_allowed","resource_mode":"public_resources","code_b64":""#);
-            }
+                br#"public","browser_mode":"gateway_allowed","resource_mode":"public_resources"#
+            });
+            payload.ext(br#"","code_b64":""#);
             payload.ext(code_b64);
             payload.ext(br#"","policy_hash":null,"members_root":null,"export_policy":null,"limits":{"max_stable_bytes":"33554432","max_assets_bytes":"33554432","max_inline_value":"65536","max_wasm_bytes":"33554432"}}"#);
             let (stag, sbody, slen) = circle_invoke_small(b"circle_spawn", &[(4, payload.as_slice()), (4, b"caller")])?;
             if stag != 4 || !is_valid_addr(&sbody[..slen]) { return Err(242); }
             let next_id = &sbody[..slen];
-            meta.next = Buf::from_slice(next_id);
+            meta.next = dup(next_id);
             meta.archived = true;
             meta.save()?;
             emit_event(b"ShardSpawned", next_id);
@@ -1587,12 +1396,233 @@ impl Buf {
     }
 }
 
+#[inline(never)]
+fn do_vote(req: &Request, meta: &mut Meta, actor: &'static [u8], ep: u64) -> Result<(), i32> {
+    let _u = require_open(meta, actor)?;
+    let tt = param_u32(req, 0)?;
+    let tid = param_u32(req, 1)?;
+    let seq = param_u32(req, 2)?;
+    let delta = param_i64(req, 3)?;
+    if delta != -1 && delta != 0 && delta != 1 { return Err(160); }
+    let new_val = delta as i8;
+    let author = target_author(tt, tid, seq)?;
+    let ttype = tt as u8;
+    if author == actor { return Err(165); }
+
+    let vseq = if ttype == 0 { 0 } else { seq };
+    let vk = key_vote(ttype, tid, vseq);
+    let mut prev: i8 = 0;
+    let mut out = Buf::with_cap(128);
+    let mut new_cnt: u16 = 0;
+    let mut updated = false;
+    out.u16(0);
+    if let Some(raw) = kv_get(vk.as_slice()) {
+        let mut r = BinR::new(raw);
+        let cnt = r.u16() as usize;
+        if r.ok {
+            for _ in 0..cnt {
+                let a = r.bstr();
+                let v = r.u8();
+                if !r.ok { break; }
+                if a == actor {
+                    prev = v as i8;
+                    updated = true;
+                    if new_val != 0 { out.bstr(a); out.u8(new_val as u8); new_cnt += 1; }
+                } else {
+                    out.bstr(a); out.u8(v); new_cnt += 1;
+                }
+            }
+        }
+    }
+    if !updated && new_val != 0 {
+        if (new_cnt as usize) >= MAX_VOTERS { return Err(166); }
+        out.bstr(actor); out.u8(new_val as u8); new_cnt += 1;
+    }
+    let diff = (new_val as i32) - (prev as i32);
+    if diff != 0 {
+        let cb = new_cnt.to_le_bytes();
+        unsafe { *out.ptr = cb[0]; *out.ptr.add(1) = cb[1]; }
+        kv_put_tracked(meta, vk.as_slice(), out.as_slice())?;
+        if ttype == 0 {
+            let mut th = Thread::load(tid).ok_or(161)?;
+            th.score = th.score.saturating_add(diff);
+            th.save(meta)?;
+        } else {
+            let bucket = (seq - 1) / REPLY_BUCKET;
+            let mut items = [empty_reply(); 16];
+            let cnt = load_replies_bucket(tid, bucket, &mut items);
+            for i in 0..cnt {
+                if items[i].seq == seq { items[i].score = items[i].score.saturating_add(diff); break; }
+            }
+            save_replies_bucket(meta, tid, bucket, &items[..cnt])?;
+        }
+        let mut au = User::load(author);
+        au.rep = au.rep.saturating_add(diff);
+        au.save(meta, author, ep)?;
+        meta.save()?;
+        emit_event(b"Voted", author);
+    }
+    write_i64(diff as i64);
+    Ok(())
+}
+
+#[inline(never)]
+fn do_tip(req: &Request, meta: &mut Meta, actor: &'static [u8], ep: u64) -> Result<(), i32> {
+    let mut sender = require_open(meta, actor)?;
+    let tt = param_u32(req, 0)?;
+    let tid = param_u32(req, 1)?;
+    let seq = param_u32(req, 2)?;
+    let (vtag, vbody, vlen) = circle_invoke_small(b"call_value", &[])?;
+    if vtag != 3 { return Err(170); }
+    let amount = parse_u64(&vbody[..vlen]).ok_or(170)?;
+    if amount == 0 { return Err(171); }
+    let recipient: &'static [u8] = if tt == 0 {
+        let mut th = Thread::load(tid).ok_or(172)?;
+        if th.author == actor { return Err(173); }
+        th.tips = th.tips.saturating_add(amount);
+        let rec = th.author;
+        th.save(meta)?;
+        rec
+    } else if tt == 1 {
+        if seq == 0 { return Err(174); }
+        let bucket = (seq - 1) / REPLY_BUCKET;
+        let mut items = [empty_reply(); 16];
+        let cnt = load_replies_bucket(tid, bucket, &mut items);
+        let mut rec: Option<&'static [u8]> = None;
+        for i in 0..cnt {
+            if items[i].seq == seq {
+                if items[i].author == actor { return Err(173); }
+                items[i].tips = items[i].tips.saturating_add(amount);
+                rec = Some(items[i].author);
+                break;
+            }
+        }
+        let rec = rec.ok_or(175)?;
+        save_replies_bucket(meta, tid, bucket, &items[..cnt])?;
+        rec
+    } else { return Err(176); };
+
+    let mut amt_s = Buf::with_cap(24);
+    amt_s.dec_u64(amount);
+    let (ttag, _, _) = circle_invoke_small(b"oct_transfer", &[(4, recipient), (3, amt_s.as_slice())])?;
+    if ttag != 2 { return Err(177); }
+    let mut rec_u = User::load(recipient);
+    rec_u.tips_in = rec_u.tips_in.saturating_add(amount);
+    rec_u.save(meta, recipient, ep)?;
+    sender.tips_out = sender.tips_out.saturating_add(amount);
+    sender.save(meta, actor, ep)?;
+    meta.save()?;
+    let mut ev = Buf::with_cap(72);
+    ev.ext(recipient); ev.push(b':'); ev.ext(amt_s.as_slice());
+    emit_event(b"Tipped", ev.as_slice());
+    write_u64(amount);
+    Ok(())
+}
+
+#[inline(never)]
+fn do_mod_action(req: &Request, meta: &mut Meta, caller: &'static [u8], ep: u64) -> Result<(), i32> {
+    let _u = require_role(meta, caller, 1)?;
+    let action = param_bytes(req, 0)?;
+    let a1 = param_u32(req, 1)?;
+    let a2 = param_opt_u32(req, 2, 0);
+    let note = trim_ws(param_opt_bytes(req, 3));
+    if note.len() > 200 { return Err(191); }
+    let mut target = Buf::with_cap(24);
+    target.dec_u64(a1 as u64);
+    if a2 > 0 { target.push(b':'); target.dec_u64(a2 as u64); }
+
+    match action {
+        b"lock" | b"unlock" => {
+            let mut th = Thread::load(a1).ok_or(192)?;
+            if action == b"lock" { th.flags |= 1; } else { th.flags &= !1; }
+            th.save(meta)?;
+        }
+        b"pin" | b"unpin" => {
+            let mut th = Thread::load(a1).ok_or(192)?;
+            let mut pins = [0u32; 16];
+            let mut cnt = load_pins(&mut pins);
+            if action == b"pin" {
+                th.flags |= 2;
+                let mut has = false;
+                for i in 0..cnt { if pins[i] == a1 { has = true; break; } }
+                if !has {
+                    if cnt >= 16 { return Err(193); }
+                    pins[cnt] = a1;
+                    cnt += 1;
+                }
+            } else {
+                th.flags &= !2;
+                let mut w = 0;
+                for i in 0..cnt { if pins[i] != a1 { pins[w] = pins[i]; w += 1; } }
+                cnt = w;
+            }
+            save_pins(meta, &pins[..cnt])?;
+            th.save(meta)?;
+        }
+        b"hide" | b"unhide" => {
+            let hide = action == b"hide";
+            if a2 == 0 {
+                let mut th = Thread::load(a1).ok_or(192)?;
+                if hide { th.flags |= 4; } else { th.flags &= !4; }
+                th.save(meta)?;
+            } else {
+                let bucket = (a2 - 1) / REPLY_BUCKET;
+                let mut items = [empty_reply(); 16];
+                let cnt = load_replies_bucket(a1, bucket, &mut items);
+                let mut found = false;
+                for i in 0..cnt { if items[i].seq == a2 { items[i].hidden = hide; found = true; break; } }
+                if !found { return Err(194); }
+                save_replies_bucket(meta, a1, bucket, &items[..cnt])?;
+            }
+        }
+        b"resolve" | b"dismiss" => {
+            if a1 == 0 || a1 > meta.flag_count { return Err(195); }
+            let bucket = (a1 - 1) / FLAG_BUCKET;
+            let k = key_num(b'f', bucket);
+            let raw = kv_get(k.as_slice()).ok_or(195)?;
+            let mut r = BinR::new(raw);
+            let cnt = r.u16();
+            if !r.ok { return Err(195); }
+            let mut w = Buf::with_cap(raw.len() + 64);
+            w.u16(cnt);
+            let mut found = false;
+            for _ in 0..cnt {
+                let fid = r.u32();
+                let mut st = r.u8();
+                let tt = r.u8();
+                let tid = r.u32();
+                let seq = r.u32();
+                let fep = r.u64();
+                let rep = r.bstr();
+                let reas = r.bstr();
+                let mut resv = r.bstr();
+                if !r.ok { return Err(195); }
+                if fid == a1 {
+                    st = if action == b"resolve" { 1 } else { 2 };
+                    resv = caller;
+                    found = true;
+                }
+                w.u32(fid); w.u8(st); w.u8(tt); w.u32(tid); w.u32(seq);
+                w.u64(fep); w.bstr(rep); w.bstr(reas); w.bstr(resv);
+            }
+            if !found { return Err(195); }
+            kv_put_tracked(meta, k.as_slice(), w.as_slice())?;
+        }
+        _ => return Err(196),
+    }
+    append_mod_log(meta, ep, action, target.as_slice(), caller, note)?;
+    meta.save()?;
+    write_bool(true);
+    Ok(())
+}
+
+#[inline(never)]
 fn push_thread_json(out: &mut Buf, th: &Thread) {
-    let au = User::load(th.author.as_slice());
+    let au = User::load(th.author);
     out.ju(br#"{"tid":"#, th.tid as u64);
     out.ju(br#","cat":"#, th.cat as u64);
-    out.js(br#","author":"#, th.author.as_slice());
-    out.js(br#","author_name":"#, au.name.as_slice());
+    out.js(br#","author":"#, th.author);
+    out.js(br#","author_name":"#, au.name);
     out.ju(br#","author_role":"#, au.role as u64);
     out.ju(br#","created":"#, th.created);
     out.ju(br#","edited":"#, th.edited);
@@ -1602,18 +1632,19 @@ fn push_thread_json(out: &mut Buf, th: &Thread) {
     out.ji(br#","score":"#, th.score as i64);
     out.ju(br#","tips":"#, th.tips);
     out.ju(br#","replies":"#, th.replies as u64);
-    out.js(br#","title":"#, th.title.as_slice());
-    out.js(br#","body":"#, th.body.as_slice());
-    out.js(br#","media":"#, th.media.as_slice());
+    out.js(br#","title":"#, th.title);
+    out.js(br#","body":"#, th.body);
+    out.js(br#","media":"#, th.media);
     out.push(b'}');
 }
 
+#[inline(never)]
 fn push_reply_json(out: &mut Buf, rp: &Reply) {
     let au = User::load(rp.author);
     out.ju(br#"{"seq":"#, rp.seq as u64);
     out.ju(br#","parent":"#, rp.parent as u64);
     out.js(br#","author":"#, rp.author);
-    out.js(br#","author_name":"#, au.name.as_slice());
+    out.js(br#","author_name":"#, au.name);
     out.ju(br#","author_role":"#, au.role as u64);
     out.ju(br#","created":"#, rp.created);
     out.ju(br#","edited":"#, rp.edited);
@@ -1625,27 +1656,28 @@ fn push_reply_json(out: &mut Buf, rp: &Reply) {
     out.push(b'}');
 }
 
+#[inline(never)]
 fn handle_query(req: &Request) -> Result<(), i32> {
     let meta = Meta::load();
-    match req.method {
-        b"get_meta" => {
+    match find_method(Q_METHODS, req.method).ok_or(98)? {
+        0 => {
             let mut out = Buf::with_cap(512);
             out.jb(br#"{"version":"forum-wasm/1","initialized":"#, meta.initialized);
             out.jb(br#","archived":"#, meta.archived);
             out.ju(br#","shard_index":"#, meta.shard_index as u64);
-            out.js(br#","owner":"#, meta.owner.as_slice());
-            out.js(br#","title":"#, meta.title.as_slice());
-            out.js(br#","description":"#, meta.desc.as_slice());
+            out.js(br#","owner":"#, meta.owner);
+            out.js(br#","title":"#, meta.title);
+            out.js(br#","description":"#, meta.desc);
             out.ext(br#","categories":["#);
             let mut first = true;
-            for c in meta.cats.as_slice().split(|&b| b == b'\n') {
+            for c in meta.cats.split(|&b| b == b'\n') {
                 if c.is_empty() { continue; }
                 if !first { out.push(b','); }
                 first = false;
                 out.jstr(c);
             }
-            out.js(br#"],"prev_circle":"#, meta.prev.as_slice());
-            out.js(br#","next_circle":"#, meta.next.as_slice());
+            out.js(br#"],"prev_circle":"#, meta.prev);
+            out.js(br#","next_circle":"#, meta.next);
             out.ju(br#","thread_count":"#, meta.thread_count as u64);
             out.ju(br#","post_count":"#, meta.post_count as u64);
             out.ju(br#","flag_count":"#, meta.flag_count as u64);
@@ -1655,14 +1687,14 @@ fn handle_query(req: &Request) -> Result<(), i32> {
             out.ju(br#","kv_bytes":"#, meta.kv_bytes);
             out.ju(br#","privacy_mode":"#, meta.privacy_mode as u64);
             out.jb(br#","gated":"#, meta.gated);
-            out.js(br#","salt":"#, meta.salt.as_slice());
+            out.js(br#","salt":"#, meta.salt);
             out.ju(br#","epoch":"#, current_epoch());
             out.push(b'}');
             write_str(out.as_slice());
             Ok(())
         }
 
-        b"get_delegate" => {
+        1 => {
             let addr = param_bytes(req, 0)?;
             let dk = key_pref(b'd', addr);
             let rk = key_pref(b'r', addr);
@@ -1677,14 +1709,48 @@ fn handle_query(req: &Request) -> Result<(), i32> {
             Ok(())
         }
 
-        b"get_member" => {
+        2 => {
             let addr = param_bytes(req, 0)?;
             let u = User::load(addr);
             write_bool(is_member_allowed(&meta, addr, u.role));
             Ok(())
         }
 
-        b"get_thread" => {
+        3 => {
+            let q = trim_ws(param_bytes(req, 0)?);
+            let poster: Option<&[u8]> = if is_valid_addr(q) {
+                Some(q)
+            } else if let Some(lh) = norm_handle(q) {
+                let hk = key_pref(b'h', lh.as_slice());
+                kv_get(hk.as_slice())
+            } else {
+                None
+            };
+            if let Some(p) = poster {
+                let kk = key_pref(b'k', p);
+                if let Some(raw) = kv_get(kk.as_slice()) {
+                    let mut r = BinR::new(raw);
+                    let handle = r.bstr();
+                    let main_addr = r.bstr();
+                    let proof_tx = r.bstr();
+                    let vault = r.bstr();
+                    let mut out = Buf::with_cap(160 + vault.len());
+                    out.jb(br#"{"exists":"#, true);
+                    out.js(br#","poster":"#, p);
+                    out.js(br#","handle":"#, handle);
+                    out.js(br#","main_addr":"#, main_addr);
+                    out.js(br#","proof_tx":"#, proof_tx);
+                    out.js(br#","vault":"#, vault);
+                    out.push(b'}');
+                    write_str(out.as_slice());
+                    return Ok(());
+                }
+            }
+            write_str(br#"{"exists":false}"#);
+            Ok(())
+        }
+
+        4 => {
             let tid = param_u32(req, 0)?;
             let Some(th) = Thread::load(tid) else { write_str(b"null"); return Ok(()); };
             let mut out = Buf::with_cap(512);
@@ -1693,7 +1759,7 @@ fn handle_query(req: &Request) -> Result<(), i32> {
             Ok(())
         }
 
-        b"get_threads" => {
+        5 => {
             let cat = param_opt_i64(req, 0, -1);
             let page = param_opt_u32(req, 1, 1).max(1);
             let limit = param_opt_u32(req, 2, 20).clamp(1, 25) as usize;
@@ -1755,7 +1821,7 @@ fn handle_query(req: &Request) -> Result<(), i32> {
             Ok(())
         }
 
-        b"get_replies" => {
+        6 => {
             let tid = param_u32(req, 0)?;
             let offset = param_opt_u32(req, 1, 0);
             let limit = param_opt_u32(req, 2, 50).clamp(1, 50);
@@ -1789,7 +1855,7 @@ fn handle_query(req: &Request) -> Result<(), i32> {
             Ok(())
         }
 
-        b"get_user" => {
+        7 => {
             let addr = param_bytes(req, 0)?;
             let u = User::load(addr);
             let mut out = Buf::with_cap(256);
@@ -1802,14 +1868,14 @@ fn handle_query(req: &Request) -> Result<(), i32> {
             out.ju(br#","posts":"#, u.posts as u64);
             out.ju(br#","tips_in":"#, u.tips_in);
             out.ju(br#","tips_out":"#, u.tips_out);
-            out.js(br#","name":"#, u.name.as_slice());
-            out.js(br#","bio":"#, u.bio.as_slice());
+            out.js(br#","name":"#, u.name);
+            out.js(br#","bio":"#, u.bio);
             out.push(b'}');
             write_str(out.as_slice());
             Ok(())
         }
 
-        b"get_vote" => {
+        8 => {
             let tt = param_u32(req, 0)?;
             let tid = param_u32(req, 1)?;
             let seq = param_u32(req, 2)?;
@@ -1820,18 +1886,21 @@ fn handle_query(req: &Request) -> Result<(), i32> {
             let mut val: i64 = 0;
             if let Some(raw) = kv_get(vk.as_slice()) {
                 let mut r = BinR::new(raw);
-                let cnt = r.u16().unwrap_or(0);
-                for _ in 0..cnt {
-                    let Some(a) = r.bstr() else { break; };
-                    let Some(v) = r.u8() else { break; };
-                    if a == addr { val = (v as i8) as i64; break; }
+                let cnt = r.u16();
+                if r.ok {
+                    for _ in 0..cnt {
+                        let a = r.bstr();
+                        let v = r.u8();
+                        if !r.ok { break; }
+                        if a == addr { val = (v as i8) as i64; break; }
+                    }
                 }
             }
             write_i64(val);
             Ok(())
         }
 
-        b"get_flags" => {
+        9 => {
             let offset = param_opt_u32(req, 0, 0);
             let limit = param_opt_u32(req, 1, 30).clamp(1, 50);
             let total = meta.flag_count;
@@ -1841,47 +1910,41 @@ fn handle_query(req: &Request) -> Result<(), i32> {
             if total > 0 && offset < total {
                 let high = total - offset;
                 let low = high.saturating_sub(limit - 1).max(1);
-                let b_hi = (high - 1) / FLAG_BUCKET;
-                let b_lo = (low - 1) / FLAG_BUCKET;
                 let mut first = true;
-                for b in (b_lo..=b_hi).rev() {
+                for b in ((low - 1) / FLAG_BUCKET..=(high - 1) / FLAG_BUCKET).rev() {
                     let k = key_num(b'f', b);
                     let Some(raw) = kv_get(k.as_slice()) else { continue; };
                     let mut r = BinR::new(raw);
-                    let cnt = (r.u16().unwrap_or(0) as usize).min(32);
-                    let mut offs = [0usize; 32];
+                    let cnt = (r.u16() as usize).min(32);
+                    if !r.ok { continue; }
+                    let mut tmp = Buf::with_cap(512);
+                    let mut spans = [(0usize, 0usize); 32];
                     let mut got = 0;
-                    for i in 0..cnt {
-                        offs[i] = r.i;
-                        if r.u32().is_none() || r.u8().is_none() || r.u8().is_none() || r.u32().is_none()
-                            || r.u32().is_none() || r.u64().is_none() || r.bstr().is_none()
-                            || r.bstr().is_none() || r.bstr().is_none() { break; }
-                        got += 1;
+                    for _ in 0..cnt {
+                        let (fid, st, tt, tid, seq, fep, rep, reas, resv) =
+                            (r.u32(), r.u8(), r.u8(), r.u32(), r.u32(), r.u64(), r.bstr(), r.bstr(), r.bstr());
+                        if !r.ok { break; }
+                        if fid >= low && fid <= high {
+                            let s0 = tmp.len;
+                            tmp.ju(br#"{"fid":"#, fid as u64);
+                            tmp.ju(br#","status":"#, st as u64);
+                            tmp.ju(br#","tt":"#, tt as u64);
+                            tmp.ju(br#","tid":"#, tid as u64);
+                            tmp.ju(br#","seq":"#, seq as u64);
+                            tmp.ju(br#","epoch":"#, fep);
+                            tmp.js(br#","reporter":"#, rep);
+                            tmp.js(br#","reason":"#, reas);
+                            tmp.js(br#","resolver":"#, resv);
+                            tmp.push(b'}');
+                            spans[got] = (s0, tmp.len);
+                            got += 1;
+                        }
                     }
+                    let ts = tmp.as_slice();
                     for i in (0..got).rev() {
-                        let mut e = BinR::new(&raw[offs[i]..]);
-                        let fid = e.u32().unwrap_or(0);
-                        if fid < low || fid > high { continue; }
-                        let st = e.u8().unwrap_or(0);
-                        let tt = e.u8().unwrap_or(0);
-                        let tid = e.u32().unwrap_or(0);
-                        let seq = e.u32().unwrap_or(0);
-                        let fep = e.u64().unwrap_or(0);
-                        let rep = e.bstr().unwrap_or(&[]);
-                        let reas = e.bstr().unwrap_or(&[]);
-                        let resv = e.bstr().unwrap_or(&[]);
                         if !first { out.push(b','); }
                         first = false;
-                        out.ju(br#"{"fid":"#, fid as u64);
-                        out.ju(br#","status":"#, st as u64);
-                        out.ju(br#","tt":"#, tt as u64);
-                        out.ju(br#","tid":"#, tid as u64);
-                        out.ju(br#","seq":"#, seq as u64);
-                        out.ju(br#","epoch":"#, fep);
-                        out.js(br#","reporter":"#, rep);
-                        out.js(br#","reason":"#, reas);
-                        out.js(br#","resolver":"#, resv);
-                        out.push(b'}');
+                        out.ext(&ts[spans[i].0..spans[i].1]);
                     }
                 }
             }
@@ -1890,7 +1953,7 @@ fn handle_query(req: &Request) -> Result<(), i32> {
             Ok(())
         }
 
-        b"get_mod_log" => {
+        10 => {
             let offset = param_opt_u32(req, 0, 0);
             let limit = param_opt_u32(req, 1, 30).clamp(1, 50);
             let total = meta.mod_count;
@@ -1900,40 +1963,38 @@ fn handle_query(req: &Request) -> Result<(), i32> {
             if total > 0 && offset < total {
                 let high = total - offset;
                 let low = high.saturating_sub(limit - 1).max(1);
-                let b_hi = (high - 1) / MOD_BUCKET;
-                let b_lo = (low - 1) / MOD_BUCKET;
                 let mut first = true;
-                for b in (b_lo..=b_hi).rev() {
+                for b in ((low - 1) / MOD_BUCKET..=(high - 1) / MOD_BUCKET).rev() {
                     let k = key_num(b'l', b);
                     let Some(raw) = kv_get(k.as_slice()) else { continue; };
                     let mut r = BinR::new(raw);
-                    let cnt = (r.u16().unwrap_or(0) as usize).min(32);
-                    let mut offs = [0usize; 32];
+                    let cnt = (r.u16() as usize).min(32);
+                    if !r.ok { continue; }
+                    let mut tmp = Buf::with_cap(512);
+                    let mut spans = [(0usize, 0usize); 32];
                     let mut got = 0;
-                    for i in 0..cnt {
-                        offs[i] = r.i;
-                        if r.u32().is_none() || r.u64().is_none() || r.bstr().is_none()
-                            || r.bstr().is_none() || r.bstr().is_none() || r.bstr().is_none() { break; }
-                        got += 1;
+                    for _ in 0..cnt {
+                        let (mid, mep, act, tgt, actor, note) =
+                            (r.u32(), r.u64(), r.bstr(), r.bstr(), r.bstr(), r.bstr());
+                        if !r.ok { break; }
+                        if mid >= low && mid <= high {
+                            let s0 = tmp.len;
+                            tmp.ju(br#"{"mid":"#, mid as u64);
+                            tmp.ju(br#","epoch":"#, mep);
+                            tmp.js(br#","action":"#, act);
+                            tmp.js(br#","target":"#, tgt);
+                            tmp.js(br#","actor":"#, actor);
+                            tmp.js(br#","note":"#, note);
+                            tmp.push(b'}');
+                            spans[got] = (s0, tmp.len);
+                            got += 1;
+                        }
                     }
+                    let ts = tmp.as_slice();
                     for i in (0..got).rev() {
-                        let mut e = BinR::new(&raw[offs[i]..]);
-                        let mid = e.u32().unwrap_or(0);
-                        if mid < low || mid > high { continue; }
-                        let mep = e.u64().unwrap_or(0);
-                        let act = e.bstr().unwrap_or(&[]);
-                        let tgt = e.bstr().unwrap_or(&[]);
-                        let actor = e.bstr().unwrap_or(&[]);
-                        let note = e.bstr().unwrap_or(&[]);
                         if !first { out.push(b','); }
                         first = false;
-                        out.ju(br#"{"mid":"#, mid as u64);
-                        out.ju(br#","epoch":"#, mep);
-                        out.js(br#","action":"#, act);
-                        out.js(br#","target":"#, tgt);
-                        out.js(br#","actor":"#, actor);
-                        out.js(br#","note":"#, note);
-                        out.push(b'}');
+                        out.ext(&ts[spans[i].0..spans[i].1]);
                     }
                 }
             }

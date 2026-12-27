@@ -1,12 +1,14 @@
 (() => {
   'use strict';
   const CIRCLE_RE = /^oct[1-9A-HJ-NP-Za-km-z]{44}$/;
+  const HANDLE_RE = /^[a-zA-Z0-9_-]{3,32}$/;
   const ROLE = ['Member', 'Moderator', 'Admin'];
   const FLAG_ST = ['Open', 'Resolved', 'Dismissed'];
   const B58 = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
   const PKCS8_PREFIX = Uint8Array.from([0x30,0x2e,0x02,0x01,0x00,0x30,0x05,0x06,0x03,0x2b,0x65,0x70,0x04,0x22,0x04,0x20]);
   const PAD_BYTES = { '4k': 4096, '16k': 16384, '32k': 32768, '128k': 131072 };
-  const STORAGE_KEY = 'octra_forum_wallet_v1';
+  const SESSION_KEY = 'octra_forum_acct_v2';
+  const PENDING_KEY = 'octra_forum_pending_reg_v2';
   const $ = (id) => document.getElementById(id);
 
   const st = {
@@ -20,15 +22,20 @@
     assetCache: new Map(),
     viewCache: new Map(),
     balCache: new Map(),
+    acctCache: new Map(),
+    txProofCache: new Map(),
     e2eKey: null,
     e2eCircle: '',
     userRole: 0,
     replyParent: 0,
-    wallet: {
-      mode: 'none',
-      webcliUrl: 'http://127.0.0.1:8420',
+    regPollTimer: null,
+    account: {
+      signedIn: false,
+      handle: '',
       address: '',
-      mainAddress: '',
+      mainAddr: '',
+      proofTx: '',
+      verifiedMain: false,
       privB64: '',
       pubB64: '',
       cryptoKey: null,
@@ -105,14 +112,14 @@
 
   async function importEd25519Key(privB64) {
     const raw = b64ToBytes(privB64);
-    if (raw.length !== 32) throw new Error('private_key must be 32 raw bytes base64');
+    if (raw.length !== 32) throw new Error('private key must be 32 bytes');
     const der = new Uint8Array(PKCS8_PREFIX.length + 32);
     der.set(PKCS8_PREFIX, 0);
     der.set(raw, PKCS8_PREFIX.length);
     return crypto.subtle.importKey('pkcs8', der, 'Ed25519', true, ['sign']);
   }
 
-  async function generateBrowserKey() {
+  async function generateKeypair() {
     if (!crypto?.subtle) throw new Error('WebCrypto unavailable');
     const kp = await crypto.subtle.generateKey('Ed25519', true, ['sign', 'verify']);
     const pkcs8 = new Uint8Array(await crypto.subtle.exportKey('pkcs8', kp.privateKey));
@@ -121,10 +128,53 @@
     const address = await deriveAddressFromPub(pubRaw);
     return {
       address,
+      privRaw,
+      pubRaw,
       privB64: bytesToB64(privRaw),
       pubB64: bytesToB64(pubRaw),
       cryptoKey: kp.privateKey
     };
+  }
+
+  async function encryptVault(privRaw, pubRaw, password) {
+    const enc = new TextEncoder();
+    const salt = crypto.getRandomValues(new Uint8Array(16));
+    const nonce = crypto.getRandomValues(new Uint8Array(12));
+    const mat = await crypto.subtle.importKey('raw', enc.encode(password), 'PBKDF2', false, ['deriveKey']);
+    const key = await crypto.subtle.deriveKey(
+      { name: 'PBKDF2', salt, iterations: 210000, hash: 'SHA-256' },
+      mat, { name: 'AES-GCM', length: 256 }, false, ['encrypt']
+    );
+    const plain = new Uint8Array(64);
+    plain.set(privRaw, 0);
+    plain.set(pubRaw, 32);
+    const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv: nonce }, key, plain));
+    const out = new Uint8Array(16 + 12 + ct.length);
+    out.set(salt, 0); out.set(nonce, 16); out.set(ct, 28);
+    return 'V1:' + bytesToB64(out);
+  }
+
+  async function decryptVault(blob, password) {
+    if (typeof blob !== 'string' || !blob.startsWith('V1:')) throw new Error('unsupported vault format');
+    const raw = b64ToBytes(blob.slice(3));
+    if (raw.length < 16 + 12 + 64 + 16) throw new Error('corrupted vault');
+    const salt = raw.subarray(0, 16);
+    const nonce = raw.subarray(16, 28);
+    const ct = raw.subarray(28);
+    const mat = await crypto.subtle.importKey('raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveKey']);
+    const key = await crypto.subtle.deriveKey(
+      { name: 'PBKDF2', salt, iterations: 210000, hash: 'SHA-256' },
+      mat, { name: 'AES-GCM', length: 256 }, false, ['decrypt']
+    );
+    const plain = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: nonce }, key, ct));
+    if (plain.length !== 64) throw new Error('invalid decrypted key');
+    const privRaw = plain.subarray(0, 32);
+    const pubRaw = plain.subarray(32, 64);
+    const address = await deriveAddressFromPub(pubRaw);
+    const privB64 = bytesToB64(privRaw);
+    const pubB64 = bytesToB64(pubRaw);
+    const cryptoKey = await importEd25519Key(privB64);
+    return { address, privRaw, pubRaw, privB64, pubB64, cryptoKey };
   }
 
   async function deriveE2eKey(passphrase, salt) {
@@ -141,8 +191,7 @@
     const nonce = crypto.getRandomValues(new Uint8Array(12));
     const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv: nonce }, st.e2eKey, new TextEncoder().encode(text)));
     const out = new Uint8Array(12 + ct.length);
-    out.set(nonce, 0);
-    out.set(ct, 12);
+    out.set(nonce, 0); out.set(ct, 12);
     return 'E2E1:' + bytesToB64(out);
   }
 
@@ -175,8 +224,7 @@
       if (aligned > bare.length) {
         const pad = crypto.getRandomValues(new Uint8Array(aligned - bare.length));
         frame = new Uint8Array(aligned);
-        frame.set(bare, 0);
-        frame.set(pad, bare.length);
+        frame.set(bare, 0); frame.set(pad, bare.length);
       }
     }
     const nonce = crypto.getRandomValues(new Uint8Array(12));
@@ -222,44 +270,47 @@
   }
 
   function effectiveAddr() {
-    if (st.wallet.mode === 'local') return st.wallet.mainAddress || st.wallet.address;
-    if (st.wallet.mode === 'webcli') return st.wallet.address;
-    return '';
+    return st.account.signedIn ? st.account.address : '';
   }
 
-  function saveWalletState() {
+  function saveSession() {
     try {
-      const payload = {
-        mode: st.wallet.mode,
-        webcliUrl: st.wallet.webcliUrl,
-        address: st.wallet.address,
-        persist: st.wallet.persist
-      };
-      if (st.wallet.mode === 'local' && st.wallet.persist) {
-        payload.privB64 = st.wallet.privB64;
-        payload.pubB64 = st.wallet.pubB64;
-      }
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+      sessionStorage.removeItem(SESSION_KEY);
+      localStorage.removeItem(SESSION_KEY);
+      if (!st.account.signedIn) return;
+      const data = JSON.stringify({
+        handle: st.account.handle,
+        address: st.account.address,
+        privB64: st.account.privB64,
+        pubB64: st.account.pubB64,
+        persist: st.account.persist
+      });
+      (st.account.persist ? localStorage : sessionStorage).setItem(SESSION_KEY, data);
     } catch (_) {}
   }
 
-  async function restoreWalletState() {
-    st.wallet.webcliUrl = st.cfg.default_webcli_url || 'http://127.0.0.1:8420';
+  async function restoreSession() {
     try {
-      const raw = JSON.parse(localStorage.getItem(STORAGE_KEY) || 'null');
-      if (!raw) return;
-      if (raw.webcliUrl) st.wallet.webcliUrl = raw.webcliUrl;
-      if (raw.mode === 'webcli' && CIRCLE_RE.test(raw.address || '')) {
-        st.wallet.mode = 'webcli';
-        st.wallet.address = raw.address;
-      } else if (raw.mode === 'local' && raw.privB64 && raw.pubB64 && CIRCLE_RE.test(raw.address || '')) {
-        st.wallet.cryptoKey = await importEd25519Key(raw.privB64);
-        st.wallet.mode = 'local';
-        st.wallet.address = raw.address;
-        st.wallet.privB64 = raw.privB64;
-        st.wallet.pubB64 = raw.pubB64;
-        st.wallet.persist = true;
-      }
+      const raw = JSON.parse(localStorage.getItem(SESSION_KEY) || sessionStorage.getItem(SESSION_KEY) || 'null');
+      if (!raw || !raw.privB64 || !raw.pubB64 || !CIRCLE_RE.test(raw.address || '')) return;
+      st.account.cryptoKey = await importEd25519Key(raw.privB64);
+      st.account.signedIn = true;
+      st.account.handle = raw.handle || '';
+      st.account.address = raw.address;
+      st.account.privB64 = raw.privB64;
+      st.account.pubB64 = raw.pubB64;
+      st.account.persist = Boolean(raw.persist);
+    } catch (_) {}
+  }
+
+  function loadPendingReg() {
+    try { return JSON.parse(sessionStorage.getItem(PENDING_KEY) || 'null'); } catch (_) { return null; }
+  }
+
+  function savePendingReg(obj) {
+    try {
+      if (!obj) sessionStorage.removeItem(PENDING_KEY);
+      else sessionStorage.setItem(PENDING_KEY, JSON.stringify(obj));
     } catch (_) {}
   }
 
@@ -312,6 +363,45 @@
     return val;
   }
 
+  async function findAccount(query, fresh = false) {
+    const key = String(query || '').trim().toLowerCase();
+    if (!key) return null;
+    const now = Date.now();
+    const hit = st.acctCache.get(key);
+    if (!fresh && hit && now - hit.ts < 30000) return hit.val;
+    for (let i = st.shards.length - 1; i >= 0; i--) {
+      try {
+        const acc = await view(st.shards[i].circle, 'get_account', [query.trim()], fresh);
+        if (acc && acc.exists) {
+          st.acctCache.set(key, { ts: now, val: acc });
+          return acc;
+        }
+      } catch (_) {}
+    }
+    st.acctCache.set(key, { ts: now, val: null });
+    return null;
+  }
+
+  async function verifyFundingProof(acc) {
+    if (!acc || !acc.exists || !CIRCLE_RE.test(acc.main_addr || '') || !acc.proof_tx || !acc.handle) return false;
+    const key = `${acc.poster}:${acc.main_addr}:${acc.proof_tx}`;
+    if (st.txProofCache.has(key)) return st.txProofCache.get(key);
+    try {
+      const tx = await rpcCall('octra_transaction', [acc.proof_tx]);
+      const ok = Boolean(
+        tx && tx.status === 'confirmed' &&
+        tx.from === acc.main_addr &&
+        tx.to === acc.poster &&
+        tx.message === `octra-forum:${acc.handle}` &&
+        BigInt(tx.amount_raw || 0) > 0n
+      );
+      st.txProofCache.set(key, ok);
+      return ok;
+    } catch (_) {
+      return false;
+    }
+  }
+
   async function fetchBalance(addr, fresh = false) {
     if (!CIRCLE_RE.test(addr || '')) return null;
     const now = Date.now();
@@ -330,54 +420,75 @@
     }
   }
 
+  async function resolveHolderInfo(addr) {
+    const [bal, acc] = await Promise.all([fetchBalance(addr), findAccount(addr)]);
+    let totalRaw = bal ? bal.raw : 0n;
+    let verified = false;
+    let mainAddr = '';
+    if (acc && acc.exists && acc.main_addr && acc.proof_tx) {
+      verified = await verifyFundingProof(acc);
+      if (verified) {
+        mainAddr = acc.main_addr;
+        const mBal = await fetchBalance(mainAddr);
+        if (mBal) totalRaw += mBal.raw;
+      }
+    }
+    return { totalRaw, posterRaw: bal ? bal.raw : 0n, verified, mainAddr, handle: acc?.handle || '' };
+  }
+
   async function hydrateBalances(rootEl) {
     const nodes = Array.from(rootEl.querySelectorAll('[data-bal]'));
     const addrs = [...new Set(nodes.map((n) => n.getAttribute('data-bal')).filter((a) => CIRCLE_RE.test(a)))];
     await Promise.all(addrs.map(async (addr) => {
-      const b = await fetchBalance(addr);
-      if (!b) return;
-      const txt = fmtUnit(b.raw, true);
+      const info = await resolveHolderInfo(addr);
+      const txt = fmtUnit(info.totalRaw, true);
       for (const el of nodes) {
         if (el.getAttribute('data-bal') === addr) {
-          el.textContent = el.hasAttribute('data-bal-prefix') ? `${el.getAttribute('data-bal-prefix')}${txt}` : txt;
+          const pref = el.getAttribute('data-bal-prefix') || '';
+          el.textContent = `${pref}${txt}${info.verified ? ' ✓' : ''}`;
+          if (info.verified) {
+            el.classList.remove('bal');
+            el.classList.add('verified');
+            el.title = `Verified holder weight (linked to ${info.mainAddr})`;
+          }
           el.classList.remove('hidden');
         }
       }
     }));
   }
 
-  async function refreshIdentityContext() {
-    st.wallet.mainAddress = '';
+  async function refreshAccountContext() {
     st.userRole = 0;
-    if (st.wallet.mode === 'local' && st.active && CIRCLE_RE.test(st.wallet.address)) {
-      try {
-        const d = await view(st.active.circle, 'get_delegate', [st.wallet.address], true);
-        if (d && CIRCLE_RE.test(d.main || '')) st.wallet.mainAddress = d.main;
-      } catch (_) {}
+    st.account.mainAddr = '';
+    st.account.proofTx = '';
+    st.account.verifiedMain = false;
+    if (st.account.signedIn && st.active) {
+      const [u, acc] = await Promise.all([
+        view(st.active.circle, 'get_user', [st.account.address], true).catch(() => null),
+        findAccount(st.account.address, true).catch(() => null)
+      ]);
+      st.userRole = u?.role || 0;
+      if (acc && acc.exists) {
+        st.account.handle = acc.handle || st.account.handle;
+        st.account.mainAddr = acc.main_addr || '';
+        st.account.proofTx = acc.proof_tx || '';
+        st.account.verifiedMain = await verifyFundingProof(acc);
+      }
     }
-    const eff = effectiveAddr();
-    if (eff && st.active) {
-      try {
-        const u = await view(st.active.circle, 'get_user', [eff], true);
-        st.userRole = u?.role || 0;
-      } catch (_) {}
-    }
-    updateWalletButton();
+    await updateHeaderButton();
   }
 
-  async function updateWalletButton() {
+  async function updateHeaderButton() {
     const btn = $('wallet-btn');
-    const eff = effectiveAddr();
-    if (!eff) {
-      btn.textContent = 'Connect Wallet';
+    if (!st.account.signedIn) {
+      btn.textContent = 'Sign In / Register';
       btn.classList.remove('connected');
       return;
     }
     btn.classList.add('connected');
-    const tag = st.wallet.mode === 'webcli' ? 'webcli' : (st.wallet.mainAddress ? 'linked' : 'key');
-    const b = await fetchBalance(eff);
-    const balStr = b ? ` | ${fmtUnit(b.raw, true)}` : '';
-    btn.textContent = `${shortAddr(eff)}${balStr} [${tag}]`;
+    const info = await resolveHolderInfo(st.account.address);
+    const label = st.account.handle ? `@${st.account.handle}` : shortAddr(st.account.address);
+    btn.textContent = `${label} | ${fmtUnit(info.totalRaw, true)}`;
   }
 
   function flashBanner(id, text, kind = '') {
@@ -385,53 +496,6 @@
     if (!text) { el.className = 'banner hidden'; el.textContent = ''; return; }
     el.className = `banner${kind ? ` ${kind}` : ''}`;
     el.textContent = text;
-  }
-
-  function webcliPopup(action, payload = {}) {
-    const base = (st.wallet.webcliUrl || 'http://127.0.0.1:8420').replace(/\/+$/, '');
-    let webcliOrigin;
-    try { webcliOrigin = new URL(base).origin; } catch (_) { return Promise.reject(new Error('invalid webcli url')); }
-    const id = randHex(8);
-    const url = `${base}/sign.html#${encodeURIComponent(location.origin)}`;
-    const pop = window.open(url, 'octra_webcli_sign', 'width=480,height=660');
-    if (!pop) return Promise.reject(new Error('popup blocked by browser - allow popups for this site'));
-
-    return new Promise((resolve, reject) => {
-      let ready = false;
-      let done = false;
-      const cleanup = () => {
-        done = true;
-        window.removeEventListener('message', onMsg);
-        clearInterval(closeWatch);
-        clearTimeout(readyTimer);
-      };
-      const onMsg = (e) => {
-        if (e.origin !== webcliOrigin || e.source !== pop || !e.data) return;
-        if (e.data.type === 'octra.webcli.ready' && !ready) {
-          ready = true;
-          clearTimeout(readyTimer);
-          pop.postMessage({ type: 'octra.webcli.req', id, action, payload }, webcliOrigin);
-        } else if (e.data.type === 'octra.webcli.reply' && (!e.data.id || e.data.id === id)) {
-          cleanup();
-          if (e.data.ok) resolve(e.data);
-          else reject(new Error(e.data.error || 'webcli rejected request'));
-        }
-      };
-      const readyTimer = setTimeout(() => {
-        if (!ready && !done) {
-          cleanup();
-          try { pop.close(); } catch (_) {}
-          reject(new Error(`could not reach ${base}/sign.html - copy webcli/sign.html into webcli/static/ or use the Delegated Browser Key tab`));
-        }
-      }, 6000);
-      const closeWatch = setInterval(() => {
-        if (pop.closed && !done) {
-          cleanup();
-          reject(new Error('webcli popup closed'));
-        }
-      }, 400);
-      window.addEventListener('message', onMsg);
-    });
   }
 
   function canonicalTx(tx) {
@@ -461,15 +525,14 @@
         }
       }
     }
-    throw new Error(`submitted (${txHash.slice(0, 12)}...), still pending confirmation`);
+    throw new Error(`submitted (${txHash.slice(0, 12)}...), still confirming`);
   }
 
-  async function submitLocalTx(to, amountRaw, ou, opType, encryptedData = null, message = null, nonceOverride = null) {
-    if (!st.wallet.cryptoKey || !st.wallet.address) throw new Error('no local signing key loaded');
-    const bal = await fetchBalance(st.wallet.address, true);
+  async function submitSignedTx(signer, to, amountRaw, ou, opType, encryptedData = null, message = null, nonceOverride = null) {
+    const bal = await fetchBalance(signer.address, true);
     const nonce = nonceOverride ?? ((bal?.nonce || 0) + 1);
     const tx = {
-      from: st.wallet.address,
+      from: signer.address,
       to_: to,
       amount: String(amountRaw),
       nonce,
@@ -479,35 +542,30 @@
     };
     if (encryptedData) tx.encrypted_data = encryptedData;
     if (message) tx.message = message;
-    const sigBuf = new Uint8Array(await crypto.subtle.sign('Ed25519', st.wallet.cryptoKey, new TextEncoder().encode(canonicalTx(tx))));
-    const env = { ...tx, signature: bytesToB64(sigBuf), public_key: st.wallet.pubB64 };
+    const sigBuf = new Uint8Array(await crypto.subtle.sign('Ed25519', signer.cryptoKey, new TextEncoder().encode(canonicalTx(tx))));
+    const env = { ...tx, signature: bytesToB64(sigBuf), public_key: signer.pubB64 };
     const sub = await rpcCall('octra_submit', [env]);
     const txHash = sub?.tx_hash || sub?.hash;
-    if (!txHash) throw new Error('submit failed');
+    if (!txHash) throw new Error('transaction submit failed');
     return txHash;
   }
 
   async function executeCircleCall(method, params, amountRaw = '0', ou = '10000', targetCircle = null) {
     const cid = targetCircle || st.active?.circle;
     if (!cid) throw new Error('no active circle');
-    if (st.wallet.mode === 'none') {
-      openWalletModal();
-      throw new Error('connect a wallet first');
+    if (!st.account.signedIn) {
+      openAccountModal('signin');
+      throw new Error('sign in or register first');
     }
-    flashBanner('tx-banner', `Signing ${method}...`);
-    let txHash = '';
-    if (st.wallet.mode === 'webcli') {
-      const r = await webcliPopup('circle_call', { circle_id: cid, method, params, amount_raw: String(amountRaw), ou: String(ou) });
-      txHash = r.tx_hash || '';
-    } else {
-      txHash = await submitLocalTx(cid, amountRaw, ou, 'circle_call', method, JSON.stringify(params));
-    }
-    flashBanner('tx-banner', `${method} submitted (${txHash ? txHash.slice(0, 12) : 'ok'}...), confirming on-chain...`);
-    if (txHash) await waitTxConfirmed(txHash, 'circle_call');
+    flashBanner('tx-banner', `Submitting ${method}...`);
+    const txHash = await submitSignedTx(st.account, cid, amountRaw, ou, 'circle_call', method, JSON.stringify(params));
+    flashBanner('tx-banner', `${method} submitted (${txHash.slice(0, 12)}...), confirming on-chain...`);
+    await waitTxConfirmed(txHash, 'circle_call');
     st.viewCache.clear();
     st.balCache.clear();
+    st.acctCache.clear();
     await walkShards();
-    await refreshIdentityContext();
+    await refreshAccountContext();
     flashBanner('tx-banner', `${method} confirmed on-chain.`, 'ok');
     setTimeout(() => flashBanner('tx-banner', ''), 5000);
     await render();
@@ -744,7 +802,7 @@
         <div class="form-row">
           <button type="button" id="nt-submit" class="btn btn-primary">Publish Topic</button>
           <button type="button" id="nt-cancel" class="btn">Cancel</button>
-          <span class="muted">${eff ? `Posting as ${shortAddr(eff)}` : 'Connect wallet to publish'}</span>
+          <span class="muted">${eff ? `Posting as ${st.account.handle ? '@' + st.account.handle : shortAddr(eff)}` : 'Sign in or register to publish'}</span>
         </div>
       </div>
       <table class="board">
@@ -762,7 +820,7 @@
     const tBtn = $('toggle-compose');
     if (tBtn) {
       tBtn.onclick = () => {
-        if (!effectiveAddr()) return openWalletModal();
+        if (!effectiveAddr()) return openAccountModal('register');
         $('compose-panel').hidden = !$('compose-panel').hidden;
         if (!$('compose-panel').hidden) $('nt-title').focus();
       };
@@ -799,7 +857,7 @@
     const rp = await view(route.active.circle, 'get_replies', [tid, offset, 50]);
     const cats = route.active.meta.categories || [];
     const eff = effectiveAddr();
-    const isMod = st.userRole >= 1 && (st.wallet.mode === 'webcli' || !st.wallet.mainAddress);
+    const isMod = st.userRole >= 1;
     const writable = !route.active.meta.archived;
     const decThTitle = th.hidden ? '[hidden]' : await e2eDecrypt(th.title);
     const decThBody = th.hidden ? '[hidden by moderator]' : await e2eDecrypt(th.body);
@@ -813,7 +871,7 @@
           <td class="post-author">
             <a class="uname" href="${esc(routeHref(`/u/${opts.author}`))}">${esc(opts.name || shortAddr(opts.author))}</a>
             <div class="rank">${esc(ROLE[opts.role] || 'Member')}</div>
-            <div class="stat"><span class="badge bal hidden" data-bal="${esc(opts.author)}" data-bal-prefix="Balance: "></span></div>
+            <div class="stat"><span class="badge bal hidden" data-bal="${esc(opts.author)}" data-bal-prefix="Weight: "></span></div>
             <div class="stat">Score: ${opts.score}</div>
             <div class="stat">Tips: ${esc(fmtUnit(opts.tips))}</div>
             <div class="addr">${esc(opts.author)}</div>
@@ -899,8 +957,8 @@
           <textarea id="rp-body" class="input" rows="4" maxlength="2048" placeholder="Write a reply..."></textarea>
           <input id="rp-media" class="input" type="text" maxlength="256" placeholder="Optional media path (/media/...)">
           <div class="form-row">
-            <button type="button" id="rp-submit" class="btn btn-primary">${eff ? 'Post Reply' : 'Connect Wallet to Reply'}</button>
-            <span class="muted">${eff ? `Replying as ${shortAddr(eff)}` : 'Sign directly via webcli or linked browser posting key.'}</span>
+            <button type="button" id="rp-submit" class="btn btn-primary">${eff ? 'Post Reply' : 'Sign In / Register to Reply'}</button>
+            <span class="muted">${eff ? `Replying as ${st.account.handle ? '@' + st.account.handle : shortAddr(eff)}` : 'Persistent on-chain forum account, works across devices with zero downloads.'}</span>
           </div>
         </div>`;
     }
@@ -911,14 +969,8 @@
       const tag = $('reply-parent-tag');
       const clr = $('reply-parent-clear');
       if (!tag) return;
-      if (seq > 0) {
-        tag.textContent = `Replying to #${seq}`;
-        tag.hidden = false;
-        clr.hidden = false;
-      } else {
-        tag.hidden = true;
-        clr.hidden = true;
-      }
+      if (seq > 0) { tag.textContent = `Replying to #${seq}`; tag.hidden = false; clr.hidden = false; }
+      else { tag.hidden = true; clr.hidden = true; }
     };
     const clrBtn = $('reply-parent-clear');
     if (clrBtn) clrBtn.onclick = () => setReplyParent(0);
@@ -998,7 +1050,7 @@
     const rpSubmit = $('rp-submit');
     if (rpSubmit) {
       rpSubmit.onclick = async () => {
-        if (!effectiveAddr()) return openWalletModal();
+        if (!effectiveAddr()) return openAccountModal('register');
         const rawBody = $('rp-body').value.trim();
         const media = $('rp-media').value.trim();
         if (!rawBody) return flashBanner('tx-banner', 'Reply text is required.', 'err');
@@ -1021,10 +1073,9 @@
 
   async function renderUser(addr) {
     const app = $('app');
-    const [results, bal, del] = await Promise.all([
+    const [results, holder] = await Promise.all([
       Promise.all(st.shards.map((s) => view(s.circle, 'get_user', [addr]).catch(() => null))),
-      fetchBalance(addr),
-      view(st.active.circle, 'get_delegate', [addr]).catch(() => null)
+      resolveHolderInfo(addr)
     ]);
     let name = '';
     let bio = '';
@@ -1047,18 +1098,18 @@
     }
     const isSelf = effectiveAddr() === addr && !st.active.meta.archived;
     app.innerHTML = `
-      <div class="cat-bar"><span>Profile</span><span>${esc(ROLE[role] || 'Member')}${banned ? ' [BANNED]' : ''}</span></div>
+      <div class="cat-bar"><span>Profile${holder.handle ? ` (@${esc(holder.handle)})` : ''}</span><span>${esc(ROLE[role] || 'Member')}${banned ? ' [BANNED]' : ''}</span></div>
       <table class="board">
         <tr><th class="th-label">Display Name</th><td>${esc(name || '(unset)')}</td></tr>
-        <tr><th>Address</th><td class="mono">${esc(addr)}</td></tr>
-        <tr><th>Live OCT Holder Balance</th><td><strong>${bal ? esc(fmtUnit(bal.raw)) : 'unavailable'}</strong></td></tr>
+        <tr><th>Forum Account Address</th><td class="mono">${esc(addr)}</td></tr>
+        <tr><th>Total Holder Weight</th><td><strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.verified ? ' <span class="badge verified">Verified Main Wallet</span>' : ''}</td></tr>
+        <tr><th>Forum Wallet Balance</th><td>${esc(fmtUnit(holder.posterRaw))}</td></tr>
+        ${holder.verified ? `<tr><th>Verified Main Wallet</th><td class="mono">${esc(holder.mainAddr)}</td></tr>` : ''}
         <tr><th>Bio</th><td>${esc(bio || '(none)')}</td></tr>
         <tr><th>Lifetime Posts</th><td>${posts}</td></tr>
         <tr><th>Lifetime Reputation</th><td>${rep}</td></tr>
         <tr><th>Tips Received</th><td>${esc(fmtUnit(tipsIn))}</td></tr>
         <tr><th>Tips Sent</th><td>${esc(fmtUnit(tipsOut))}</td></tr>
-        ${del?.poster ? `<tr><th>Delegated Poster Key</th><td class="mono">${esc(del.poster)}</td></tr>` : ''}
-        ${del?.main ? `<tr><th>Delegates To Main Identity</th><td class="mono"><a href="${esc(routeHref(`/u/${del.main}`))}">${esc(del.main)}</a></td></tr>` : ''}
       </table>
       ${isSelf ? `
       <div class="box form-grid">
@@ -1087,8 +1138,8 @@
       view(route.active.circle, 'get_flags', [0, 30]),
       view(route.active.circle, 'get_mod_log', [0, 30])
     ]);
-    const isAdmin = st.userRole >= 2 && (st.wallet.mode === 'webcli' || !st.wallet.mainAddress);
-    const isMod = st.userRole >= 1 && (st.wallet.mode === 'webcli' || !st.wallet.mainAddress);
+    const isAdmin = st.userRole >= 2;
+    const isMod = st.userRole >= 1;
     const flagRows = fl.flags.length
       ? fl.flags.map((f) => `<tr>
           <td>#${f.fid}</td>
@@ -1210,8 +1261,8 @@
         </div>
         <label><input id="ln-ui" type="checkbox" checked> Upload built-in on-chain Circle UI (/index.html)</label>
         <div class="form-row">
-          <button type="button" id="ln-go" class="btn btn-primary">${eff ? 'Deploy Forum On-Chain' : 'Connect Wallet to Deploy'}</button>
-          <span class="muted">Deploys audited 34 KB wasm_v1 program (~0.75 OCT deploy + init + UI).</span>
+          <button type="button" id="ln-go" class="btn btn-primary">${eff ? 'Deploy Forum On-Chain' : 'Sign In to Deploy'}</button>
+          <span class="muted">Deploys audited 33 KB wasm_v1 program (~0.75 OCT deploy + init + UI).</span>
         </div>
         <div id="ln-out" class="code-box" hidden></div>
         <details>
@@ -1235,7 +1286,7 @@
     syncUi();
 
     $('ln-go').onclick = async () => {
-      if (!effectiveAddr()) return openWalletModal();
+      if (!st.account.signedIn) return openAccountModal('signin');
       const mode = $('ln-mode').value;
       const title = $('ln-title').value.trim();
       const desc = $('ln-desc').value.trim();
@@ -1267,62 +1318,42 @@
         const salt = isEnc ? randHex(16) : '';
         const keyId = $('ln-keyid').value.trim() || 'k1';
         const pad = $('ln-pad').value || '4k';
-        let cid = '';
 
-        if (st.wallet.mode === 'webcli') {
-          out.textContent = 'Confirm deployment in webcli popup...';
-          const payload = {
-            title, desc, cats,
-            sealed: isSealed, privacy_mode: pmode, gated, salt,
-            code_b64: codeB64, deploy_ou: String(deployOu)
-          };
-          if (uiBytes && !isSealed) {
+        out.textContent = 'Step 1/3: deploying wasm_v1 circle...';
+        const body = JSON.stringify({
+          runtime: 'wasm_v1',
+          privacy_class: isSealed ? 'sealed' : 'public',
+          browser_mode: isSealed ? 'native_sealed' : 'gateway_allowed',
+          resource_mode: isSealed ? 'sealed_read' : 'public_resources',
+          code_b64: codeB64,
+          policy_hash: null, members_root: null, export_policy: null,
+          limits: { max_stable_bytes: '33554432', max_assets_bytes: '33554432', max_inline_value: '65536', max_wasm_bytes: '33554432' }
+        });
+        const bal = await fetchBalance(st.account.address, true);
+        const nonce = (bal?.nonce || 0) + 1;
+        const cid = await deriveCircleId(st.account.address, nonce, body);
+        const depTx = await submitSignedTx(st.account, cid, '0', deployOu, 'deploy_circle', null, body, nonce);
+        out.textContent = `Step 1/3 confirming ${cid} (${depTx.slice(0, 12)}...)...`;
+        await waitTxConfirmed(depTx, 'deploy_circle');
+
+        out.textContent = 'Step 2/3: initializing forum metadata...';
+        const initTx = await submitSignedTx(st.account, cid, '0', 10000, 'circle_call', 'init', JSON.stringify([title, desc, cats, '', 1, pmode, gated ? 1 : 0, salt]));
+        await waitTxConfirmed(initTx, 'circle_call');
+
+        if (uiBytes) {
+          out.textContent = isSealed ? 'Step 3/3: encrypting & uploading sealed UI (OCRS1)...' : 'Step 3/3: uploading on-chain circle UI...';
+          if (isSealed) {
+            const enc = await encryptSealedBytes(cid, keyId, pass, uiBytes, pad);
+            const meta = JSON.stringify({ path: '/index.html', content_type: 'text/html', encoding: 'identity', key_id: keyId, plaintext_hash: enc.plaintext_hash, padding_class: pad, metadata_mode: 'reveal' });
+            const uTx = await submitSignedTx(st.account, cid, '0', assetOu(enc.ciphertext_b64.length), 'circle_asset_put_encrypted', enc.ciphertext_b64, meta);
+            await waitTxConfirmed(uTx, 'circle_asset_put_encrypted');
+          } else {
             const b64 = bytesToB64(uiBytes);
-            payload.ui_plain_b64 = b64;
-            payload.ui_ou = String(assetOu(b64.length));
-          } else if (uiBytes && isSealed) {
-            payload.ui_sealed_spec = { plain_b64: bytesToB64(uiBytes), passphrase: pass, key_id: keyId, padding_class: pad };
-          }
-          const r = await webcliPopup('launch_forum', payload);
-          cid = r.circle_id;
-        } else {
-          out.textContent = 'Step 1/3: deploying wasm_v1 circle...';
-          const body = JSON.stringify({
-            runtime: 'wasm_v1',
-            privacy_class: isSealed ? 'sealed' : 'public',
-            browser_mode: isSealed ? 'native_sealed' : 'gateway_allowed',
-            resource_mode: isSealed ? 'sealed_read' : 'public_resources',
-            code_b64: codeB64,
-            policy_hash: null, members_root: null, export_policy: null,
-            limits: { max_stable_bytes: '33554432', max_assets_bytes: '33554432', max_inline_value: '65536', max_wasm_bytes: '33554432' }
-          });
-          const bal = await fetchBalance(st.wallet.address, true);
-          const nonce = (bal?.nonce || 0) + 1;
-          cid = await deriveCircleId(st.wallet.address, nonce, body);
-          const depTx = await submitLocalTx(cid, '0', deployOu, 'deploy_circle', null, body, nonce);
-          out.textContent = `Step 1/3 confirming ${cid} (${depTx.slice(0, 12)}...)...`;
-          await waitTxConfirmed(depTx, 'deploy_circle');
-
-          out.textContent = 'Step 2/3: initializing forum metadata...';
-          const initTx = await submitLocalTx(cid, '0', 10000, 'circle_call', 'init', JSON.stringify([title, desc, cats, '', 1, pmode, gated ? 1 : 0, salt]));
-          await waitTxConfirmed(initTx, 'circle_call');
-
-          if (uiBytes) {
-            out.textContent = isSealed ? 'Step 3/3: encrypting & uploading sealed UI (OCRS1)...' : 'Step 3/3: uploading on-chain circle UI...';
-            if (isSealed) {
-              const enc = await encryptSealedBytes(cid, keyId, pass, uiBytes, pad);
-              const meta = JSON.stringify({ path: '/index.html', content_type: 'text/html', encoding: 'identity', key_id: keyId, plaintext_hash: enc.plaintext_hash, padding_class: pad, metadata_mode: 'reveal' });
-              const uTx = await submitLocalTx(cid, '0', assetOu(enc.ciphertext_b64.length), 'circle_asset_put_encrypted', enc.ciphertext_b64, meta);
-              await waitTxConfirmed(uTx, 'circle_asset_put_encrypted');
-            } else {
-              const b64 = bytesToB64(uiBytes);
-              const meta = JSON.stringify({ path: '/index.html', content_type: 'text/html', encoding: 'identity' });
-              const uTx = await submitLocalTx(cid, '0', assetOu(b64.length), 'circle_asset_put', b64, meta);
-              await waitTxConfirmed(uTx, 'circle_asset_put');
-            }
+            const meta = JSON.stringify({ path: '/index.html', content_type: 'text/html', encoding: 'identity' });
+            const uTx = await submitSignedTx(st.account, cid, '0', assetOu(b64.length), 'circle_asset_put', b64, meta);
+            await waitTxConfirmed(uTx, 'circle_asset_put');
           }
         }
-
         out.innerHTML = `Forum deployed: <strong>${esc(cid)}</strong>\n` +
           (isSealed
             ? `Open in Octra webcli Circles: oct://${esc(cid)}/index.html (with your passphrase)`
@@ -1335,178 +1366,380 @@
     };
   }
 
-  function openWalletModal(initialTab = null) {
+  function stopRegPoll() {
+    if (st.regPollTimer) { clearInterval(st.regPollTimer); st.regPollTimer = null; }
+  }
+
+  function closeAccountModal() {
+    stopRegPoll();
+    $('wallet-modal').classList.add('hidden');
+  }
+
+  function openAccountModal(initialTab = null) {
+    stopRegPoll();
     const modal = $('wallet-modal');
     modal.classList.remove('hidden');
-    let tab = initialTab || (st.wallet.mode === 'local' ? 'local' : 'webcli');
+    let pending = loadPendingReg();
+    let tab = st.account.signedIn ? 'account' : (initialTab || (pending ? 'register' : 'signin'));
 
     const draw = async () => {
+      stopRegPoll();
       const body = $('wm-body');
-      const eff = effectiveAddr();
-      const bal = eff ? await fetchBalance(eff) : null;
-      const keyBal = st.wallet.mode === 'local' ? await fetchBalance(st.wallet.address) : null;
-      const linkedMain = st.wallet.mode === 'local' ? st.wallet.mainAddress : '';
-
-      body.innerHTML = `
-        <div class="tab-bar">
-          <button type="button" class="tab-btn${tab === 'webcli' ? ' active' : ''}" id="wm-tab-webcli">webcli Popup (Main Wallet)</button>
-          <button type="button" class="tab-btn${tab === 'local' ? ' active' : ''}" id="wm-tab-local">Delegated Browser Key</button>
-        </div>
-        ${eff ? `<div class="code-box">Active Identity: <strong>${esc(eff)}</strong>\nHolder Balance: ${bal ? esc(fmtUnit(bal.raw)) : 'checking...'}\nMode: ${st.wallet.mode === 'webcli' ? 'Octra webcli popup' : (linkedMain ? `Delegated browser key (${shortAddr(st.wallet.address)})` : 'Standalone browser key')}</div>` : ''}
-        <div id="wm-pane"></div>
-        <div id="wm-msg" class="muted"></div>`;
-
-      $('wm-tab-webcli').onclick = () => { tab = 'webcli'; draw(); };
-      $('wm-tab-local').onclick = () => { tab = 'local'; draw(); };
-
-      const pane = $('wm-pane');
-      const setMsg = (m) => { $('wm-msg').textContent = m; };
-
-      if (tab === 'webcli') {
-        pane.innerHTML = `
+      if (st.account.signedIn) {
+        $('wm-title').textContent = st.account.handle ? `Account @${st.account.handle}` : 'Forum Account';
+        const holder = await resolveHolderInfo(st.account.address);
+        body.innerHTML = `
+          <div class="code-box">Username: <strong>${esc(st.account.handle ? '@' + st.account.handle : '(imported key)')}</strong>
+Account Address: ${esc(st.account.address)}
+Account Balance: <strong>${esc(fmtUnit(holder.posterRaw))}</strong> (pays tx fees and tips)
+${holder.verified ? `Verified Main Wallet: ${esc(holder.mainAddr)}\nTotal Holder Weight: <strong>${esc(fmtUnit(holder.totalRaw))} ✓</strong>` : 'Main Wallet: not bound via funding memo'}</div>
+          <div class="copy-row">
+            <span class="copy-val">${esc(st.account.address)}</span>
+            <button type="button" id="ac-copy-addr" class="btn btn-sm">Copy Address (Top Up)</button>
+          </div>
           <div class="form-grid">
-            <div class="muted">Signs every transaction directly from your real local Octra <code>webcli</code> wallet via a popup confirmation window. Your keys never leave <code>webcli</code>.</div>
-            <div>
-              <label class="field-label" for="wm-url">Local webcli URL</label>
-              <input id="wm-url" class="input" type="url" value="${esc(st.wallet.webcliUrl)}">
-            </div>
+            <strong>Withdraw OCT</strong>
             <div class="form-row">
-              <button type="button" id="wm-webcli-go" class="btn btn-primary">Connect via webcli</button>
-              ${st.wallet.mode === 'webcli' ? '<button type="button" id="wm-disconnect" class="btn btn-danger">Disconnect</button>' : ''}
+              <input id="wd-to" class="input flex-1" type="text" placeholder="Recipient address (oct...)" value="${esc(holder.mainAddr || '')}">
+              <input id="wd-amt" class="input input-inline" type="text" placeholder="OCT (e.g. 0.5)">
+              <button type="button" id="wd-go" class="btn btn-primary">Send</button>
             </div>
-            <div class="code-box">One-time setup (zero changes to webcli repo):
-Copy webcli/sign.html from octralex/octra-forum into your local webcli/static/ folder, unlock webcli, then click Connect above.</div>
-          </div>`;
-        $('wm-webcli-go').onclick = async () => {
-          st.wallet.webcliUrl = $('wm-url').value.trim() || 'http://127.0.0.1:8420';
-          saveWalletState();
-          setMsg('Opening webcli signer popup...');
-          try {
-            const r = await webcliPopup('connect', {});
-            if (!CIRCLE_RE.test(r.address || '')) throw new Error('webcli returned no address');
-            st.wallet.mode = 'webcli';
-            st.wallet.address = r.address;
-            st.wallet.mainAddress = '';
-            saveWalletState();
-            await refreshIdentityContext();
-            modal.classList.add('hidden');
-            render();
-          } catch (err) { setMsg(err.message || String(err)); }
-        };
-        const disc = $('wm-disconnect');
-        if (disc) disc.onclick = () => {
-          st.wallet.mode = 'none'; st.wallet.address = ''; st.wallet.mainAddress = '';
-          saveWalletState(); refreshIdentityContext(); draw(); render();
-        };
-      } else {
-        pane.innerHTML = `
-          <div class="form-grid">
-            <div class="muted">Post, reply, vote, and tip in 1 click from this browser using a local Ed25519 key. Link it once to your main <code>webcli</code> wallet via <code>link_poster</code> so every post carries your real main identity, OCT holder weight, and tip routing.</div>
-            ${st.wallet.mode === 'local' ? `
-              <div class="code-box">Browser Key: ${esc(st.wallet.address)} (${keyBal ? esc(fmtUnit(keyBal.raw)) : '...'} for tx fees)
-Linked Main Identity: ${linkedMain ? esc(linkedMain) : 'Not linked yet (posts attributed to browser key)'}</div>
-              <div class="form-row">
-                <button type="button" id="wm-link-webcli" class="btn btn-primary">Link to Main webcli Wallet</button>
-                <button type="button" id="wm-copy-link" class="btn">Copy link_poster CLI</button>
-                <button type="button" id="wm-export" class="btn">Export wallet.json</button>
-                <button type="button" id="wm-clear" class="btn btn-danger">Forget Key</button>
-              </div>
-              <label><input type="checkbox" id="wm-persist"${st.wallet.persist ? ' checked' : ''}> Keep browser key in localStorage on this device</label>
-            ` : `
-              <div class="form-row">
-                <button type="button" id="wm-gen" class="btn btn-primary">Generate Browser Posting Key</button>
-              </div>
-              <div>
-                <label class="field-label" for="wm-import-txt">Or import Octra wallet.json</label>
-                <textarea id="wm-import-txt" class="input" rows="3" placeholder='{"private_key":"...","public_key":"...","address":"oct..."}'></textarea>
-              </div>
-              <div class="form-row">
-                <button type="button" id="wm-import-go" class="btn">Import Key</button>
-              </div>
-            `}
-          </div>`;
+          </div>
+          ${st.account.handle ? `
+          <details>
+            <summary class="muted">Change forum password (re-encrypts on-chain vault)</summary>
+            <div class="form-grid mt-8">
+              <input id="cp-pass1" class="input" type="password" placeholder="New password (min 8 chars)" autocomplete="new-password">
+              <input id="cp-pass2" class="input" type="password" placeholder="Confirm new password" autocomplete="new-password">
+              <div class="form-row"><button type="button" id="cp-go" class="btn">Update On-Chain Vault</button></div>
+            </div>
+          </details>` : ''}
+          <div class="form-row">
+            <button type="button" id="ac-export" class="btn">Export Backup JSON</button>
+            <button type="button" id="ac-logout" class="btn btn-danger">Sign Out</button>
+          </div>
+          <div id="wm-msg"></div>`;
 
-        const gen = $('wm-gen');
-        if (gen) gen.onclick = async () => {
+        const setMsg = (txt, cls = 'status-wait') => {
+          const el = $('wm-msg');
+          el.className = txt ? cls : '';
+          el.textContent = txt;
+        };
+        $('ac-copy-addr').onclick = async () => {
+          try { await navigator.clipboard.writeText(st.account.address); } catch (_) {}
+          setMsg('Copied account address. Send OCT here anytime to top up.', 'status-ok');
+        };
+        $('wd-go').onclick = async () => {
+          const to = $('wd-to').value.trim();
+          const raw = parseOctRaw($('wd-amt').value.trim());
+          if (!CIRCLE_RE.test(to)) return setMsg('Invalid recipient Octra address.', 'status-err');
+          if (!raw || BigInt(raw) <= 0n) return setMsg('Enter a valid OCT amount.', 'status-err');
           try {
-            const k = await generateBrowserKey();
-            st.wallet.mode = 'local';
-            st.wallet.address = k.address;
-            st.wallet.privB64 = k.privB64;
-            st.wallet.pubB64 = k.pubB64;
-            st.wallet.cryptoKey = k.cryptoKey;
-            st.wallet.persist = true;
-            saveWalletState();
-            await refreshIdentityContext();
+            $('wd-go').disabled = true;
+            setMsg('Submitting withdrawal...', 'status-wait');
+            const h = await submitSignedTx(st.account, to, raw, 1000, 'standard');
+            setMsg(`Submitted (${h.slice(0, 12)}...), confirming...`, 'status-wait');
+            await waitTxConfirmed(h, 'standard');
+            st.balCache.clear();
+            await updateHeaderButton();
+            setMsg('Withdrawal confirmed on-chain.', 'status-ok');
             draw();
-            render();
-          } catch (err) { setMsg(err.message || String(err)); }
+          } catch (err) { setMsg(err.message || String(err), 'status-err'); $('wd-go').disabled = false; }
         };
-        const imp = $('wm-import-go');
-        if (imp) imp.onclick = async () => {
+        const cpGo = $('cp-go');
+        if (cpGo) cpGo.onclick = async () => {
+          const p1 = $('cp-pass1').value;
+          const p2 = $('cp-pass2').value;
+          if (p1.length < 8) return setMsg('Password must be at least 8 characters.', 'status-err');
+          if (p1 !== p2) return setMsg('Passwords do not match.', 'status-err');
           try {
-            const j = JSON.parse($('wm-import-txt').value.trim());
-            const key = await importEd25519Key(j.private_key);
-            const pubBytes = b64ToBytes(j.public_key);
-            const addr = CIRCLE_RE.test(j.address || '') ? j.address : await deriveAddressFromPub(pubBytes);
-            st.wallet.mode = 'local';
-            st.wallet.address = addr;
-            st.wallet.privB64 = j.private_key;
-            st.wallet.pubB64 = j.public_key;
-            st.wallet.cryptoKey = key;
-            st.wallet.persist = true;
-            saveWalletState();
-            await refreshIdentityContext();
-            draw();
-            render();
-          } catch (err) { setMsg(`Invalid wallet JSON: ${err.message}`); }
+            cpGo.disabled = true;
+            setMsg('Re-encrypting vault and updating on-chain...', 'status-wait');
+            const newVault = await encryptVault(b64ToBytes(st.account.privB64), b64ToBytes(st.account.pubB64), p1);
+            await executeCircleCall('register_account', [st.account.handle, newVault, st.account.mainAddr || '', st.account.proofTx || '']);
+            setMsg('Password updated on-chain.', 'status-ok');
+          } catch (err) { setMsg(err.message || String(err), 'status-err'); }
+          finally { cpGo.disabled = false; }
         };
-        const lkW = $('wm-link-webcli');
-        if (lkW) lkW.onclick = async () => {
-          try {
-            setMsg('Confirm link_poster in webcli popup...');
-            const r = await webcliPopup('circle_call', {
-              circle_id: st.active.circle,
-              method: 'link_poster',
-              params: [st.wallet.address],
-              amount_raw: '0',
-              ou: '10000'
-            });
-            setMsg('Waiting for link_poster confirmation...');
-            if (r.tx_hash) await waitTxConfirmed(r.tx_hash, 'circle_call');
-            st.viewCache.clear();
-            await refreshIdentityContext();
-            setMsg(`Linked to main wallet ${st.wallet.mainAddress || r.address}!`);
-            draw();
-            render();
-          } catch (err) { setMsg(err.message || String(err)); }
-        };
-        const cpL = $('wm-copy-link');
-        if (cpL) cpL.onclick = async () => {
-          const cmd = `node cli/forum.mjs link-poster ${st.wallet.address} --circle ${st.active.circle} --wallet ./wallet.json`;
-          try { await navigator.clipboard.writeText(cmd); } catch (_) {}
-          setMsg(`Copied: ${cmd}`);
-        };
-        const exp = $('wm-export');
-        if (exp) exp.onclick = () => {
+        $('ac-export').onclick = () => {
           const blob = new Blob([JSON.stringify({
-            private_key: st.wallet.privB64,
-            public_key: st.wallet.pubB64,
-            address: st.wallet.address
+            handle: st.account.handle,
+            address: st.account.address,
+            private_key: st.account.privB64,
+            public_key: st.account.pubB64
           }, null, 2)], { type: 'application/json' });
           const a = document.createElement('a');
           a.href = URL.createObjectURL(blob);
-          a.download = `octra-poster-${st.wallet.address.slice(0, 10)}.json`;
+          a.download = `octra-forum-${st.account.handle || st.account.address.slice(0, 10)}.json`;
           a.click();
         };
-        const clr = $('wm-clear');
-        if (clr) clr.onclick = () => {
-          st.wallet.mode = 'none'; st.wallet.address = ''; st.wallet.mainAddress = '';
-          st.wallet.privB64 = ''; st.wallet.pubB64 = ''; st.wallet.cryptoKey = null; st.wallet.persist = false;
-          saveWalletState(); refreshIdentityContext(); draw(); render();
+        $('ac-logout').onclick = async () => {
+          st.account = { signedIn: false, handle: '', address: '', mainAddr: '', proofTx: '', verifiedMain: false, privB64: '', pubB64: '', cryptoKey: null, persist: false };
+          saveSession();
+          await refreshAccountContext();
+          closeAccountModal();
+          render();
         };
-        const pers = $('wm-persist');
-        if (pers) pers.onchange = () => { st.wallet.persist = pers.checked; saveWalletState(); };
+        return;
+      }
+
+      $('wm-title').textContent = 'Sign In or Register';
+      body.innerHTML = `
+        <div class="tab-bar">
+          <button type="button" class="tab-btn${tab === 'signin' ? ' active' : ''}" id="wm-tab-in">Sign In</button>
+          <button type="button" class="tab-btn${tab === 'register' ? ' active' : ''}" id="wm-tab-reg">Register New Account</button>
+        </div>
+        <div id="wm-pane"></div>
+        <div id="wm-msg"></div>`;
+
+      $('wm-tab-in').onclick = () => { tab = 'signin'; draw(); };
+      $('wm-tab-reg').onclick = () => { tab = 'register'; draw(); };
+      const pane = $('wm-pane');
+      const setMsg = (txt, cls = 'status-wait') => {
+        const el = $('wm-msg');
+        el.className = txt ? cls : '';
+        el.textContent = txt;
+      };
+
+      if (tab === 'signin') {
+        pane.innerHTML = `
+          <div class="form-grid">
+            <div class="muted">Your encrypted forum wallet lives permanently inside the on-chain Circle. Sign in from any browser or device with your username and password.</div>
+            <div>
+              <label class="field-label" for="si-user">Username or Account Address</label>
+              <input id="si-user" class="input" type="text" placeholder="e.g. alex" autocomplete="username">
+            </div>
+            <div>
+              <label class="field-label" for="si-pass">Password</label>
+              <input id="si-pass" class="input" type="password" placeholder="your forum password" autocomplete="current-password">
+            </div>
+            <label><input type="checkbox" id="si-persist" checked> Stay signed in on this browser</label>
+            <div class="form-row">
+              <button type="button" id="si-go" class="btn btn-primary">Sign In</button>
+            </div>
+            <details>
+              <summary class="muted">Advanced: sign in with raw wallet.json</summary>
+              <div class="form-grid mt-8">
+                <textarea id="si-raw" class="input" rows="3" placeholder='{"private_key":"...","public_key":"...","address":"oct..."}'></textarea>
+                <div class="form-row"><button type="button" id="si-raw-go" class="btn">Import Key</button></div>
+              </div>
+            </details>
+          </div>`;
+
+        const doSignIn = async () => {
+          const q = $('si-user').value.trim();
+          const pw = $('si-pass').value;
+          if (!q || !pw) return setMsg('Enter username and password.', 'status-err');
+          try {
+            $('si-go').disabled = true;
+            setMsg('Fetching encrypted account from Circle...', 'status-wait');
+            const acc = await findAccount(q, true);
+            if (!acc || !acc.exists || !acc.vault) throw new Error('Account not found on-chain.');
+            setMsg('Decrypting account key locally...', 'status-wait');
+            const k = await decryptVault(acc.vault, pw);
+            if (k.address !== acc.poster) throw new Error('Account key mismatch.');
+            st.account = {
+              signedIn: true,
+              handle: acc.handle || '',
+              address: k.address,
+              mainAddr: acc.main_addr || '',
+              proofTx: acc.proof_tx || '',
+              verifiedMain: false,
+              privB64: k.privB64,
+              pubB64: k.pubB64,
+              cryptoKey: k.cryptoKey,
+              persist: $('si-persist').checked
+            };
+            saveSession();
+            await refreshAccountContext();
+            closeAccountModal();
+            flashBanner('tx-banner', `Signed in as @${st.account.handle}.`, 'ok');
+            setTimeout(() => flashBanner('tx-banner', ''), 4000);
+            render();
+          } catch (err) {
+            setMsg(err.message === 'The operation failed for an operation-specific reason' ? 'Wrong password.' : (err.message || String(err)), 'status-err');
+            $('si-go').disabled = false;
+          }
+        };
+        $('si-go').onclick = doSignIn;
+        $('si-pass').onkeydown = (e) => { if (e.key === 'Enter') doSignIn(); };
+        $('si-raw-go').onclick = async () => {
+          try {
+            const j = JSON.parse($('si-raw').value.trim());
+            const cryptoKey = await importEd25519Key(j.private_key);
+            const pubBytes = b64ToBytes(j.public_key);
+            const address = CIRCLE_RE.test(j.address || '') ? j.address : await deriveAddressFromPub(pubBytes);
+            st.account = {
+              signedIn: true, handle: j.handle || '', address,
+              mainAddr: '', proofTx: '', verifiedMain: false,
+              privB64: j.private_key, pubB64: j.public_key, cryptoKey,
+              persist: $('si-persist').checked
+            };
+            saveSession();
+            await refreshAccountContext();
+            closeAccountModal();
+            render();
+          } catch (err) { setMsg(`Invalid wallet JSON: ${err.message}`, 'status-err'); }
+        };
+      } else {
+        if (!pending) {
+          pane.innerHTML = `
+            <div class="form-grid">
+              <div class="muted">Creates a persistent on-chain forum wallet encrypted with your password. Fund it once from your regular Octra wallet (e.g. <code>webcli</code> → <strong>send</strong>) — zero downloads, works on every device.</div>
+              <div>
+                <label class="field-label" for="rg-handle">Username (3–32 chars: letters, numbers, _ or -)</label>
+                <input id="rg-handle" class="input" type="text" maxlength="32" placeholder="e.g. alex" autocomplete="username">
+              </div>
+              <div>
+                <label class="field-label" for="rg-p1">Forum Password (min 8 chars, encrypts your key locally)</label>
+                <input id="rg-p1" class="input" type="password" placeholder="choose a strong password" autocomplete="new-password">
+              </div>
+              <div>
+                <label class="field-label" for="rg-p2">Confirm Password</label>
+                <input id="rg-p2" class="input" type="password" placeholder="repeat password" autocomplete="new-password">
+              </div>
+              <label><input type="checkbox" id="rg-persist" checked> Stay signed in on this browser</label>
+              <div class="form-row">
+                <button type="button" id="rg-next" class="btn btn-primary">Continue to Fund Account</button>
+              </div>
+            </div>`;
+
+          $('rg-next').onclick = async () => {
+            const handle = $('rg-handle').value.trim();
+            const p1 = $('rg-p1').value;
+            const p2 = $('rg-p2').value;
+            if (!HANDLE_RE.test(handle)) return setMsg('Username must be 3–32 chars (letters, numbers, _ or -).', 'status-err');
+            if (p1.length < 8) return setMsg('Password must be at least 8 characters.', 'status-err');
+            if (p1 !== p2) return setMsg('Passwords do not match.', 'status-err');
+            try {
+              $('rg-next').disabled = true;
+              setMsg('Checking username availability...', 'status-wait');
+              const existing = await findAccount(handle, true);
+              if (existing && existing.exists) throw new Error(`Username "${handle}" is already taken.`);
+              setMsg('Generating and encrypting your in-circle account key...', 'status-wait');
+              const kp = await generateKeypair();
+              const vault = await encryptVault(kp.privRaw, kp.pubRaw, p1);
+              pending = {
+                handle,
+                address: kp.address,
+                privB64: kp.privB64,
+                pubB64: kp.pubB64,
+                vault,
+                persist: $('rg-persist').checked
+              };
+              savePendingReg(pending);
+              draw();
+            } catch (err) {
+              setMsg(err.message || String(err), 'status-err');
+              $('rg-next').disabled = false;
+            }
+          };
+        } else {
+          const memo = `octra-forum:${pending.handle}`;
+          pane.innerHTML = `
+            <div class="form-grid">
+              <div class="muted">In your Octra wallet (e.g. <code>webcli</code> → <strong>send</strong> tab), send <strong>1 OCT</strong> (or at least 0.05 OCT) to your new forum account below. Your OCT stays 100% yours for posting fees &amp; tipping and can be withdrawn back anytime.</div>
+              <div>
+                <div class="field-label">1. Recipient Address</div>
+                <div class="copy-row">
+                  <span class="copy-val">${esc(pending.address)}</span>
+                  <button type="button" id="rg-cp-addr" class="btn btn-sm">Copy</button>
+                </div>
+              </div>
+              <div>
+                <div class="field-label">2. Amount</div>
+                <div class="copy-row">
+                  <span class="copy-val">1 OCT <span class="muted">(min 0.05 OCT)</span></span>
+                </div>
+              </div>
+              <div>
+                <div class="field-label">3. Message (proves your main wallet's OCT holder weight)</div>
+                <div class="copy-row">
+                  <span class="copy-val">${esc(memo)}</span>
+                  <button type="button" id="rg-cp-memo" class="btn btn-sm">Copy</button>
+                </div>
+              </div>
+              <div id="rg-status" class="status-wait">Waiting for your transfer to confirm on-chain...</div>
+              <div class="form-row">
+                <button type="button" id="rg-check" class="btn btn-primary">Check Now</button>
+                <button type="button" id="rg-reset" class="btn">Start Over</button>
+              </div>
+            </div>`;
+
+          $('rg-cp-addr').onclick = async () => { try { await navigator.clipboard.writeText(pending.address); } catch (_) {} $('rg-cp-addr').textContent = 'Copied'; };
+          $('rg-cp-memo').onclick = async () => { try { await navigator.clipboard.writeText(memo); } catch (_) {} $('rg-cp-memo').textContent = 'Copied'; };
+          $('rg-reset').onclick = () => { stopRegPoll(); savePendingReg(null); pending = null; draw(); };
+
+          let busy = false;
+          const pollFunding = async () => {
+            if (busy || !pending) return;
+            busy = true;
+            try {
+              const acctInfo = await rpcCall('octra_account', [pending.address, 5]).catch(() => null);
+              const balRaw = BigInt(acctInfo?.balance_raw || 0);
+              if (balRaw < 20000n) {
+                const sEl = $('rg-status');
+                if (sEl) sEl.textContent = `Waiting for transfer to ${shortAddr(pending.address)}... (balance: ${fmtUnit(balRaw)})`;
+                busy = false;
+                return;
+              }
+              stopRegPoll();
+              const sEl = $('rg-status');
+              if (sEl) sEl.textContent = `Received ${fmtUnit(balRaw)}! Verifying funding transaction and registering @${pending.handle} on-chain...`;
+
+              let mainAddr = '';
+              let proofTx = '';
+              for (const t of (acctInfo?.recent_txs || [])) {
+                const full = await rpcCall('octra_transaction', [t.hash]).catch(() => null);
+                if (full && full.status === 'confirmed' && full.to === pending.address && full.message === memo && CIRCLE_RE.test(full.from || '')) {
+                  mainAddr = full.from;
+                  proofTx = full.tx_hash || t.hash;
+                  break;
+                }
+              }
+
+              const cryptoKey = await importEd25519Key(pending.privB64);
+              const signer = { address: pending.address, pubB64: pending.pubB64, cryptoKey };
+              const txHash = await submitSignedTx(signer, st.active.circle, '0', 10000, 'circle_call', 'register_account', JSON.stringify([pending.handle, pending.vault, mainAddr, proofTx]));
+              if (sEl) sEl.textContent = `Registering @${pending.handle} (${txHash.slice(0, 12)}...), waiting for epoch confirmation...`;
+              await waitTxConfirmed(txHash, 'circle_call');
+
+              st.account = {
+                signedIn: true,
+                handle: pending.handle,
+                address: pending.address,
+                mainAddr,
+                proofTx,
+                verifiedMain: Boolean(mainAddr && proofTx),
+                privB64: pending.privB64,
+                pubB64: pending.pubB64,
+                cryptoKey,
+                persist: pending.persist
+              };
+              savePendingReg(null);
+              pending = null;
+              saveSession();
+              st.viewCache.clear();
+              st.balCache.clear();
+              st.acctCache.clear();
+              await walkShards();
+              await refreshAccountContext();
+              closeAccountModal();
+              flashBanner('tx-banner', `Account @${st.account.handle} registered on-chain${mainAddr ? ` (holder weight linked to ${shortAddr(mainAddr)})` : ''}!`, 'ok');
+              setTimeout(() => flashBanner('tx-banner', ''), 6000);
+              render();
+            } catch (err) {
+              const sEl = $('rg-status');
+              if (sEl) { sEl.className = 'status-err'; sEl.textContent = `Registration error: ${err.message || err}`; }
+            } finally {
+              busy = false;
+            }
+          };
+
+          $('rg-check').onclick = pollFunding;
+          pollFunding();
+          st.regPollTimer = setInterval(pollFunding, 3500);
+        }
       }
     };
     draw();
@@ -1552,16 +1785,16 @@ Linked Main Identity: ${linkedMain ? esc(linkedMain) : 'Not linked yet (posts at
     e.preventDefault();
     navTo(routeHref('/search', { q: $('search-input').value.trim() }));
   };
-  $('wallet-btn').onclick = () => openWalletModal();
-  $('wm-close').onclick = () => $('wallet-modal').classList.add('hidden');
-  $('wallet-modal').onclick = (e) => { if (e.target === $('wallet-modal')) $('wallet-modal').classList.add('hidden'); };
+  $('wallet-btn').onclick = () => openAccountModal();
+  $('wm-close').onclick = closeAccountModal;
+  $('wallet-modal').onclick = (e) => { if (e.target === $('wallet-modal')) closeAccountModal(); };
 
   (async () => {
     try {
       const res = await fetch('/forum.config.json', { cache: 'no-store' });
       st.cfg = await res.json();
       applyTheme();
-      await restoreWalletState();
+      await restoreSession();
       const qCircle = new URLSearchParams(location.search).get('c') || '';
       if (qCircle && CIRCLE_RE.test(qCircle)) {
         st.customCircle = qCircle;
@@ -1571,7 +1804,7 @@ Linked Main Identity: ${linkedMain ? esc(linkedMain) : 'Not linked yet (posts at
       }
       await walkShards();
       st.active = st.shards[st.shards.length - 1];
-      await refreshIdentityContext();
+      await refreshAccountContext();
       await render();
     } catch (err) {
       $('app').innerHTML = `<div class="box">Failed to boot client: ${esc(err.message || err)}</div>`;

@@ -1,6 +1,6 @@
 {
   "name": "octra-forum",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "runtime": "wasm_v1",
   "license": "MIT",
   "config_url": "/forum.config.json",
@@ -10,6 +10,8 @@
   "asset_rpc_method": "circle_asset",
   "sealed_asset_rpc_method": "octra_circleAssetCiphertextAuth",
   "balance_rpc_method": "octra_balance",
+  "account_rpc_method": "octra_account",
+  "tx_rpc_method": "octra_transaction",
   "write_tx_op_type": "circle_call",
   "privacy_modes": {
     "0": "public",
@@ -22,6 +24,7 @@
     { "name": "get_thread", "params": ["tid:int"] },
     { "name": "get_replies", "params": ["tid:int", "offset:int", "limit:int (1..50)"] },
     { "name": "get_user", "params": ["addr:string"] },
+    { "name": "get_account", "params": ["handle_or_addr:string"] },
     { "name": "get_delegate", "params": ["addr:string"] },
     { "name": "get_member", "params": ["addr:string"] },
     { "name": "get_vote", "params": ["tt:int", "tid:int", "seq:int", "addr:string"] },
@@ -30,6 +33,7 @@
   ],
   "writes": [
     { "name": "init", "params": ["title", "description", "categories", "prev_circle", "shard_index", "privacy_mode?:0|1|2", "gated?:0|1", "salt?"] },
+    { "name": "register_account", "params": ["handle", "vault_blob", "main_addr?", "proof_tx?"] },
     { "name": "set_profile", "params": ["name", "bio"] },
     { "name": "link_poster", "params": ["poster_addr"] },
     { "name": "unlink_poster", "params": [] },
