@@ -154,7 +154,7 @@ Program Forum {
   emit Voted(tt, tid, sq, caller, d)
  }
  payable fn tip(tt: int, tid: int, sq: int) {
-  ok_user(caller)
+  require(self.archived == 0 && (self.bans[caller] == 0 || epoch >= self.bans[caller]), "usr")
   require(value > 0 && tid >= 1 && tid <= self.threads_n, "tip")
   if tt == 0 {
    let a = self.t_auth[tid]
