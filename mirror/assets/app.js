@@ -737,7 +737,7 @@
       <div id="compose-panel" class="box form-grid" hidden>
         <div class="form-row">
           <select id="nt-cat" class="input input-inline">${catOpts}</select>
-          <input id="nt-title" class="input" style="flex:1" type="text" maxlength="140" placeholder="Topic title">
+          <input id="nt-title" class="input flex-1" type="text" maxlength="140" placeholder="Topic title">
         </div>
         <textarea id="nt-body" class="input" rows="5" maxlength="4096" placeholder="Write your post (plain text or markdown, no raw HTML tags)..."></textarea>
         <input id="nt-media" class="input" type="text" maxlength="256" placeholder="Optional on-chain media path (/media/image.svg or oct://.../media/...)">
@@ -1107,7 +1107,7 @@
       <div class="box form-grid">
         <strong>Member Allowlist (Gated Forums)</strong>
         <div class="form-row">
-          <input id="mod-mem-addr" class="input" style="flex:1" placeholder="Member Octra address (oct...)">
+          <input id="mod-mem-addr" class="input flex-1" placeholder="Member Octra address (oct...)">
           <button type="button" id="mod-mem-add" class="btn btn-primary">Allow Member</button>
           <button type="button" id="mod-mem-del" class="btn btn-danger">Revoke</button>
         </div>
@@ -1216,7 +1216,7 @@
         <div id="ln-out" class="code-box" hidden></div>
         <details>
           <summary class="muted">Or deploy from terminal via zero-dependency CLI (cli/forum.mjs)</summary>
-          <div id="ln-cli" class="code-box" style="margin-top:8px"></div>
+          <div id="ln-cli" class="code-box mt-8"></div>
         </details>
       </div>`;
 

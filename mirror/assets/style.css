@@ -79,6 +79,8 @@ td.post-body-cell { padding: 12px 14px; vertical-align: top; }
 .field-label { display: block; font-size: 12px; font-weight: 600; color: #1e3557; margin-bottom: 4px; }
 .input, textarea.input, select.input { width: 100%; padding: 7px 9px; border: 1px solid var(--border); border-radius: 3px; font: 13px inherit; color: var(--text); background: #fff; }
 .input-inline { width: auto; min-width: 140px; }
+.flex-1 { flex: 1; }
+.mt-8 { margin-top: 8px; }
 .banner { background: #fef9c3; border: 1px solid #eab308; border-radius: 3px; color: #713f12; padding: 8px 12px; margin-bottom: 10px; font-size: 12px; display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; word-break: break-word; }
 .banner.ok { background: #dcfce7; border-color: #22c55e; color: #14532d; }
 .banner.err { background: #fee2e2; border-color: #ef4444; color: #991b1b; }
