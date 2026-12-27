@@ -78,11 +78,17 @@
   }
 
   class ForumRpcClient {
-    constructor(rpcUrl, ttlMs) {
-      this.rpcUrl = rpcUrl;
+    constructor(rpcUrls, ttlMs) {
+      const list = Array.isArray(rpcUrls) ? rpcUrls : [rpcUrls];
+      this.rpcUrls = list.map((u) => String(u || "").trim()).filter(Boolean);
+      this.activeIdx = 0;
       this.ttlMs = Number(ttlMs) > 0 ? Number(ttlMs) : 15000;
       this.cache = new Map();
       this.inflight = new Map();
+    }
+
+    get rpcUrl() {
+      return this.rpcUrls[this.activeIdx] || this.rpcUrls[0] || "";
     }
 
     _getCached(key) {
@@ -108,11 +114,14 @@
     async call(method, params) {
       const body = JSON.stringify({ jsonrpc: "2.0", id: 1, method, params });
       let lastErr = null;
-      for (let attempt = 0; attempt < 3; attempt++) {
+      const totalAttempts = Math.max(3, this.rpcUrls.length * 2);
+      for (let attempt = 0; attempt < totalAttempts; attempt++) {
+        const idx = (this.activeIdx + attempt) % this.rpcUrls.length;
+        const url = this.rpcUrls[idx];
         const ctrl = new AbortController();
         const timer = setTimeout(() => ctrl.abort(), 12000);
         try {
-          const resp = await fetch(this.rpcUrl, {
+          const resp = await fetch(url, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body,
@@ -125,18 +134,19 @@
           const data = await resp.json();
           if (data && data.error) {
             const code = data.error.code;
-            if ((code === -32012 || code === -32005) && attempt < 2) {
+            if ((code === -32012 || code === -32005) && attempt + 1 < totalAttempts) {
               await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
               continue;
             }
             throw new Error(data.error.message || "RPC error");
           }
+          this.activeIdx = idx;
           return data ? data.result : null;
         } catch (err) {
           clearTimeout(timer);
           lastErr = err;
-          if (attempt < 2) {
-            await new Promise((r) => setTimeout(r, 350 * (attempt + 1)));
+          if (attempt + 1 < totalAttempts) {
+            await new Promise((r) => setTimeout(r, 300 * Math.min(3, attempt + 1)));
           }
         }
       }

@@ -9,9 +9,6 @@ import time
 import urllib.request
 from pathlib import Path
 
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-
 B58_ALPH = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 _ESCAPES = {'"': '\\"', "\\": "\\\\", "\b": "\\b", "\f": "\\f", "\n": "\\n", "\r": "\\r", "\t": "\\t"}
 
@@ -158,27 +155,45 @@ def quote_call_ou(meta: dict) -> int:
 
 
 class RpcClient:
-    def __init__(self, rpc_url: str, user_agent: str = "forum-cli/1.0"):
-        self.rpc_url = rpc_url
+    def __init__(self, rpc_url: str | list[str], user_agent: str = "forum-cli/1.1"):
+        if isinstance(rpc_url, list):
+            self.rpc_urls = [u for u in rpc_url if u]
+        else:
+            self.rpc_urls = [rpc_url]
+        if not self.rpc_urls:
+            raise ValueError("At least one RPC URL is required")
+        self.rpc_url = self.rpc_urls[0]
         self.user_agent = user_agent
 
     def call(self, method: str, params: list, timeout: int = 30, retries: int = 3) -> dict:
         payload = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode()
-        last = {}
+        last_exc: Exception | None = None
+        last: dict = {}
         for attempt in range(retries):
-            req = urllib.request.Request(
-                self.rpc_url,
-                data=payload,
-                headers={"Content-Type": "application/json", "User-Agent": self.user_agent},
-            )
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                last = json.loads(resp.read().decode())
-            err = last.get("error")
-            if isinstance(err, dict) and err.get("code") in (-32012, -32005) and attempt + 1 < retries:
-                time.sleep(1.0)
-                continue
+            url = self.rpc_urls[attempt % len(self.rpc_urls)]
+            try:
+                req = urllib.request.Request(
+                    url,
+                    data=payload,
+                    headers={"Content-Type": "application/json", "User-Agent": self.user_agent},
+                )
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    last = json.loads(resp.read().decode())
+                err = last.get("error")
+                if isinstance(err, dict) and err.get("code") in (-32012, -32005) and attempt + 1 < retries:
+                    time.sleep(0.6 * (attempt + 1))
+                    continue
+                self.rpc_url = url
+                return last
+            except Exception as exc:
+                last_exc = exc
+                if attempt + 1 < retries:
+                    time.sleep(0.5 * (attempt + 1))
+        if last:
             return last
-        return last
+        if last_exc:
+            raise last_exc
+        return {}
 
     def view(self, program_addr: str, method: str, params: list) -> str:
         resp = self.call("contract_call", [program_addr, method, params])
@@ -217,6 +232,9 @@ class RpcClient:
 
 class Signer:
     def __init__(self, rpc: RpcClient, priv_b64: str, pub_b64: str, address: str):
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
         self.rpc = rpc
         self.address = address
         self.pub_b64 = pub_b64

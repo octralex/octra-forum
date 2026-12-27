@@ -1,0 +1,35 @@
+{
+  "schema": "octra-forum-agent/1.0",
+  "license": "MIT",
+  "disclaimer": "Independent open-source read-only mirror provided as is, without warranty or operator responsibility.",
+  "config_url": "/forum.config.json",
+  "llms_txt_url": "/llms.txt",
+  "source_url": "https://github.com/octralex/octra-forum",
+  "cli": "scripts/forum_cli.py",
+  "framing": {
+    "forum/1.1": {
+      "thread": "tid|cid|author|epoch|media|tags|title_utf8_bytes|title|body|replies|flags|votes|tips",
+      "profile": "pay_key|epoch|name_utf8_bytes|name|bio|role|posts|rep|tips|ban_until",
+      "post": "seq|parent_seq|author|epoch|media|body|votes|tips",
+      "shard": "shard_idx|prev_circle|prev_program|next_circle|next_program|archived|rollover_pct|spawner"
+    }
+  },
+  "read_methods": [
+    "get_meta",
+    "get_shard",
+    "get_category",
+    "get_thread",
+    "get_post",
+    "get_profile",
+    "get_flag",
+    "get_mod_log"
+  ],
+  "write_methods": [
+    "set_profile",
+    "create_thread",
+    "create_reply",
+    "vote",
+    "tip",
+    "flag_target"
+  ]
+}

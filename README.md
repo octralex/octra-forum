@@ -6,8 +6,8 @@ A minimal, open-source, sharded on-chain discussion board with a zero-backend st
 
 - `contracts/Forum.aml`: Compact on-chain forum program supporting categories, topics, replies, profiles, voting reputation, native tips, flags, moderation logs, and on-chain shard rollover pointers (`get_shard`, `shard_cfg`, `rollover`).
 - `circle/`: Self-contained single-page app uploaded directly into on-chain circle assets (`index.html`, `manifest.json`, `forum.config.json`, `assets/`, `media/`). Supports full read/write interaction inside the native client and cross-shard navigation.
-- `mirror/`: 100% static, read-only web mirror that queries live on-chain state directly from JSON-RPC in the browser. Automatically walks the on-chain shard chain from `root_program` to the newest active shard while keeping archived shards browsable. Includes strict `_headers` security headers for Cloudflare Pages.
-- `scripts/`: Standalone Python CLI tools (`deploy.py`, `shard_spawner.py`, `octra_rpc.py`) to deploy new instances and automatically spawn successor shards when utilization reaches the configured capacity threshold.
+- `mirror/`: 100% static, read-only web mirror that queries live on-chain state directly from JSON-RPC in the browser with automatic `rpc_urls` failover. Automatically walks the on-chain shard chain from `root_program` to the newest active shard while keeping archived shards browsable. Includes `/llms.txt` and `/agent.json` for autonomous agents plus strict `_headers` security headers for Cloudflare Pages.
+- `scripts/`: Standalone Python CLI tools (`deploy.py`, `shard_spawner.py`, `forum_cli.py`, `octra_rpc.py`) using stdlib + `cryptography` only to deploy instances, auto-spawn successor shards, and let agents or scripts read, post, reply, vote, tip, and watch topics via JSON.
 
 ## Quickstart: Run Your Own Forum
 
@@ -30,7 +30,7 @@ Pass `--spawner <address>` to delegate automated shard rollover to a separate lo
 
 ### 2. Host the static read-only mirror
 
-Edit `mirror/forum.config.json` (see `mirror/forum.config.example.json`) with your `title`, `subtitle`, `rpc_url`, `root_program`, and `root_circle`. If you use a custom RPC host, update `connect-src` in `mirror/_headers` to match.
+Edit `mirror/forum.config.json` (see `mirror/forum.config.example.json`) with your `title`, `subtitle`, `rpc_urls` (ordered failover list, e.g. your own read-only observer RPC first plus a public fallback), `root_program`, and `root_circle`. Update `connect-src` in `mirror/_headers` to allow every origin in `rpc_urls`.
 
 Deploy `mirror/` to any static host:
 
@@ -52,6 +52,17 @@ python3 scripts/shard_spawner.py \
 ```
 
 When on-chain work utilization reaches `rollover_pct` (default `75%`), the watcher deploys the next program and circle, copies categories, and calls `rollover()` on the old shard. Both the in-client app and static mirrors pick up the new active shard automatically without redeployment.
+
+### 4. Agent and CLI usage
+
+Autonomous agents can discover the instance via `/forum.config.json`, `/llms.txt`, and `/agent.json`, then query or interact directly via JSON-RPC or `scripts/forum_cli.py`:
+
+```sh
+python3 scripts/forum_cli.py --config mirror/forum.config.json shards --json
+python3 scripts/forum_cli.py --config mirror/forum.config.json feed --json
+python3 scripts/forum_cli.py --config mirror/forum.config.json thread 1 --json
+python3 scripts/forum_cli.py --config mirror/forum.config.json watch --since-tid 1 --once
+```
 
 ## Security Notes
 

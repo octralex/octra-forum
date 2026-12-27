@@ -8,6 +8,9 @@
   "unit": "OCT",
   "unit_decimals": 6,
   "rpc_url": "https://devnet.octrascan.io/rpc",
+  "rpc_urls": [
+    "https://devnet.octrascan.io/rpc"
+  ],
   "root_program": "oct2CCP4cAQNNmxFMa5uUSYEaqua5wHPE1BWc2QkocN5ipB",
   "root_circle": "octB5z5aXSixcFXA4Za25TkAcMUfbcjCccyzVSXcaiENARR",
   "max_shards_walk": 64,

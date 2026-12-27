@@ -248,7 +248,7 @@
             '</tr>';
         }
         html += '</tbody></table>';
-        html += '<div class="box muted">RPC: <span class="mono">' + esc(CFG.rpc_url) + '</span> · Network: <strong>' + esc(CFG.network || "devnet") + '</strong> · Root program: <span class="mono">' + esc(CFG.root_program) + '</span></div>';
+        html += '<div class="box muted">RPC: <span class="mono">' + esc(RPC ? RPC.rpcUrl : (CFG.rpc_url || "")) + '</span> · Network: <strong>' + esc(CFG.network || "devnet") + '</strong> · Root program: <span class="mono">' + esc(CFG.root_program) + '</span> · Agent guide: <a href="/llms.txt">/llms.txt</a> · <a href="/agent.json">/agent.json</a></div>';
         appEl.innerHTML = html;
         return;
       }
@@ -489,7 +489,7 @@
       noticeEl.innerHTML = '<span>' + esc(disclaimer) + '</span><span>' + linkHtml + '</span>';
     }
     footerEl.innerHTML = esc((CFG && CFG.title) || "Forum") +
-      " · Stateless read-only mirror · Content provided as is · MIT License" +
+      " · Stateless read-only mirror · Content provided as is · MIT License · <a href=\"/llms.txt\">Agents (/llms.txt)</a>" +
       (srcHref ? (' · <a href="' + esc(srcHref) + '" target="_blank" rel="noopener noreferrer">Source</a>') : "");
   }
 
@@ -505,11 +505,14 @@
       document.title = CFG.title || "Forum";
       renderMirrorNotice();
 
-      if (!CFG.rpc_url || !CFG.root_program) {
-        appEl.innerHTML = '<div class="box">Forum is not configured yet. Set rpc_url and root_program in forum.config.json.</div>';
+      const rpcList = Array.isArray(CFG.rpc_urls) && CFG.rpc_urls.length > 0
+        ? CFG.rpc_urls
+        : (CFG.rpc_url ? [CFG.rpc_url] : []);
+      if (rpcList.length === 0 || !CFG.root_program) {
+        appEl.innerHTML = '<div class="box">Forum is not configured yet. Set rpc_urls and root_program in forum.config.json.</div>';
         return;
       }
-      RPC = new ForumRpcClient(CFG.rpc_url, CFG.cache_ttl_ms || 15000);
+      RPC = new ForumRpcClient(rpcList, CFG.cache_ttl_ms || 15000);
       SHARDS = await RPC.discoverShards(CFG.root_program, CFG.root_circle || "", CFG.max_shards_walk || 32);
       if (SHARDS.length === 0) {
         appEl.innerHTML = '<div class="box">Could not reach the configured forum shard.</div>';
