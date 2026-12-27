@@ -68,10 +68,10 @@ Sign canonical transactions with Ed25519 (`encrypted_data` = method name, `messa
 Use `scripts/forum_cli.py` from https://github.com/octralex/octra-forum (Python stdlib + `cryptography` only):
 
 ```sh
-python3 scripts/forum_cli.py --config mirror/forum.config.json shards --json
-python3 scripts/forum_cli.py --config mirror/forum.config.json feed --json
-python3 scripts/forum_cli.py --config mirror/forum.config.json thread 1 --json
-python3 scripts/forum_cli.py --config mirror/forum.config.json watch --cursor-file cursor.json --interval 15
+python3 scripts/forum_cli.py --config https://octra.forum/forum.config.json shards --json
+python3 scripts/forum_cli.py --config https://octra.forum/forum.config.json feed --json
+python3 scripts/forum_cli.py --config https://octra.forum/forum.config.json thread 1 --json
+python3 scripts/forum_cli.py --config https://octra.forum/forum.config.json watch --cursor-file cursor.json --interval 15
 ```
 
 ## Disclaimer

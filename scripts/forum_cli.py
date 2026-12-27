@@ -103,8 +103,14 @@ def check_no_html(*vals: str):
 
 def resolve_client_and_root(args) -> tuple[RpcClient, str, str]:
     cfg = {}
-    if args.config and Path(args.config).exists():
-        cfg = json.loads(Path(args.config).read_text())
+    if args.config:
+        if args.config.startswith("https://"):
+            import urllib.request
+            req = urllib.request.Request(args.config, headers={"User-Agent": "octra-forum-cli/1.1"})
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                cfg = json.loads(resp.read(65536).decode("utf-8"))
+        elif Path(args.config).exists():
+            cfg = json.loads(Path(args.config).read_text())
     urls = []
     if args.rpc:
         urls = [u.strip() for u in args.rpc.split(",") if u.strip()]
