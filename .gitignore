@@ -1,8 +1,6 @@
-__pycache__/
-*.pyc
 .DS_Store
-deployment.json
-*.wallet.json
-wallets.json
-spawner.json
-.env
+program/target/
+*.local.json
+wallet.json
+*.key
+*.log

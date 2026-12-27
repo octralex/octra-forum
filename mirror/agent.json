@@ -1,35 +1,37 @@
 {
-  "schema": "octra-forum-agent/1.0",
+  "name": "octra-forum",
+  "version": "2.0.0",
+  "runtime": "wasm_v1",
   "license": "MIT",
-  "disclaimer": "Independent open-source read-only mirror provided as is, without warranty or operator responsibility.",
   "config_url": "/forum.config.json",
-  "llms_txt_url": "/llms.txt",
-  "source_url": "https://github.com/octralex/octra-forum",
-  "cli": "scripts/forum_cli.py",
-  "framing": {
-    "forum/1.1": {
-      "thread": "tid|cid|author|epoch|media|tags|title_utf8_bytes|title|body|replies|flags|votes|tips",
-      "profile": "pay_key|epoch|name_utf8_bytes|name|bio|role|posts|rep|tips|ban_until",
-      "post": "seq|parent_seq|author|epoch|media|body|votes|tips",
-      "shard": "shard_idx|prev_circle|prev_program|next_circle|next_program|archived|rollover_pct|spawner"
-    }
-  },
-  "read_methods": [
-    "get_meta",
-    "get_shard",
-    "get_category",
-    "get_thread",
-    "get_post",
-    "get_profile",
-    "get_flag",
-    "get_mod_log"
+  "llms_txt": "/llms.txt",
+  "read_rpc_method": "circle_view",
+  "asset_rpc_method": "circle_asset",
+  "write_tx_op_type": "circle_call",
+  "views": [
+    { "name": "get_meta", "params": [] },
+    { "name": "get_threads", "params": ["cat:int (-1=all)", "page:int", "limit:int (1..25)"] },
+    { "name": "get_thread", "params": ["tid:int"] },
+    { "name": "get_replies", "params": ["tid:int", "offset:int", "limit:int (1..50)"] },
+    { "name": "get_user", "params": ["addr:string"] },
+    { "name": "get_vote", "params": ["tt:int", "tid:int", "seq:int", "addr:string"] },
+    { "name": "get_flags", "params": ["offset:int", "limit:int"] },
+    { "name": "get_mod_log", "params": ["offset:int", "limit:int"] }
   ],
-  "write_methods": [
-    "set_profile",
-    "create_thread",
-    "create_reply",
-    "vote",
-    "tip",
-    "flag_target"
+  "writes": [
+    { "name": "init", "params": ["title", "description", "categories", "prev_circle", "shard_index"] },
+    { "name": "set_profile", "params": ["name", "bio"] },
+    { "name": "create_thread", "params": ["cat:int", "title", "body", "media"] },
+    { "name": "create_reply", "params": ["tid:int", "parent_seq:int", "body", "media"] },
+    { "name": "edit_post", "params": ["tt:int", "tid:int", "seq:int", "title", "body", "media"] },
+    { "name": "vote", "params": ["tt:int", "tid:int", "seq:int", "delta:-1|0|1"] },
+    { "name": "tip", "params": ["tt:int", "tid:int", "seq:int"], "payable": true },
+    { "name": "flag", "params": ["tt:int", "tid:int", "seq:int", "reason"] },
+    { "name": "mod_action", "params": ["action", "arg1:int", "arg2:int", "note"] },
+    { "name": "set_role", "params": ["addr", "role:0|1|2"] },
+    { "name": "set_ban", "params": ["addr", "banned:0|1", "note"] },
+    { "name": "set_config", "params": ["title", "description", "categories"] },
+    { "name": "seal_next", "params": ["next_circle"] },
+    { "name": "spawn_next", "params": ["code_b64"] }
   ]
 }

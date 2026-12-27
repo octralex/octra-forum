@@ -1,0 +1,166 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<script src="/api_access.js"></script>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>octra forum</title>
+<link rel="stylesheet" href="style.css">
+<style>
+.f-grid{display:grid;gap:10px}
+.f-row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.f-between{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}
+.f-card{background:#fff;border:1px solid #E5E9EF;padding:12px}
+.f-thread{padding:10px;border-bottom:1px solid #E5E9EF;cursor:pointer}
+.f-thread:hover{background:#F6F7F9}
+.f-thread:last-child{border-bottom:0}
+.f-title{font-weight:bold;color:#2B3A52;font-size:13px}
+.f-meta{color:#8C9DB6;font-size:11px;margin-top:3px;font-family:monospace}
+.f-body{margin-top:8px;white-space:pre-wrap;word-break:break-word;color:#2B3A52;line-height:1.5}
+.f-badge{display:inline-block;padding:1px 6px;font-size:10px;border:1px solid #C0C6D0;color:#516E9A;background:#F6F7F9;font-family:monospace}
+.f-reply{padding:10px;border-top:1px solid #E5E9EF}
+.f-reply.nested{margin-left:20px;border-left:2px solid #D0D7E2}
+.f-btn{border:1px solid #C0C6D0;background:#fff;color:#3B567F;padding:5px 10px;cursor:pointer;font:inherit;font-size:11px}
+.f-btn:hover{background:#EAF0F7}
+.f-btn.primary{background:#516E9A;color:#fff;border-color:#516E9A}
+.f-btn.primary:hover{background:#3B567F}
+.f-btn.active{background:#3B567F;color:#fff;border-color:#3B567F}
+.f-input{width:100%;box-sizing:border-box;padding:7px 8px;border:1px solid #C0C6D0;font:inherit;color:#2B3A52}
+.f-tabs{display:flex;gap:6px;border-bottom:1px solid #E5E9EF;padding-bottom:8px;margin-bottom:10px}
+.f-status{padding:8px 10px;background:#F6F7F9;border-left:2px solid #516E9A;font-size:11px;color:#3B567F;font-family:monospace;white-space:pre-wrap;word-break:break-all}
+.f-status.err{border-left-color:#C62828;color:#C62828}
+.f-modal{position:fixed;inset:0;background:rgba(43,58,82,.42);display:none;align-items:center;justify-content:center;z-index:2000;padding:16px}
+.f-modal.open{display:flex}
+.f-modal-box{background:#fff;border:1px solid #C0C6D0;width:min(420px,100%);padding:16px}
+.f-media{max-width:100%;max-height:360px;margin-top:8px;border:1px solid #E5E9EF;display:block}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="left">
+      <div class="title">octra_forum</div>
+      <div class="subtitle">native wasm circle forum app</div>
+    </div>
+    <div class="hdr-right-group">
+      <div class="right online" id="wallet-badge">checking wallet...</div>
+    </div>
+  </header>
+
+  <div class="nav-tabs">
+    <a href="index.html">wallet</a>
+    <a href="circles.html">circles</a>
+    <a href="#" class="active">forum</a>
+  </div>
+
+  <div class="content-area f-grid">
+    <div class="f-tabs">
+      <button class="f-btn active" id="tab-launch" type="button">launch new forum</button>
+      <button class="f-btn" id="tab-open" type="button">open forum</button>
+      <button class="f-btn" id="tab-admin" type="button" hidden>manage</button>
+    </div>
+
+    <div id="status" class="f-status">ready</div>
+
+    <section id="view-launch" class="f-card f-grid">
+      <div class="section-title">start a forum in 2 clicks</div>
+      <div>
+        <label for="l-title">forum title</label>
+        <input id="l-title" class="f-input" type="text" maxlength="80" value="Community Forum">
+      </div>
+      <div>
+        <label for="l-desc">description</label>
+        <input id="l-desc" class="f-input" type="text" maxlength="280" value="Decentralized on-chain discussion">
+      </div>
+      <div>
+        <label for="l-cats">categories (comma separated)</label>
+        <input id="l-cats" class="f-input" type="text" maxlength="512" value="General, Development, Meta">
+      </div>
+      <div class="f-row">
+        <label><input id="l-ui" type="checkbox" checked> upload built-in circle ui (browsable at oct://circle/index.html)</label>
+      </div>
+      <div class="f-row">
+        <button id="btn-launch" class="f-btn primary" type="button">launch forum</button>
+        <span class="f-meta">deploys a public wasm_v1 circle (0.2 OCT deploy fee + init)</span>
+      </div>
+      <div id="launch-result" class="f-card" hidden></div>
+    </section>
+
+    <section id="view-open" class="f-grid" hidden>
+      <div class="f-card f-row">
+        <input id="open-id" class="f-input" style="flex:1;min-width:240px" type="text" placeholder="root circle id (oct...)">
+        <button id="btn-load" class="f-btn primary" type="button">open</button>
+      </div>
+
+      <div id="forum-shell" class="f-grid" hidden>
+        <div class="f-card f-between">
+          <div>
+            <div id="f-name" class="f-title"></div>
+            <div id="f-desc" class="f-meta"></div>
+          </div>
+          <div class="f-row">
+            <select id="shard-select" class="f-input" style="width:auto"></select>
+            <button id="btn-new-thread" class="f-btn primary" type="button">new thread</button>
+            <button id="btn-profile" class="f-btn" type="button">profile</button>
+          </div>
+        </div>
+
+        <div id="cat-bar" class="f-row"></div>
+
+        <div id="compose-box" class="f-card f-grid" hidden>
+          <div class="f-title">new thread</div>
+          <div class="f-row">
+            <select id="nt-cat" class="f-input" style="width:auto"></select>
+            <input id="nt-title" class="f-input" style="flex:1" type="text" maxlength="140" placeholder="thread title">
+          </div>
+          <textarea id="nt-body" class="f-input" rows="4" maxlength="4096" placeholder="write your post..."></textarea>
+          <input id="nt-media" class="f-input" type="text" maxlength="256" placeholder="optional media path (/media/image.svg or oct://.../media/...)">
+          <div class="f-row">
+            <button id="btn-submit-thread" class="f-btn primary" type="button">publish thread</button>
+            <button id="btn-cancel-thread" class="f-btn" type="button">cancel</button>
+          </div>
+        </div>
+
+        <div id="profile-box" class="f-card f-grid" hidden>
+          <div class="f-title">profile</div>
+          <input id="pr-name" class="f-input" type="text" maxlength="48" placeholder="display name">
+          <input id="pr-bio" class="f-input" type="text" maxlength="200" placeholder="short bio">
+          <div class="f-row">
+            <button id="btn-save-profile" class="f-btn primary" type="button">save profile</button>
+            <button id="btn-cancel-profile" class="f-btn" type="button">cancel</button>
+          </div>
+        </div>
+
+        <div id="thread-list" class="f-card"></div>
+
+        <div id="thread-detail" class="f-card f-grid" hidden></div>
+      </div>
+    </section>
+
+    <section id="view-admin" class="f-card f-grid" hidden>
+      <div class="section-title">shard and moderation</div>
+      <div id="admin-stats" class="f-meta"></div>
+      <div class="f-row">
+        <button id="btn-spawn-next" class="f-btn primary" type="button">spawn successor shard</button>
+        <button id="btn-refresh-flags" class="f-btn" type="button">refresh flags</button>
+      </div>
+      <div id="admin-flags" class="f-grid"></div>
+    </section>
+  </div>
+</div>
+
+<div id="pin-modal" class="f-modal">
+  <div class="f-modal-box f-grid">
+    <div id="pin-title" class="f-title">confirm with wallet pin</div>
+    <div id="pin-detail" class="f-meta"></div>
+    <input id="pin-input" class="f-input" type="password" placeholder="wallet PIN" autocomplete="off">
+    <div class="f-row" style="justify-content:flex-end">
+      <button id="pin-cancel" class="f-btn" type="button">cancel</button>
+      <button id="pin-ok" class="f-btn primary" type="button">confirm</button>
+    </div>
+  </div>
+</div>
+
+<script type="module" src="forum.js"></script>
+</body>
+</html>

@@ -1,18 +1,17 @@
 {
-  "title": "Community Forum",
-  "subtitle": "Open-Source On-Chain Mirror",
-  "description": "Independent open-source read-only mirror.",
-  "disclaimer": "Open-source read-only mirror provided as is with no warranty or operator responsibility. All posts, media, and metadata are submitted independently on-chain by users.",
+  "title": "Public Forum Mirror",
+  "subtitle": "Open-Source Read-Only On-Chain Mirror",
+  "description": "Stateless read-only mirror reading public Octra WASM Circle shards directly via JSON-RPC.",
+  "disclaimer": "Independent open-source read-only mirror provided as is, with no warranty, endorsement, or operator responsibility. All posts and media are submitted independently on-chain by users.",
   "source_url": "https://github.com/octralex/octra-forum",
-  "network": "devnet",
+  "network": "mainnet",
   "unit": "OCT",
   "unit_decimals": 6,
-  "rpc_url": "https://devnet.octrascan.io/rpc",
+  "rpc_url": "https://your-rpc.example/rpc",
   "rpc_urls": [
-    "https://devnet.octrascan.io/rpc"
+    "https://your-rpc.example/rpc"
   ],
-  "root_program": "",
-  "root_circle": "",
+  "root_circle": "octREPLACE_WITH_YOUR_ROOT_WASM_CIRCLE_ID",
   "max_shards_walk": 64,
   "cache_ttl_ms": 15000,
   "theme": {

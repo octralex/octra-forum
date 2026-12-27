@@ -1,595 +1,489 @@
-(function () {
-  const { ForumRpcClient, isValidAddress, isSafeMediaPath, parseIntSafe } = window.ForumRpc;
-  const { esc, fmtAmount, parseProfile, parseThread, revokeMediaUrls, hydrateMediaImages, renderPostbit } = window.ForumRender;
+(() => {
+  'use strict';
+  const CIRCLE_RE = /^oct[1-9A-HJ-NP-Za-km-z]{44}$/;
+  const ROLE = ['Member', 'Moderator', 'Admin'];
+  const FLAG_ST = ['Open', 'Resolved', 'Dismissed'];
+  const $ = (id) => document.getElementById(id);
 
-  const appEl = document.getElementById("app");
-  const navEl = document.getElementById("forum-nav");
-  const statsEl = document.getElementById("stats-strip");
-  const noticeEl = document.getElementById("mirror-notice");
-  const shardBannerEl = document.getElementById("shard-banner");
-  const copyBannerEl = document.getElementById("copy-banner");
-  const siteTitleEl = document.getElementById("site-title");
-  const siteSubEl = document.getElementById("site-subtitle");
-  const footerEl = document.getElementById("forum-footer");
-  const searchForm = document.getElementById("search-form");
-  const searchInput = document.getElementById("search-input");
-  const openCircleBtn = document.getElementById("open-circle-btn");
+  const st = {
+    cfg: null,
+    rpcIdx: 0,
+    rootCircle: '',
+    customCircle: '',
+    shards: [],
+    shardIdx: 1,
+    active: null,
+    assetCache: new Map(),
+    viewCache: new Map()
+  };
 
-  const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
-  let CFG = null;
-  let RPC = null;
-  let SHARDS = [];
-  let ACTIVE_SHARD = null;
-  let VIEW_SHARD = null;
-  let RENDER_SEQ = 0;
+  const esc = (s) => String(s ?? '')
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 
-  function applyTheme(theme) {
-    if (!theme || typeof theme !== "object") return;
-    const map = {
-      header_bg: "--header-bg",
-      header_border: "--header-border",
-      accent: "--accent",
-      page_bg: "--page-bg"
-    };
-    const root = document.documentElement;
-    for (const [k, cssVar] of Object.entries(map)) {
-      if (typeof theme[k] === "string" && HEX_COLOR_RE.test(theme[k])) {
-        root.style.setProperty(cssVar, theme[k]);
+  const shortAddr = (a) => a && a.length > 16 ? `${a.slice(0, 9)}...${a.slice(-5)}` : (a || '');
+
+  function fmtUnit(raw) {
+    const dec = Number(st.cfg?.unit_decimals ?? 6);
+    const unit = st.cfg?.unit || 'OCT';
+    const v = BigInt(raw || 0);
+    if (v === 0n) return `0 ${unit}`;
+    const s = v.toString().padStart(dec + 1, '0');
+    const whole = s.slice(0, -dec);
+    const frac = s.slice(-dec).replace(/0+$/, '');
+    return `${frac ? `${whole}.${frac}` : whole} ${unit}`;
+  }
+
+  function qs(extra = {}) {
+    const p = new URLSearchParams();
+    if (st.customCircle) p.set('c', st.customCircle);
+    for (const [k, v] of Object.entries(extra)) {
+      if (v !== null && v !== undefined && v !== '') p.set(k, String(v));
+    }
+    const q = p.toString();
+    return q ? `?${q}` : '';
+  }
+
+  function routeHref(path, extra = {}) {
+    return `${path}${qs(extra)}`;
+  }
+
+  async function rpcCall(method, params = []) {
+    const urls = st.cfg.rpc_urls?.length ? st.cfg.rpc_urls : [st.cfg.rpc_url];
+    let lastErr;
+    for (let i = 0; i < Math.max(urls.length, 3); i++) {
+      const idx = (st.rpcIdx + i) % urls.length;
+      try {
+        const res = await fetch(urls[idx], {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params })
+        });
+        const data = await res.json();
+        if (data.error) throw new Error(data.error.message || JSON.stringify(data.error));
+        st.rpcIdx = idx;
+        return data.result;
+      } catch (err) {
+        lastErr = err;
       }
     }
+    throw lastErr || new Error('rpc unavailable');
   }
 
-  function showCopyBanner(label, text) {
-    copyBannerEl.textContent = label + ": " + text;
-    copyBannerEl.classList.remove("hidden");
+  async function view(circle, method, params = []) {
+    const key = `${circle}:${method}:${JSON.stringify(params)}`;
+    const now = Date.now();
+    const hit = st.viewCache.get(key);
+    const ttl = Number(st.cfg?.cache_ttl_ms || 15000);
+    if (hit && now - hit.ts < ttl) return hit.val;
+    const r = await rpcCall('circle_view', [circle, method, params]);
+    const raw = r && typeof r === 'object' && 'result' in r ? r.result : r;
+    const val = typeof raw === 'string' ? JSON.parse(raw) : raw;
+    st.viewCache.set(key, { ts: now, val });
+    return val;
   }
 
-  function copyValue(text, label) {
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(text).then(
-        () => showCopyBanner(label + " copied", text),
-        () => showCopyBanner(label, text)
-      );
-    } else {
-      showCopyBanner(label, text);
+  async function fetchAssetUrl(circle, mediaPath) {
+    if (!mediaPath) return '';
+    let cid = circle;
+    let p = mediaPath;
+    if (mediaPath.startsWith('oct://')) {
+      cid = mediaPath.slice(6, 53);
+      p = mediaPath.slice(53);
+    }
+    if (!CIRCLE_RE.test(cid) || !p.startsWith('/media/')) return '';
+    const key = `${cid}${p}`;
+    if (st.assetCache.has(key)) return st.assetCache.get(key);
+    try {
+      const a = await rpcCall('circle_asset', [cid, p]);
+      const b64 = a?.body_b64 || a?.data_b64 || a?.content_b64;
+      if (!b64) return '';
+      const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+      const ct = /^image\/(svg\+xml|png|jpeg|webp|gif)$/i.test(a.content_type || '') ? a.content_type : 'application/octet-stream';
+      const url = URL.createObjectURL(new Blob([bytes], { type: ct }));
+      st.assetCache.set(key, url);
+      return url;
+    } catch (_) {
+      return '';
     }
   }
 
-  function navigate(path) {
-    if (location.protocol === "file:") {
-      location.hash = "#" + path;
-    } else {
-      history.pushState(null, "", path);
-    }
-    renderRoute();
+  async function hydrateMedia(rootEl, circle) {
+    const slots = rootEl.querySelectorAll('[data-media]');
+    await Promise.all(Array.from(slots).map(async (el) => {
+      const path = el.getAttribute('data-media');
+      const url = await fetchAssetUrl(circle, path);
+      if (!url) {
+        el.textContent = `[media unavailable: ${path}]`;
+        return;
+      }
+      const img = document.createElement('img');
+      img.className = 'post-media';
+      img.src = url;
+      img.alt = path;
+      el.replaceChildren(img);
+    }));
   }
 
-  function currentRoute() {
-    let raw = location.protocol === "file:" ? (location.hash.slice(1) || "/") : (location.pathname + location.search);
-    if (!raw.startsWith("/")) raw = "/" + raw;
-    const u = new URL(raw, "https://local.invalid");
-    const page = Math.max(1, parseIntSafe(u.searchParams.get("page"), 1));
-    return { path: u.pathname, query: (u.searchParams.get("q") || "").slice(0, 128), page };
-  }
-
-  function shardPrefixFor(shard) {
-    if (!ACTIVE_SHARD || shard.index === ACTIVE_SHARD.index) return "";
-    return "/s/" + shard.index;
-  }
-
-  async function loadCategories(shard) {
-    const count = Math.min(32, shard.meta.cats);
-    const promises = [];
-    for (let i = 1; i <= count; i++) {
-      promises.push(RPC.view(shard.program, "get_category", [i]));
-    }
-    const raws = await Promise.all(promises);
+  async function walkShards() {
     const out = [];
-    for (let i = 0; i < raws.length; i++) {
-      if (!raws[i]) continue;
-      const p = raws[i].split("|");
-      out.push({
-        id: p[0] || String(i + 1),
-        slug: p[1] || "",
-        name: p[2] || ("Category " + (i + 1)),
-        desc: p[3] || ""
-      });
+    const seen = new Set();
+    let cur = st.rootCircle;
+    const maxHops = Number(st.cfg.max_shards_walk || 64);
+    for (let i = 0; i < maxHops && cur && !seen.has(cur); i++) {
+      seen.add(cur);
+      const meta = await view(cur, 'get_meta', []);
+      out.push({ index: meta.shard_index || (i + 1), circle: cur, meta });
+      cur = meta.next_circle || '';
     }
-    return out;
+    st.shards = out;
   }
 
-  async function loadThreads(shard, catFilter, query, page, pageSize) {
-    const perPage = pageSize || 20;
-    const pg = Math.max(1, page || 1);
-    const total = shard.meta.threads;
-    const needsScan = Boolean(catFilter || (query && query.trim()));
-    const ids = [];
-    if (needsScan) {
-      const scanMax = Math.min(200, total);
-      for (let tid = total; tid > Math.max(0, total - scanMax); tid--) ids.push(tid);
-    } else {
-      const startTid = total - (pg - 1) * perPage;
-      const endTid = Math.max(0, startTid - perPage);
-      for (let tid = startTid; tid > endTid; tid--) ids.push(tid);
-    }
-    const raws = await Promise.all(ids.map((id) => RPC.view(shard.program, "get_thread", [id])));
-    const q = (query || "").trim().toLowerCase();
-    const items = [];
-    for (const raw of raws) {
-      if (!raw) continue;
-      const item = parseThread(raw, shard.meta.spec);
-      if (!item) continue;
-      if (catFilter && item.catId !== catFilter) continue;
-      if (q && !item.title.toLowerCase().includes(q) && !item.body.toLowerCase().includes(q) && !item.author.toLowerCase().includes(q)) continue;
-      items.push(item);
-    }
-    if (needsScan) {
-      const totalPages = Math.max(1, Math.ceil(items.length / perPage));
-      const sliceStart = (pg - 1) * perPage;
-      return { items: items.slice(sliceStart, sliceStart + perPage), page: pg, totalPages, totalItems: items.length };
-    }
-    const totalPages = Math.max(1, Math.ceil(total / perPage));
-    return { items, page: pg, totalPages, totalItems: total };
+  function applyTheme() {
+    const t = st.cfg.theme || {};
+    const root = document.documentElement.style;
+    if (t.header_bg) root.setProperty('--header-bg', t.header_bg);
+    if (t.header_border) root.setProperty('--header-border', t.header_border);
+    if (t.accent) root.setProperty('--accent', t.accent);
+    if (t.page_bg) root.setProperty('--page-bg', t.page_bg);
   }
 
-  function renderPager(basePath, page, totalPages, query) {
-    if (totalPages <= 1) return "";
-    const qs = (p) => {
-      const sp = new URLSearchParams();
-      if (query) sp.set("q", query);
-      if (p > 1) sp.set("page", String(p));
-      const s = sp.toString();
-      return basePath + (s ? ("?" + s) : "");
-    };
-    const prev = page > 1 ? '<a class="btn" data-nav="1" href="' + esc(qs(page - 1)) + '">&laquo; Prev</a>' : '<span class="muted">&laquo; Prev</span>';
-    const next = page < totalPages ? '<a class="btn" data-nav="1" href="' + esc(qs(page + 1)) + '">Next &raquo;</a>' : '<span class="muted">Next &raquo;</span>';
-    return '<div class="pager">' + prev + '<span>Page <strong>' + page + '</strong> of <strong>' + totalPages + '</strong></span>' + next + '</div>';
+  function flashBanner(id, text) {
+    const el = $(id);
+    if (!text) { el.classList.add('hidden'); el.textContent = ''; return; }
+    el.textContent = text;
+    el.classList.remove('hidden');
   }
 
-  async function loadProfile(shard, addr) {
-    const raw = await RPC.view(shard.program, "get_profile", [addr]);
-    const prof = parseProfile(addr, raw, shard.meta.spec);
-    if (!prof.hasProfile && SHARDS.length > 1) {
-      for (let i = SHARDS.length - 1; i >= 0; i--) {
-        const s = SHARDS[i];
-        if (s.program === shard.program) continue;
-        try {
-          const prevRaw = await RPC.view(s.program, "get_profile", [addr]);
-          const prev = parseProfile(addr, prevRaw, s.meta.spec);
-          if (prev.hasProfile) {
-            prof.name = prev.name;
-            prof.bio = prev.bio;
-            if (!prof.payKey) prof.payKey = prev.payKey;
-            prof.hasProfile = true;
-            break;
-          }
-        } catch (_) {}
-      }
+  function parseRoute() {
+    let p = location.pathname || '/';
+    const sp = new URLSearchParams(location.search);
+    const page = Math.max(1, Number(sp.get('page') || 1) || 1);
+    let shardIdx = st.shards.length ? st.shards[st.shards.length - 1].index : 1;
+    const sm = p.match(/^\/s\/(\d+)(\/.*)?$/);
+    if (sm) {
+      shardIdx = Number(sm[1]);
+      p = sm[2] || '/';
     }
-    return prof;
+    const tip = st.shards[st.shards.length - 1];
+    const active = st.shards.find((s) => s.index === shardIdx) || tip;
+    st.active = active;
+    st.shardIdx = active.index;
+    const prefix = active.index === tip.index ? '' : `/s/${active.index}`;
+    return { p, sp, page, active, tip, prefix };
   }
 
-  function renderChrome(shard, cats, activeKey, query) {
-    const pref = shardPrefixFor(shard);
-    const m = shard.meta;
-    const pct = (m.estWork / Math.max(1, m.cap)) * 100;
-    const estOu = Math.max(2000, Math.ceil((m.estWork + 600000) / 1000));
-    searchInput.value = query || "";
+  function renderChrome(route) {
+    const m = route.active.meta;
+    const title = m.title || st.cfg.title || 'Forum';
+    document.title = title;
+    $('site-title').textContent = title;
+    $('site-title').href = routeHref('/');
+    $('site-subtitle').textContent = m.description || st.cfg.subtitle || '';
 
-    const circleUri = shard.circle ? ("oct://" + shard.circle + "/index.html") : "";
-    openCircleBtn.dataset.copy = circleUri;
-    openCircleBtn.dataset.label = "Circle URI";
-    openCircleBtn.style.display = circleUri ? "" : "none";
-
+    const nav = $('forum-nav');
+    const links = [
+      ['Index', routeHref(`${route.prefix}/`), route.p === '/'],
+      ['Shards', routeHref('/shards'), route.p === '/shards'],
+      ['Moderation', routeHref(`${route.prefix}/mod`), route.p === '/mod']
+    ];
     let navHtml = '<div class="nav-links">';
-    navHtml += '<a data-nav="1" class="' + (activeKey === "home" ? "active" : "") + '" href="' + esc(pref || "/") + '">Board Index</a>';
-    for (const c of cats) {
-      const ck = "cat-" + c.id;
-      navHtml += '<a data-nav="1" class="' + (activeKey === ck ? "active" : "") + '" href="' + esc(pref + "/c/" + c.id) + '">' + esc(c.name) + '</a>';
+    for (const [label, href, act] of links) {
+      navHtml += `<a href="${esc(href)}" class="${act ? 'active' : ''}">${esc(label)}</a>`;
     }
-    navHtml += '<a data-nav="1" class="' + (activeKey === "mod" ? "active" : "") + '" href="' + esc(pref + "/mod") + '">Mod Log</a>';
-    navHtml += '<a data-nav="1" class="' + (activeKey === "shards" ? "active" : "") + '" href="/shards">Shards (' + SHARDS.length + ')</a>';
+    (m.categories || []).forEach((c, idx) => {
+      const act = route.p === `/c/${idx}`;
+      navHtml += `<a href="${esc(routeHref(`${route.prefix}/c/${idx}`))}" class="${act ? 'active' : ''}">${esc(c)}</a>`;
+    });
     navHtml += '</div>';
-
-    if (SHARDS.length > 1) {
-      navHtml += '<select id="shard-switcher" class="shard-select" aria-label="Select shard">';
-      for (let i = SHARDS.length - 1; i >= 0; i--) {
-        const s = SHARDS[i];
-        const sel = s.index === shard.index ? " selected" : "";
-        const tag = s.meta.archived ? " (Archived)" : " (Active)";
-        navHtml += '<option value="' + s.index + '"' + sel + '>Shard #' + s.index + tag + '</option>';
+    if (st.shards.length > 1) {
+      navHtml += '<select id="shard-picker" class="shard-select" aria-label="Select shard">';
+      for (const s of st.shards) {
+        const sel = s.index === route.active.index ? ' selected' : '';
+        navHtml += `<option value="${s.index}"${sel}>Shard #${s.index}${s.meta.archived ? ' (archive)' : ' (active)'}</option>`;
       }
       navHtml += '</select>';
     }
-    navEl.innerHTML = navHtml;
-
-    const sw = document.getElementById("shard-switcher");
-    if (sw) {
-      sw.onchange = function () {
-        const idx = Number(sw.value);
-        if (ACTIVE_SHARD && idx === ACTIVE_SHARD.index) {
-          navigate("/");
-        } else {
-          navigate("/s/" + idx + "/");
-        }
+    nav.innerHTML = navHtml;
+    const picker = $('shard-picker');
+    if (picker) {
+      picker.onchange = () => {
+        const idx = Number(picker.value);
+        const dest = idx === route.tip.index ? routeHref('/') : routeHref(`/s/${idx}/`);
+        navTo(dest);
       };
     }
 
-    statsEl.innerHTML =
-      '<span>Shard <strong>#' + shard.index + '</strong> · Topics: <strong>' + m.threads + '</strong> · Replies: <strong>' + m.posts + '</strong> · Entries: <strong>' + m.entries + '</strong></span>' +
-      '<span>Capacity: <strong>' + pct.toFixed(2) + '%</strong> (' + Math.round(m.cap / 1e6) + 'M cap) · Est. Write Fee: <strong>' + estOu.toLocaleString() + ' OU</strong></span>';
+    const totalThreads = st.shards.reduce((a, s) => a + (s.meta.thread_count || 0), 0);
+    const totalPosts = st.shards.reduce((a, s) => a + (s.meta.post_count || 0), 0);
+    $('stats-strip').innerHTML =
+      `<span>Shard #${route.active.index}/${st.shards.length} | ${totalThreads} threads | ${totalPosts} replies | ${m.user_count || 0} users | epoch ${m.epoch || 0}</span>` +
+      `<span class="mono">${esc(st.cfg.network || 'octra')} | ${esc(shortAddr(route.active.circle))}</span>`;
 
-    if (shard.meta.archived && ACTIVE_SHARD && shard.index !== ACTIVE_SHARD.index) {
-      shardBannerEl.innerHTML =
-        '<span>Viewing archived <strong>Shard #' + shard.index + '</strong> (read-only). New discussions happen on Shard #' + ACTIVE_SHARD.index + '.</span>' +
-        '<a class="btn" data-nav="1" href="/">Jump to Active Shard #' + ACTIVE_SHARD.index + '</a>';
-      shardBannerEl.classList.remove("hidden");
+    const disc = st.cfg.disclaimer || 'Open-source read-only mirror provided as is with no warranty or operator liability.';
+    const src = st.cfg.source_url ? ` <a href="${esc(st.cfg.source_url)}" target="_blank" rel="noopener noreferrer">Source</a>` : '';
+    $('mirror-notice').innerHTML = `<span>${esc(disc)}</span><span>${src} | <a href="/llms.txt">llms.txt</a> | <a href="/agent.json">agent.json</a></span>`;
+
+    if (m.archived && m.next_circle) {
+      flashBanner('shard-banner', `Viewing archived shard #${route.active.index}. New posts go to active shard #${route.tip.index} (${route.tip.circle}).`);
     } else {
-      shardBannerEl.classList.add("hidden");
+      flashBanner('shard-banner', '');
     }
+
+    $('forum-footer').innerHTML =
+      `Stateless static mirror reading <span class="mono">${esc(route.active.circle)}</span> directly via JSON-RPC` +
+      (st.cfg.source_url ? ` | <a href="${esc(st.cfg.source_url)}" target="_blank" rel="noopener noreferrer">MIT Open Source</a>` : '');
   }
 
-  async function renderRoute() {
-    const seqId = ++RENDER_SEQ;
-    revokeMediaUrls();
-    copyBannerEl.classList.add("hidden");
-    const { path: rawPath, query, page } = currentRoute();
-
-    let shard = ACTIVE_SHARD;
-    let subPath = rawPath;
-    const shardMatch = rawPath.match(/^\/s\/(\d+)(\/.*)?$/);
-    if (shardMatch) {
-      const idx = parseIntSafe(shardMatch[1], 0);
-      const found = SHARDS.find((s) => s.index === idx);
-      if (!found) {
-        renderChrome(ACTIVE_SHARD, [], "shards", "");
-        appEl.innerHTML = '<div class="box">Shard #' + idx + ' not found.</div>';
-        return;
-      }
-      shard = found;
-      subPath = shardMatch[2] || "/";
-    }
-    VIEW_SHARD = shard;
-    const pref = shardPrefixFor(shard);
-
-    try {
-      const cats = await loadCategories(shard);
-      const catMap = Object.fromEntries(cats.map((c) => [c.id, c.name]));
-
-      if (subPath === "/shards") {
-        renderChrome(shard, cats, "shards", "");
-        document.title = "Shards · " + CFG.title;
-        let html = '<div class="cat-bar"><span>On-Chain Shards &amp; Capacity</span><span>Auto-discovered from root</span></div>';
-        html += '<table class="board"><thead><tr><th>Shard</th><th>Status</th><th>Topics / Replies</th><th>Capacity</th><th>Program / Circle</th></tr></thead><tbody>';
-        for (let i = SHARDS.length - 1; i >= 0; i--) {
-          const s = SHARDS[i];
-          const pct = Math.min(100, (s.meta.estWork / Math.max(1, s.meta.cap)) * 100);
-          const href = shardPrefixFor(s) || "/";
-          const badge = s.meta.archived
-            ? '<span class="badge arch">ARCHIVED</span>'
-            : '<span class="badge ok">ACTIVE</span>';
-          html += '<tr>' +
-            '<td><a class="topic-title" data-nav="1" href="' + esc(href) + '">Shard #' + s.index + '</a></td>' +
-            '<td>' + badge + '</td>' +
-            '<td>' + s.meta.threads + ' topics · ' + s.meta.posts + ' replies</td>' +
-            '<td><progress class="meter" max="100" value="' + pct.toFixed(1) + '"></progress>' + pct.toFixed(2) + '% <span class="muted">(rollover ' + s.shard.rolloverPct + '%)</span></td>' +
-            '<td class="mono">prog: ' + esc(s.program) + (s.circle ? ('<br>circle: ' + esc(s.circle)) : "") + '</td>' +
-            '</tr>';
-        }
-        html += '</tbody></table>';
-        html += '<div class="box muted">RPC: <span class="mono">' + esc(RPC ? RPC.rpcUrl : (CFG.rpc_url || "")) + '</span> · Network: <strong>' + esc(CFG.network || "devnet") + '</strong> · Root program: <span class="mono">' + esc(CFG.root_program) + '</span> · Agent guide: <a href="/llms.txt">/llms.txt</a> · <a href="/agent.json">/agent.json</a></div>';
-        appEl.innerHTML = html;
-        return;
-      }
-
-      if (subPath === "/mod") {
-        renderChrome(shard, cats, "mod", "");
-        document.title = "Mod Log · " + CFG.title;
-        const flagIds = [];
-        for (let f = shard.meta.flags; f > Math.max(0, shard.meta.flags - 20); f--) flagIds.push(f);
-        const modIds = [];
-        for (let m = shard.meta.modLogs; m > Math.max(0, shard.meta.modLogs - 20); m--) modIds.push(m);
-        const [flagsRaw, modsRaw] = await Promise.all([
-          Promise.all(flagIds.map((id) => RPC.view(shard.program, "get_flag", [id]))),
-          Promise.all(modIds.map((id) => RPC.view(shard.program, "get_mod_log", [id])))
-        ]);
-        let html = '<div class="cat-bar"><span>Open &amp; Resolved Flags</span><span>Latest 20</span></div><table class="board"><thead><tr><th>Record</th></tr></thead><tbody>';
-        const fRows = flagsRaw.filter(Boolean);
-        html += fRows.length ? fRows.map((r) => '<tr><td class="mono">' + esc(r) + '</td></tr>').join("") : '<tr><td class="muted">No flags recorded.</td></tr>';
-        html += '</tbody></table>';
-        html += '<div class="cat-bar"><span>Moderation Actions</span><span>Latest 20</span></div><table class="board"><thead><tr><th>Record</th></tr></thead><tbody>';
-        const mRows = modsRaw.filter(Boolean);
-        html += mRows.length ? mRows.map((r) => '<tr><td class="mono">' + esc(r) + '</td></tr>').join("") : '<tr><td class="muted">No moderation actions logged.</td></tr>';
-        html += '</tbody></table>';
-        appEl.innerHTML = html;
-        return;
-      }
-
-      if (subPath.startsWith("/u/")) {
-        const addr = decodeURIComponent(subPath.slice(3).split("/")[0] || "");
-        renderChrome(shard, cats, "home", "");
-        if (!isValidAddress(addr)) {
-          appEl.innerHTML = '<div class="box">Invalid address format.</div>';
-          return;
-        }
-        const [prof, pubkey, allProfs] = await Promise.all([
-          loadProfile(shard, addr),
-          RPC.publicKey(addr),
-          Promise.all(SHARDS.map((s) => RPC.view(s.program, "get_profile", [addr]).then((r) => parseProfile(addr, r, s.meta.spec)).catch(() => null)))
-        ]);
-        if (seqId !== RENDER_SEQ) return;
-        const totPosts = allProfs.reduce((acc, x) => acc + (x ? x.posts : 0), 0);
-        const totRep = allProfs.reduce((acc, x) => acc + (x ? x.rep : 0), 0);
-        const totTips = allProfs.reduce((acc, x) => acc + (x ? x.tips : 0), 0);
-        const totRepSign = totRep > 0 ? "+" + totRep : String(totRep);
-        document.title = prof.name + " · " + CFG.title;
-        const payTarget = prof.payKey || pubkey;
-        const repSign = prof.rep > 0 ? "+" + prof.rep : String(prof.rep);
-        const privCmd = payTarget ? ("op_type=stealth to=stealth recipient=" + addr + " pubkey=" + payTarget) : ("op_type=stealth to=stealth recipient=" + addr);
-        const multiShardNote = SHARDS.length > 1
-          ? ' <span class="muted">(All ' + SHARDS.length + ' shards: '
-          : "";
-        appEl.innerHTML =
-          '<div class="cat-bar"><span>Member Profile: ' + esc(prof.name) + '</span><span>' + esc(prof.rank) + '</span></div>' +
-          '<table class="board"><tbody>' +
-          '<tr><th class="th-label">Display Name</th><td><strong>' + esc(prof.name) + '</strong> (' + esc(prof.rank) + ')</td></tr>' +
-          '<tr><th>Address</th><td class="mono">' + esc(addr) + '</td></tr>' +
-          '<tr><th>Post Count (Shard #' + shard.index + ')</th><td><strong>' + prof.posts + '</strong>' + (multiShardNote ? (multiShardNote + '<strong>' + totPosts + '</strong>)</span>') : "") + '</td></tr>' +
-          '<tr><th>Reputation (Shard #' + shard.index + ')</th><td><strong>' + esc(repSign) + '</strong>' + (multiShardNote ? (multiShardNote + '<strong>' + esc(totRepSign) + '</strong>)</span>') : "") + '</td></tr>' +
-          '<tr><th>Public Tips (Shard #' + shard.index + ')</th><td><strong>' + esc(fmtAmount(prof.tips, CFG.unit, CFG.unit_decimals)) + '</strong>' + (multiShardNote ? (multiShardNote + '<strong>' + esc(fmtAmount(totTips, CFG.unit, CFG.unit_decimals)) + '</strong>)</span>') : "") + '</td></tr>' +
-          '<tr><th>Payment Key</th><td class="mono">' + esc(payTarget || "Not registered") + ' <button type="button" class="btn" data-copy="' + esc(privCmd) + '" data-label="Private Payment Details">Copy</button></td></tr>' +
-          '<tr><th>Bio</th><td>' + esc(prof.bio || "No bio set.") + '</td></tr>' +
-          '</tbody></table>';
-        return;
-      }
-
-      if (subPath.startsWith("/t/")) {
-        const tidStr = subPath.slice(3).split("/")[0] || "";
-        const tid = parseIntSafe(tidStr, 0);
-        renderChrome(shard, cats, "home", "");
-        if (!/^\d+$/.test(tidStr) || tid < 1 || tid > shard.meta.threads) {
-          appEl.innerHTML = '<div class="box">Topic not found on Shard #' + shard.index + '.</div>';
-          return;
-        }
-        const raw = await RPC.view(shard.program, "get_thread", [tid]);
-        if (seqId !== RENDER_SEQ) return;
-        const item = parseThread(raw, shard.meta.spec);
-        if (!item) {
-          appEl.innerHTML = '<div class="box">Topic not found.</div>';
-          return;
-        }
-        const cname = catMap[item.catId] || ("Category #" + item.catId);
-        const bodyText = item.body;
-        const repliesN = item.replies;
-        const votes = item.votes;
-        const tips = item.tips;
-        document.title = item.title + " · " + CFG.title;
-
-        const perPage = 30;
-        const totalPages = Math.max(1, Math.ceil(repliesN / perPage));
-        const curPage = Math.min(page, totalPages);
-        const startSeq = (curPage - 1) * perPage + 1;
-        const endSeq = Math.min(repliesN, startSeq + perPage - 1);
-        const seqs = [];
-        for (let s = startSeq; s <= endSeq; s++) seqs.push(s);
-        const replyRaws = await Promise.all(seqs.map((s) => RPC.view(shard.program, "get_post", [tid, s])));
-        if (seqId !== RENDER_SEQ) return;
-        const parsedReplies = [];
-        const authors = new Set([item.author]);
-        for (const pr of replyRaws) {
-          if (!pr) continue;
-          const pp = pr.split("|");
-          if (pp.length < 8) continue;
-          authors.add(pp[2]);
-          parsedReplies.push({
-            seq: parseIntSafe(pp[0], 0),
-            parentSeq: pp[1],
-            author: pp[2],
-            epoch: pp[3],
-            media: pp[4],
-            body: pp.slice(5, -2).join("|"),
-            votes: parseIntSafe(pp[pp.length - 2], 0),
-            tips: parseIntSafe(pp[pp.length - 1], 0)
-          });
-        }
-
-        const authorArr = Array.from(authors);
-        const [profList, pkList] = await Promise.all([
-          Promise.all(authorArr.map((a) => loadProfile(shard, a))),
-          Promise.all(authorArr.map((a) => RPC.publicKey(a)))
-        ]);
-        if (seqId !== RENDER_SEQ) return;
-        const profMap = Object.fromEntries(authorArr.map((a, i) => [a, profList[i]]));
-        const pkMap = Object.fromEntries(authorArr.map((a, i) => [a, pkList[i]]));
-
-        const parts = [
-          '<div class="cat-bar"><span><a data-nav="1" href="' + esc(pref || "/") + '">Index</a> &raquo; ' +
-          '<a data-nav="1" href="' + esc(pref + "/c/" + item.catId) + '">' + esc(cname) + '</a> &raquo; ' + esc(item.title) + '</span>' +
-          '<span>Topic #' + tid + ' · ' + repliesN + ' replies</span></div>',
-          renderPostbit({
-            shard, cfg: CFG, ttype: 0, tid, seq: 0, author: item.author, epoch: item.epoch,
-            body: bodyText, media: item.media, votes, tips, parentSeq: "0",
-            profile: profMap[item.author], pubkey: pkMap[item.author], shardPrefix: pref
-          })
-        ];
-        for (const r of parsedReplies) {
-          parts.push(renderPostbit({
-            shard, cfg: CFG, ttype: 1, tid, seq: r.seq, author: r.author, epoch: r.epoch,
-            body: r.body, media: r.media, votes: r.votes, tips: r.tips, parentSeq: r.parentSeq,
-            profile: profMap[r.author], pubkey: pkMap[r.author], shardPrefix: pref
-          }));
-        }
-        if (parsedReplies.length === 0) {
-          parts.push('<div class="box muted">No replies yet. Open this circle in the client to post a reply.</div>');
-        }
-        parts.push(renderPager(pref + "/t/" + tid, curPage, totalPages, ""));
-        appEl.innerHTML = parts.join("\n");
-        await hydrateMediaImages(appEl, RPC, shard.circle);
-        return;
-      }
-
-      if (subPath === "/" || subPath.startsWith("/c/")) {
-        const catFilter = subPath.startsWith("/c/") ? (subPath.slice(3).split("/")[0] || null) : null;
-        if (catFilter && !catMap[catFilter]) {
-          renderChrome(shard, cats, "home", query);
-          appEl.innerHTML = '<div class="box">Category not found.</div>';
-          return;
-        }
-        const activeKey = catFilter ? ("cat-" + catFilter) : "home";
-        renderChrome(shard, cats, activeKey, query);
-        const pageRes = await loadThreads(shard, catFilter, query, page, 20);
-        if (seqId !== RENDER_SEQ) return;
-        const threads = pageRes.items;
-        const uniqueAuthors = Array.from(new Set(threads.map((t) => t.author)));
-        const profs = await Promise.all(uniqueAuthors.map((a) => loadProfile(shard, a)));
-        if (seqId !== RENDER_SEQ) return;
-        const profMap = Object.fromEntries(uniqueAuthors.map((a, i) => [a, profs[i]]));
-
-        const parts = [];
-        if (!catFilter && !query && pageRes.page === 1 && cats.length > 0) {
-          parts.push('<div class="cat-bar"><span>Categories</span><span>Shard #' + shard.index + '</span></div>');
-          parts.push('<table class="board"><thead><tr><th>Board</th><th>Description</th></tr></thead><tbody>');
-          for (const c of cats) {
-            parts.push('<tr><td><a class="topic-title" data-nav="1" href="' + esc(pref + "/c/" + c.id) + '">' + esc(c.name) + '</a></td><td class="muted">' + esc(c.desc) + '</td></tr>');
-          }
-          parts.push('</tbody></table>');
-        }
-        let heading = catFilter ? ("Board: " + catMap[catFilter]) : "Latest Topics";
-        if (query) heading += ' — Search "' + query + '"';
-        document.title = heading + " · " + CFG.title;
-        parts.push('<div class="cat-bar"><span>' + esc(heading) + '</span><span>' + pageRes.totalItems + ' total</span></div>');
-        parts.push('<table class="board"><thead><tr><th>Topic</th><th>Author</th><th class="num">Replies</th><th class="num">Votes</th><th class="num">Tips</th><th class="num">Epoch</th></tr></thead><tbody>');
-        if (threads.length === 0) {
-          parts.push('<tr><td colspan="6" class="muted">No matching topics yet.</td></tr>');
-        }
-        for (const t of threads) {
-          const prof = profMap[t.author];
-          const cname = catMap[t.catId] || ("Cat #" + t.catId);
-          let badges = '<span class="badge">' + esc(cname) + '</span>';
-          if (isSafeMediaPath(t.media)) badges += '<span class="badge img">IMG</span>';
-          if (t.tips > 0) badges += '<span class="badge tip">' + esc(fmtAmount(t.tips, CFG.unit, CFG.unit_decimals)) + '</span>';
-          const vstr = t.votes > 0 ? ("+" + t.votes) : String(t.votes);
-          parts.push(
-            '<tr>' +
-            '<td><a class="topic-title" data-nav="1" href="' + esc(pref + "/t/" + t.id) + '">' + esc(t.title) + '</a>' + badges +
-            '<div class="topic-sub">' + esc(t.body.slice(0, 120)) + (t.body.length > 120 ? "..." : "") + '</div></td>' +
-            '<td><a data-nav="1" href="' + esc(pref + "/u/" + encodeURIComponent(t.author)) + '">' + esc(prof.name) + '</a><div class="muted">' + esc(prof.rank) + ' (' + prof.posts + ')</div></td>' +
-            '<td class="num">' + t.replies + '</td>' +
-            '<td class="num">' + esc(vstr) + '</td>' +
-            '<td class="num">' + esc(fmtAmount(t.tips, CFG.unit, CFG.unit_decimals)) + '</td>' +
-            '<td class="num">' + esc(t.epoch) + '</td>' +
-            '</tr>'
-          );
-        }
-        parts.push('</tbody></table>');
-        const pagerBase = catFilter ? (pref + "/c/" + catFilter) : (pref || "/");
-        parts.push(renderPager(pagerBase, pageRes.page, pageRes.totalPages, query));
-        appEl.innerHTML = parts.join("\n");
-        return;
-      }
-
-      renderChrome(shard, cats, "home", "");
-      appEl.innerHTML = '<div class="box">Page not found.</div>';
-    } catch (_) {
-      appEl.innerHTML = '<div class="box">Unable to load on-chain state right now. Please try again in a moment.</div>';
-    }
+  function renderThreadRows(threads, cats, prefix) {
+    if (!threads.length) return '<tr><td colspan="5" class="muted">No threads found.</td></tr>';
+    return threads.map((t) => {
+      const badges = [
+        t.pinned ? '<span class="badge ok">PIN</span>' : '',
+        t.locked ? '<span class="badge arch">LOCKED</span>' : '',
+        t.hidden ? '<span class="badge err">HIDDEN</span>' : '',
+        t.media ? '<span class="badge img">IMG</span>' : '',
+        t.tips > 0 ? `<span class="badge tip">${esc(fmtUnit(t.tips))}</span>` : ''
+      ].join('');
+      const author = t.author_name ? esc(t.author_name) : `<span class="mono">${esc(shortAddr(t.author))}</span>`;
+      return `<tr>
+        <td class="num muted">#${t.tid}</td>
+        <td>
+          <div class="topic-title"><a href="${esc(routeHref(`${prefix}/t/${t.tid}`))}">${esc(t.hidden ? '[hidden]' : t.title)}</a>${badges}</div>
+          <div class="topic-sub">${esc(cats[t.cat] || 'General')} | by <a href="${esc(routeHref(`/u/${t.author}`))}">${author}</a></div>
+        </td>
+        <td class="num">${t.replies}</td>
+        <td class="num">${t.score}</td>
+        <td class="num muted">${t.created}</td>
+      </tr>`;
+    }).join('');
   }
 
-  document.addEventListener("click", function (ev) {
-    const copyBtn = ev.target.closest("[data-copy]");
-    if (copyBtn) {
-      copyValue(copyBtn.getAttribute("data-copy") || "", copyBtn.getAttribute("data-label") || "Value");
+  async function renderFeed(route, cat = -1) {
+    const app = $('app');
+    const data = await view(route.active.circle, 'get_threads', [cat, route.page, 20]);
+    const cats = route.active.meta.categories || [];
+    const heading = cat < 0 ? 'Latest Topics' : (cats[cat] || `Category #${cat}`);
+    const totalPages = Math.max(1, Math.ceil((data.total || 0) / 20));
+    const base = cat < 0 ? `${route.prefix}/` : `${route.prefix}/c/${cat}`;
+    app.innerHTML = `
+      <div class="cat-bar"><span>${esc(heading)}</span><span>${data.total} topics</span></div>
+      <table class="board">
+        <thead><tr><th class="num">ID</th><th>Topic</th><th class="num">Replies</th><th class="num">Score</th><th class="num">Epoch</th></tr></thead>
+        <tbody>${renderThreadRows(data.threads, cats, route.prefix)}</tbody>
+      </table>
+      <div class="pager">
+        <span>Page ${route.page} of ${totalPages}</span>
+        <div>
+          ${route.page > 1 ? `<a class="btn" href="${esc(routeHref(base, { page: route.page - 1 }))}">Prev</a>` : ''}
+          ${route.page < totalPages ? `<a class="btn" href="${esc(routeHref(base, { page: route.page + 1 }))}">Next</a>` : ''}
+        </div>
+      </div>`;
+  }
+
+  async function renderThread(route, tid) {
+    const app = $('app');
+    const th = await view(route.active.circle, 'get_thread', [tid]);
+    if (!th) {
+      app.innerHTML = '<div class="box">Thread not found on this shard.</div>';
       return;
     }
-    const link = ev.target.closest("a[data-nav]");
-    if (link && !ev.metaKey && !ev.ctrlKey && !ev.shiftKey && ev.button === 0) {
-      ev.preventDefault();
-      navigate(link.getAttribute("href") || "/");
+    const offset = (route.page - 1) * 50;
+    const rp = await view(route.active.circle, 'get_replies', [tid, offset, 50]);
+    const cats = route.active.meta.categories || [];
+
+    const postCard = (headLeft, headRight, author, name, role, score, tips, body, hidden, media) => `
+      <table class="post-table">
+        <tr class="post-head"><td colspan="2"><div class="post-head-flex"><span>${headLeft}</span><span>${headRight}</span></div></td></tr>
+        <tr>
+          <td class="post-author">
+            <a class="uname" href="${esc(routeHref(`/u/${author}`))}">${esc(name || shortAddr(author))}</a>
+            <div class="rank">${esc(ROLE[role] || 'Member')}</div>
+            <div class="stat">Score: ${score}</div>
+            <div class="stat">Tips: ${esc(fmtUnit(tips))}</div>
+            <div class="addr">${esc(author)}</div>
+          </td>
+          <td class="post-body-cell">
+            <div class="post-text">${esc(hidden ? '[hidden by moderator]' : body)}</div>
+            ${!hidden && media ? `<div data-media="${esc(media)}" class="muted">Loading on-chain media...</div>` : ''}
+          </td>
+        </tr>
+      </table>`;
+
+    let html = `<div class="cat-bar"><span>#${th.tid} ${esc(th.hidden ? '[hidden]' : th.title)}</span><span>${esc(cats[th.cat] || 'General')}</span></div>`;
+    html += postCard(
+      `OP #${th.tid} | epoch ${th.created}${th.edited ? ` (edited ${th.edited})` : ''}`,
+      `${th.pinned ? '[PIN] ' : ''}${th.locked ? '[LOCKED]' : ''}`,
+      th.author, th.author_name, th.author_role, th.score, th.tips, th.body, th.hidden, th.media
+    );
+    for (const r of rp.replies) {
+      html += postCard(
+        `Reply #${r.seq}${r.parent ? ` -> #${r.parent}` : ''} | epoch ${r.created}${r.edited ? ` (edited ${r.edited})` : ''}`,
+        `Score ${r.score}`,
+        r.author, r.author_name, r.author_role, r.score, r.tips, r.body, r.hidden, r.media
+      );
     }
-  });
+    const totalPages = Math.max(1, Math.ceil((rp.total || 0) / 50));
+    if (totalPages > 1) {
+      const base = `${route.prefix}/t/${tid}`;
+      html += `<div class="pager"><span>Replies page ${route.page} of ${totalPages}</span><div>
+        ${route.page > 1 ? `<a class="btn" href="${esc(routeHref(base, { page: route.page - 1 }))}">Prev</a>` : ''}
+        ${route.page < totalPages ? `<a class="btn" href="${esc(routeHref(base, { page: route.page + 1 }))}">Next</a>` : ''}
+      </div></div>`;
+    }
+    html += `<div class="box muted">Read-only mirror. Reply, vote, or tip using <span class="mono">oct://${esc(route.active.circle)}/index.html</span> in Octra webcli or <span class="mono">cli/forum.mjs</span>.</div>`;
+    app.innerHTML = html;
+    await hydrateMedia(app, route.active.circle);
+  }
 
-  searchForm.addEventListener("submit", function (ev) {
-    ev.preventDefault();
-    const q = (searchInput.value || "").trim().slice(0, 128);
-    const pref = VIEW_SHARD ? shardPrefixFor(VIEW_SHARD) : "";
-    navigate((pref || "/") + (q ? ("?q=" + encodeURIComponent(q)) : ""));
-  });
+  async function renderUser(addr) {
+    const app = $('app');
+    const results = await Promise.all(st.shards.map((s) => view(s.circle, 'get_user', [addr]).catch(() => null)));
+    let name = '';
+    let bio = '';
+    let role = 0;
+    let banned = false;
+    let rep = 0;
+    let posts = 0;
+    let tipsIn = 0n;
+    let tipsOut = 0n;
+    for (const u of results) {
+      if (!u || !u.exists) continue;
+      if (u.name) name = u.name;
+      if (u.bio) bio = u.bio;
+      role = Math.max(role, u.role || 0);
+      banned = banned || Boolean(u.banned);
+      rep += Number(u.rep || 0);
+      posts += Number(u.posts || 0);
+      tipsIn += BigInt(u.tips_in || 0);
+      tipsOut += BigInt(u.tips_out || 0);
+    }
+    app.innerHTML = `
+      <div class="cat-bar"><span>Profile</span><span>${esc(ROLE[role] || 'Member')}${banned ? ' [BANNED]' : ''}</span></div>
+      <table class="board">
+        <tr><th class="th-label">Display Name</th><td>${esc(name || '(unset)')}</td></tr>
+        <tr><th>Address</th><td class="mono">${esc(addr)}</td></tr>
+        <tr><th>Bio</th><td>${esc(bio || '(none)')}</td></tr>
+        <tr><th>Lifetime Posts</th><td>${posts}</td></tr>
+        <tr><th>Lifetime Reputation</th><td>${rep}</td></tr>
+        <tr><th>Tips Received</th><td>${esc(fmtUnit(tipsIn))}</td></tr>
+        <tr><th>Tips Sent</th><td>${esc(fmtUnit(tipsOut))}</td></tr>
+      </table>`;
+  }
 
-  window.addEventListener("popstate", renderRoute);
-  window.addEventListener("hashchange", function () {
-    if (location.protocol === "file:") renderRoute();
-  });
+  async function renderMod(route) {
+    const app = $('app');
+    const [fl, ml] = await Promise.all([
+      view(route.active.circle, 'get_flags', [0, 30]),
+      view(route.active.circle, 'get_mod_log', [0, 30])
+    ]);
+    const flagRows = fl.flags.length
+      ? fl.flags.map((f) => `<tr><td>#${f.fid}</td><td>${esc(FLAG_ST[f.status] || f.status)}</td><td>${f.tt === 0 ? 'Thread' : 'Reply'} #${f.tid}${f.seq ? `:${f.seq}` : ''}</td><td>${esc(f.reason)}</td><td class="mono">${esc(shortAddr(f.reporter))}</td></tr>`).join('')
+      : '<tr><td colspan="5" class="muted">No flags.</td></tr>';
+    const logRows = ml.logs.length
+      ? ml.logs.map((l) => `<tr><td>#${l.mid}</td><td>${esc(l.action)}</td><td class="mono">${esc(l.target)}</td><td>${esc(l.note)}</td><td class="mono">${esc(shortAddr(l.actor))}</td><td class="num">${l.epoch}</td></tr>`).join('')
+      : '<tr><td colspan="6" class="muted">No moderation actions recorded.</td></tr>';
+    app.innerHTML = `
+      <div class="cat-bar"><span>Flags (Shard #${route.active.index})</span><span>${fl.total} total</span></div>
+      <table class="board"><thead><tr><th>ID</th><th>Status</th><th>Target</th><th>Reason</th><th>Reporter</th></tr></thead><tbody>${flagRows}</tbody></table>
+      <div class="cat-bar"><span>Moderation Log</span><span>${ml.total} total</span></div>
+      <table class="board"><thead><tr><th>ID</th><th>Action</th><th>Target</th><th>Note</th><th>Actor</th><th class="num">Epoch</th></tr></thead><tbody>${logRows}</tbody></table>`;
+  }
 
-  function safeHttpsUrl(u) {
-    if (typeof u !== "string") return "";
+  function renderShards() {
+    const rows = st.shards.map((s) => {
+      const pct = Math.min(100, Math.round(((s.meta.kv_bytes || 0) / 33554432) * 1000) / 10);
+      return `<tr>
+        <td class="num">#${s.index}</td>
+        <td><a href="${esc(routeHref(s.index === st.shards[st.shards.length - 1].index ? '/' : `/s/${s.index}/`))}" class="mono">${esc(s.circle)}</a></td>
+        <td>${s.meta.archived ? '<span class="badge arch">ARCHIVED</span>' : '<span class="badge ok">ACTIVE</span>'}</td>
+        <td class="num">${s.meta.thread_count}</td>
+        <td class="num">${s.meta.post_count}</td>
+        <td class="num">${s.meta.kv_entries} (${pct}%)</td>
+      </tr>`;
+    }).join('');
+    $('app').innerHTML = `
+      <div class="cat-bar"><span>On-Chain Shard Chain</span><span>${st.shards.length} shards</span></div>
+      <table class="board"><thead><tr><th class="num">Shard</th><th>Circle ID</th><th>Status</th><th class="num">Threads</th><th class="num">Replies</th><th class="num">Storage</th></tr></thead><tbody>${rows}</tbody></table>`;
+  }
+
+  async function renderSearch(route, q) {
+    const query = (q || '').trim().toLowerCase();
+    const data = await view(route.active.circle, 'get_threads', [-1, 1, 25]);
+    const hits = query
+      ? data.threads.filter((t) => `${t.title} ${t.body} ${t.author_name}`.toLowerCase().includes(query))
+      : data.threads;
+    const cats = route.active.meta.categories || [];
+    $('app').innerHTML = `
+      <div class="cat-bar"><span>Search: ${esc(q)}</span><span>${hits.length} matches</span></div>
+      <table class="board"><thead><tr><th class="num">ID</th><th>Topic</th><th class="num">Replies</th><th class="num">Score</th><th class="num">Epoch</th></tr></thead>
+      <tbody>${renderThreadRows(hits, cats, route.prefix)}</tbody></table>`;
+  }
+
+  async function render() {
+    const route = parseRoute();
+    renderChrome(route);
     try {
-      const parsed = new URL(u);
-      return parsed.protocol === "https:" ? parsed.href : "";
-    } catch (_) {
-      return "";
+      const mCat = route.p.match(/^\/c\/(\d+)$/);
+      const mThr = route.p.match(/^\/t\/(\d+)$/);
+      const mUsr = route.p.match(/^\/u\/(oct[1-9A-HJ-NP-Za-km-z]{44})$/);
+      if (route.p === '/shards') renderShards();
+      else if (route.p === '/mod') await renderMod(route);
+      else if (route.p === '/search') await renderSearch(route, route.sp.get('q') || '');
+      else if (mCat) await renderFeed(route, Number(mCat[1]));
+      else if (mThr) await renderThread(route, Number(mThr[1]));
+      else if (mUsr) await renderUser(mUsr[1]);
+      else await renderFeed(route, -1);
+    } catch (err) {
+      $('app').innerHTML = `<div class="box">Error loading state: ${esc(err.message || err)}</div>`;
     }
   }
 
-  function renderMirrorNotice() {
-    const fallback = "Independent open-source read-only mirror provided as is, with no warranty, endorsement, or operator responsibility. All content is submitted independently on-chain.";
-    const disclaimer = (CFG && CFG.disclaimer) ? String(CFG.disclaimer) : fallback;
-    const srcHref = safeHttpsUrl(CFG && CFG.source_url);
-    const linkHtml = srcHref
-      ? ' <a href="' + esc(srcHref) + '" target="_blank" rel="noopener noreferrer">Open-source code (MIT)</a>'
-      : "";
-    if (noticeEl) {
-      noticeEl.innerHTML = '<span>' + esc(disclaimer) + '</span><span>' + linkHtml + '</span>';
-    }
-    footerEl.innerHTML = esc((CFG && CFG.title) || "Forum") +
-      " · Stateless read-only mirror · Content provided as is · MIT License · <a href=\"/llms.txt\">Agents (/llms.txt)</a>" +
-      (srcHref ? (' · <a href="' + esc(srcHref) + '" target="_blank" rel="noopener noreferrer">Source</a>') : "");
+  function navTo(href) {
+    history.pushState({}, '', href);
+    render();
   }
 
-  async function boot() {
+  document.addEventListener('click', (e) => {
+    const a = e.target.closest('a[href]');
+    if (!a || a.target === '_blank' || e.metaKey || e.ctrlKey || e.shiftKey) return;
+    const href = a.getAttribute('href') || '';
+    if (!href.startsWith('/') || href.startsWith('/llms.txt') || href.startsWith('/agent.json')) return;
+    e.preventDefault();
+    navTo(href);
+  });
+
+  window.addEventListener('popstate', () => render());
+
+  $('search-form').onsubmit = (e) => {
+    e.preventDefault();
+    const q = $('search-input').value.trim();
+    navTo(routeHref('/search', { q }));
+  };
+
+  $('open-circle-btn').onclick = async () => {
+    if (!st.active) return;
+    const uri = `oct://${st.active.circle}/index.html`;
+    try { await navigator.clipboard.writeText(uri); } catch (_) {}
+    flashBanner('copy-banner', `Copied Circle URI: ${uri} (open inside Octra webcli -> Circles)`);
+  };
+
+  (async () => {
     try {
-      const resp = await fetch("/forum.config.json", { credentials: "omit" });
-      if (!resp.ok) throw new Error("Missing forum.config.json");
-      CFG = await resp.json();
-      applyTheme(CFG.theme);
-      siteTitleEl.textContent = CFG.title || "Forum";
-      siteTitleEl.setAttribute("data-nav", "1");
-      siteSubEl.textContent = CFG.subtitle || "";
-      document.title = CFG.title || "Forum";
-      renderMirrorNotice();
-
-      const rpcList = Array.isArray(CFG.rpc_urls) && CFG.rpc_urls.length > 0
-        ? CFG.rpc_urls
-        : (CFG.rpc_url ? [CFG.rpc_url] : []);
-      if (rpcList.length === 0 || !CFG.root_program) {
-        appEl.innerHTML = '<div class="box">Forum is not configured yet. Set rpc_urls and root_program in forum.config.json.</div>';
-        return;
+      const res = await fetch('/forum.config.json', { cache: 'no-store' });
+      st.cfg = await res.json();
+      applyTheme();
+      const qCircle = new URLSearchParams(location.search).get('c') || '';
+      if (qCircle && CIRCLE_RE.test(qCircle)) {
+        st.customCircle = qCircle;
+        st.rootCircle = qCircle;
+      } else {
+        st.rootCircle = st.cfg.root_circle;
       }
-      RPC = new ForumRpcClient(rpcList, CFG.cache_ttl_ms || 15000);
-      SHARDS = await RPC.discoverShards(CFG.root_program, CFG.root_circle || "", CFG.max_shards_walk || 32);
-      if (SHARDS.length === 0) {
-        appEl.innerHTML = '<div class="box">Could not reach the configured forum shard.</div>';
-        return;
-      }
-      ACTIVE_SHARD = SHARDS[SHARDS.length - 1];
-      if (ACTIVE_SHARD.circle) {
-        const onChainCfg = await RPC.circleJson(ACTIVE_SHARD.circle, "/forum.config.json");
-        if (onChainCfg) {
-          if (typeof onChainCfg.title === "string" && onChainCfg.title.trim()) {
-            CFG.title = onChainCfg.title.trim().slice(0, 80);
-            siteTitleEl.textContent = CFG.title;
-          }
-          if (typeof onChainCfg.subtitle === "string" && onChainCfg.subtitle.trim()) {
-            CFG.subtitle = onChainCfg.subtitle.trim().slice(0, 120);
-            siteSubEl.textContent = CFG.subtitle;
-          }
-          renderMirrorNotice();
-        }
-      }
-      await renderRoute();
-    } catch (_) {
-      appEl.innerHTML = '<div class="box">Unable to initialize forum mirror. Check RPC connectivity and forum.config.json.</div>';
+      await walkShards();
+      await render();
+    } catch (err) {
+      $('app').innerHTML = `<div class="box">Failed to boot mirror: ${esc(err.message || err)}</div>`;
     }
-  }
-
-  boot();
+  })();
 })();

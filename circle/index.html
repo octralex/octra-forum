@@ -1,30 +1,41 @@
-<!doctype html>
+<!DOCTYPE html>
 <html lang="en">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>Forum</title>
-  <link rel="stylesheet" href="/assets/style.css">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Octra Forum Circle</title>
+<link rel="stylesheet" href="/style.css">
 </head>
 <body>
-  <div class="wrap">
-    <header class="forum-header">
-      <div class="forum-title">
-        <a id="c-title" href="#/">Forum</a>
-        <span id="c-sub" class="sub"></span>
-      </div>
-      <div class="forum-nav">
-        <a href="#/">Board Index</a> |
-        <a href="#/mod">Mod Log</a> |
-        <a href="#/new">New Topic</a> |
-        <a href="#/profile">Profile</a> |
-        <span id="meta-badge">Loading...</span>
-      </div>
-    </header>
-    <div id="shard-banner" class="banner hidden"></div>
-    <main id="app"><div class="box muted">Loading...</div></main>
-    <footer id="c-footer" class="forum-footer"></footer>
-  </div>
-  <script src="/assets/app.js"></script>
+<div class="wrap">
+  <header class="bar">
+    <div>
+      <h1 id="title">Forum</h1>
+      <p id="desc" class="muted"></p>
+    </div>
+    <div class="acts">
+      <button id="btn-new" type="button">new thread</button>
+      <button id="btn-prof" type="button">profile</button>
+      <button id="btn-ref" type="button">refresh</button>
+    </div>
+  </header>
+  <div id="banner" class="notice" hidden></div>
+  <div id="cats" class="cats"></div>
+  <div id="status" class="status">connecting to circle bridge...</div>
+  <form id="new-form" class="card" hidden>
+    <select id="f-cat"></select>
+    <input id="f-title" type="text" maxlength="140" placeholder="thread title" required>
+    <textarea id="f-body" rows="4" maxlength="4096" placeholder="write post..." required></textarea>
+    <input id="f-media" type="text" maxlength="256" placeholder="optional /media/... path">
+    <button type="submit">publish</button>
+  </form>
+  <form id="prof-form" class="card" hidden>
+    <input id="p-name" type="text" maxlength="48" placeholder="display name">
+    <input id="p-bio" type="text" maxlength="200" placeholder="bio">
+    <button type="submit">save profile</button>
+  </form>
+  <main id="main"></main>
+</div>
+<script src="/app.js"></script>
 </body>
 </html>
