@@ -1,8 +1,8 @@
 {
-  "title": "Public Forum",
-  "subtitle": "Open-Source Octra-Native Circle Forum",
-  "description": "Stateless open-source web client and mirror for sharded Octra WASM Circle forums.",
-  "disclaimer": "Independent open-source client and mirror provided as is, with no warranty, endorsement, or operator liability. All transactions are signed locally in your browser or webcli.",
+  "title": "Octra Forum",
+  "subtitle": "Community Discussion",
+  "description": "Community Discussion",
+  "disclaimer": "Independent open-source interface provided as is, with no warranty, endorsement, or operator liability. All transactions are signed locally in your browser.",
   "source_url": "https://github.com/octralex/octra-forum",
   "network": "devnet",
   "unit": "OCT",
@@ -12,7 +12,6 @@
     "https://devnet.octrascan.io/rpc"
   ],
   "root_circle": "octBUpLFeedpdifKt6wKsS4YxeDpvBfACUt8tqXQnK1Ra4E",
-  "default_webcli_url": "http://127.0.0.1:8420",
   "max_shards_walk": 64,
   "cache_ttl_ms": 15000,
   "theme": {

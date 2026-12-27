@@ -383,29 +383,31 @@
     return null;
   }
 
-  async function findOriginalFunder(addr) {
-    if (!CIRCLE_RE.test(addr || '')) return null;
-    if (st.funderCache.has(addr)) return st.funderCache.get(addr);
+  async function findAllFunders(addr, fresh = false) {
+    if (!CIRCLE_RE.test(addr || '')) return [];
+    const now = Date.now();
+    const hit = st.funderCache.get(addr);
+    if (!fresh && hit && now - hit.ts < 30000) return hit.val;
     try {
-      const acctInfo = await rpcCall('octra_account', [addr, 25]);
+      const acctInfo = await rpcCall('octra_account', [addr, 50]);
+      const shardSet = new Set(st.shards.map((s) => s.circle));
       const txs = [...(acctInfo?.recent_txs || [])].sort((a, b) => (a.epoch || 0) - (b.epoch || 0));
-      let fallback = null;
+      const seen = new Set();
+      const funders = [];
       for (const t of txs) {
         const full = await rpcCall('octra_transaction', [t.hash]).catch(() => null);
-        if (!full || full.status !== 'confirmed' || full.to !== addr) continue;
-        if (!CIRCLE_RE.test(full.from || '') || full.from === addr) continue;
+        if (!full || full.status !== 'confirmed' || full.op_type !== 'standard' || full.to !== addr) continue;
+        if (!CIRCLE_RE.test(full.from || '') || full.from === addr || shardSet.has(full.from)) continue;
         const amt = BigInt(full.amount_raw || 0);
-        if (amt >= 1000000n) {
-          const found = { mainAddr: full.from, proofTx: full.tx_hash || t.hash };
-          st.funderCache.set(addr, found);
-          return found;
+        if (amt >= 100000n && !seen.has(full.from)) {
+          seen.add(full.from);
+          funders.push(full.from);
         }
-        if (!fallback && amt > 0n) fallback = { mainAddr: full.from, proofTx: full.tx_hash || t.hash };
       }
-      st.funderCache.set(addr, fallback);
-      return fallback;
+      st.funderCache.set(addr, { ts: now, val: funders });
+      return funders;
     } catch (_) {
-      return null;
+      return [];
     }
   }
 
@@ -447,28 +449,39 @@
     }
   }
 
-  async function resolveHolderInfo(addr) {
-    const [bal, acc] = await Promise.all([fetchBalance(addr), findAccount(addr)]);
+  async function resolveHolderInfo(addr, fresh = false) {
+    const [bal, acc] = await Promise.all([fetchBalance(addr, fresh), findAccount(addr, fresh)]);
     let totalRaw = bal ? bal.raw : 0n;
-    let verified = false;
-    let mainAddr = '';
+    const funderAddrs = [];
+    const seen = new Set([addr]);
     if (acc && acc.exists) {
-      if (acc.main_addr && acc.proof_tx && await verifyFundingProof(acc)) {
-        verified = true;
-        mainAddr = acc.main_addr;
-      } else {
-        const orig = await findOriginalFunder(addr);
-        if (orig && orig.mainAddr && orig.mainAddr !== addr) {
-          verified = true;
-          mainAddr = orig.mainAddr;
+      if (acc.main_addr && acc.proof_tx && !seen.has(acc.main_addr) && await verifyFundingProof(acc)) {
+        seen.add(acc.main_addr);
+        funderAddrs.push(acc.main_addr);
+      }
+      const scanned = await findAllFunders(addr, fresh);
+      for (const f of scanned) {
+        if (!seen.has(f)) {
+          seen.add(f);
+          funderAddrs.push(f);
         }
       }
-      if (verified && mainAddr && mainAddr !== addr) {
-        const mBal = await fetchBalance(mainAddr);
-        if (mBal) totalRaw += mBal.raw;
-      }
     }
-    return { totalRaw, posterRaw: bal ? bal.raw : 0n, verified, mainAddr, handle: acc?.handle || '' };
+    const funders = [];
+    for (const f of funderAddrs) {
+      const fb = await fetchBalance(f, fresh);
+      const raw = fb ? fb.raw : 0n;
+      totalRaw += raw;
+      funders.push({ addr: f, raw });
+    }
+    return {
+      totalRaw,
+      posterRaw: bal ? bal.raw : 0n,
+      verified: funders.length > 0,
+      mainAddr: funders[0]?.addr || '',
+      funders,
+      handle: acc?.handle || ''
+    };
   }
 
   async function hydrateBalances(rootEl) {
@@ -484,7 +497,7 @@
           if (info.verified) {
             el.classList.remove('bal');
             el.classList.add('verified');
-            el.title = `Verified holder weight (linked to ${info.mainAddr})`;
+            el.title = `Includes ${info.funders.length} linked funder wallet${info.funders.length > 1 ? 's' : ''}: ${info.funders.map((f) => shortAddr(f.addr)).join(', ')}`;
           }
           el.classList.remove('hidden');
         }
@@ -528,8 +541,10 @@
 
   function flashBanner(id, text, kind = '') {
     const el = $(id);
-    if (!text) { el.className = 'banner hidden'; el.textContent = ''; return; }
-    el.className = `banner${kind ? ` ${kind}` : ''}`;
+    if (!el) return;
+    const sticky = id === 'tx-banner' ? ' sticky-banner' : '';
+    if (!text) { el.className = `banner${sticky} hidden`; el.textContent = ''; return; }
+    el.className = `banner${sticky}${kind ? ` ${kind}` : ''}`;
     el.textContent = text;
   }
 
@@ -608,11 +623,6 @@
 
   async function compressImageFile(file) {
     if (!file || !file.type || !file.type.startsWith('image/')) throw new Error('select an image file');
-    const rawBuf = new Uint8Array(await file.arrayBuffer());
-    if (file.type === 'image/gif' && rawBuf.length <= 44000) {
-      const b64 = bytesToB64(rawBuf);
-      return { contentType: 'image/gif', bytes: rawBuf, b64, previewUrl: URL.createObjectURL(file) };
-    }
     const imgUrl = URL.createObjectURL(file);
     let img;
     try {
@@ -700,7 +710,7 @@
         img.removeAttribute('src');
         img.hidden = true;
         clr.hidden = true;
-        info.textContent = 'Attach or paste image (stored on-chain)';
+        info.textContent = 'Attach or paste image (metadata stripped, stored on-chain)';
         if (fileIn) fileIn.value = '';
       }
     };
@@ -871,27 +881,22 @@
 
   function renderChrome(route) {
     const m = route.active.meta;
-    const title = m.title || st.cfg.title || 'Forum';
+    const title = m.title || st.cfg.title || 'Octra Forum';
     document.title = title;
     $('site-title').textContent = title;
     $('site-title').href = routeHref('/');
     $('site-subtitle').textContent = m.description || st.cfg.subtitle || '';
 
     const nav = $('forum-nav');
-    const links = [
-      ['Index', routeHref(`${route.prefix}/`), route.p === '/'],
-      ['Shards', routeHref('/shards'), route.p === '/shards'],
-      ['Moderation', routeHref(`${route.prefix}/mod`), route.p === '/mod'],
-      ['Launch Forum', routeHref('/launch'), route.p === '/launch']
-    ];
     let navHtml = '<div class="nav-links">';
-    for (const [label, href, act] of links) {
-      navHtml += `<a href="${esc(href)}" class="${act ? 'active' : ''}">${esc(label)}</a>`;
-    }
+    navHtml += `<a href="${esc(routeHref(`${route.prefix}/`))}" class="${route.p === '/' ? 'active' : ''}">Board Index</a>`;
     (m.categories || []).forEach((c, idx) => {
       const act = route.p === `/c/${idx}`;
       navHtml += `<a href="${esc(routeHref(`${route.prefix}/c/${idx}`))}" class="${act ? 'active' : ''}">${esc(c)}</a>`;
     });
+    navHtml += `<a href="${esc(routeHref('/shards'))}" class="${route.p === '/shards' ? 'active' : ''}">Shards</a>`;
+    navHtml += `<a href="${esc(routeHref(`${route.prefix}/mod`))}" class="${route.p === '/mod' ? 'active' : ''}">Moderation</a>`;
+    navHtml += `<a href="${esc(routeHref('/docs'))}" class="${route.p === '/docs' ? 'active' : ''}">Docs</a>`;
     navHtml += '</div>';
     if (st.shards.length > 1) {
       navHtml += '<select id="shard-picker" class="shard-select" aria-label="Select shard">';
@@ -917,10 +922,6 @@
       `<span>Shard #${route.active.index}/${st.shards.length} | ${totalThreads} threads | ${totalPosts} replies | ${m.user_count || 0} users | epoch ${m.epoch || 0}${modeBadge}</span>` +
       `<span class="mono">${esc(st.cfg.network || 'octra')} | ${esc(shortAddr(route.active.circle))}</span>`;
 
-    const disc = st.cfg.disclaimer || 'Open-source client and mirror provided as is with no warranty or operator liability.';
-    const src = st.cfg.source_url ? `<a href="${esc(st.cfg.source_url)}" target="_blank" rel="noopener noreferrer">Source</a>` : '';
-    $('mirror-notice').innerHTML = `<span>${esc(disc)}</span><span>${src} | <a href="/llms.txt">llms.txt</a> | <a href="/agent.json">agent.json</a></span>`;
-
     renderE2eBanner(route);
 
     if (m.archived && m.next_circle) {
@@ -929,9 +930,21 @@
       flashBanner('shard-banner', '');
     }
 
-    $('forum-footer').innerHTML =
-      `Stateless Octra-native web app talking directly to <span class="mono">${esc(route.active.circle)}</span> via JSON-RPC` +
-      (st.cfg.source_url ? ` | <a href="${esc(st.cfg.source_url)}" target="_blank" rel="noopener noreferrer">MIT Open Source</a>` : '');
+    const disc = st.cfg.disclaimer || 'Independent open-source interface provided as is with no warranty or operator liability.';
+    const src = st.cfg.source_url ? `<a href="${esc(st.cfg.source_url)}" target="_blank" rel="noopener noreferrer">octra-forum (MIT)</a>` : 'octra-forum (MIT)';
+    $('forum-footer').innerHTML = `
+      <div class="footer-links">
+        <span>Powered by ${src}</span>
+        <span>|</span>
+        <a href="${esc(routeHref('/docs'))}">Docs</a>
+        <span>|</span>
+        <a href="${esc(routeHref('/launch'))}">Launch your own</a>
+        <span>|</span>
+        <a href="/llms.txt">llms.txt</a>
+        <span>|</span>
+        <a href="/agent.json">agent.json</a>
+      </div>
+      <div class="footer-disc">Reading <span class="mono">${esc(route.active.circle)}</span> directly via Octra JSON-RPC | ${esc(disc)}</div>`;
   }
 
   async function renderThreadRows(threads, cats, prefix) {
@@ -991,7 +1004,7 @@
           <input id="nt-file" type="file" accept="image/*" hidden>
           <button type="button" id="nt-attach" class="btn btn-sm">Attach Image</button>
           <button type="button" id="nt-attach-clr" class="btn btn-sm btn-danger" hidden>Remove</button>
-          <span id="nt-attach-info" class="muted">Attach or paste image (stored on-chain)</span>
+          <span id="nt-attach-info" class="muted">Attach or paste image (metadata stripped, stored on-chain)</span>
         </div>
         <img id="nt-attach-img" class="attach-preview" alt="attachment preview" hidden>
         <div class="form-row">
@@ -1064,9 +1077,11 @@
     const decThBody = th.hidden ? '[hidden by moderator]' : await e2eDecrypt(th.body);
 
     const buildPost = (opts) => {
-      const canEdit = writable && eff && (eff === opts.author || isMod) && (!th.locked || isMod);
+      const isOwn = Boolean(eff && eff === opts.author);
+      const canEdit = writable && eff && (isOwn || isMod) && (!th.locked || isMod);
+      const pKey = `${opts.tt}:${opts.tid}:${opts.seq}`;
       return `
-      <table class="post-table${opts.nested ? ' nested-reply' : ''}" data-post-key="${opts.tt}:${opts.tid}:${opts.seq}">
+      <table class="post-table${opts.nested ? ' nested-reply' : ''}" data-post-key="${pKey}">
         <tr class="post-head"><td colspan="2"><div class="post-head-flex"><span>${esc(opts.headLeft)}</span><span>${esc(opts.headRight)}</span></div></td></tr>
         <tr>
           <td class="post-author">
@@ -1082,9 +1097,9 @@
             ${!opts.hidden && opts.media ? `<div data-media="${esc(opts.media)}" class="muted">Loading on-chain media...</div>` : ''}
             ${writable ? `
             <div class="post-actions">
-              <button type="button" class="btn btn-sm" data-act="vote" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}" data-delta="1">Upvote</button>
-              <button type="button" class="btn btn-sm" data-act="vote" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}" data-delta="-1">Downvote</button>
-              <button type="button" class="btn btn-sm" data-act="tip-toggle" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}">Tip OCT</button>
+              ${!isOwn ? `<button type="button" class="btn btn-sm" data-act="vote" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}" data-delta="1">Upvote</button>` : ''}
+              ${!isOwn ? `<button type="button" class="btn btn-sm" data-act="vote" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}" data-delta="-1">Downvote</button>` : ''}
+              ${!isOwn ? `<button type="button" class="btn btn-sm" data-act="tip-toggle" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}">Tip OCT</button>` : ''}
               ${opts.tt === 1 && !th.locked ? `<button type="button" class="btn btn-sm" data-act="reply-to" data-seq="${opts.seq}">Reply</button>` : ''}
               ${canEdit ? `<button type="button" class="btn btn-sm" data-act="edit-toggle" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}">Edit</button>` : ''}
               <button type="button" class="btn btn-sm" data-act="flag" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}">Flag</button>
@@ -1092,22 +1107,24 @@
               ${isMod && opts.tt === 0 ? `<button type="button" class="btn btn-sm" data-act="mod" data-mact="${th.locked ? 'unlock' : 'lock'}" data-a1="${th.tid}" data-a2="0">${th.locked ? 'Unlock' : 'Lock'}</button>` : ''}
               ${isMod ? `<button type="button" class="btn btn-sm btn-danger" data-act="mod" data-mact="${opts.hidden ? 'unhide' : 'hide'}" data-a1="${opts.tid}" data-a2="${opts.seq}">${opts.hidden ? 'Unhide' : 'Hide'}</button>` : ''}
             </div>
-            <div class="inline-edit" data-tip-box="${opts.tt}:${opts.tid}:${opts.seq}" hidden>
+            ${!isOwn ? `
+            <div class="inline-edit" data-tip-box="${pKey}" hidden>
               <div class="form-row">
-                <button type="button" class="btn btn-sm" data-tip-send="0.05" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}">0.05 OCT</button>
-                <button type="button" class="btn btn-sm" data-tip-send="0.1" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}">0.1 OCT</button>
-                <button type="button" class="btn btn-sm" data-tip-send="0.5" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}">0.5 OCT</button>
-                <input type="text" class="input input-inline" placeholder="Custom OCT" data-tip-custom="${opts.tt}:${opts.tid}:${opts.seq}">
-                <button type="button" class="btn btn-primary btn-sm" data-tip-custom-go="${opts.tt}:${opts.tid}:${opts.seq}" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}">Send Tip</button>
+                <button type="button" class="btn btn-sm" data-tip-send="0.05" data-tip-key="${pKey}" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}">0.05 OCT</button>
+                <button type="button" class="btn btn-sm" data-tip-send="0.1" data-tip-key="${pKey}" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}">0.1 OCT</button>
+                <button type="button" class="btn btn-sm" data-tip-send="0.5" data-tip-key="${pKey}" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}">0.5 OCT</button>
+                <input type="text" class="input input-inline" placeholder="Custom OCT" data-tip-custom="${pKey}">
+                <button type="button" class="btn btn-primary btn-sm" data-tip-custom-go="${pKey}" data-tip-key="${pKey}" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}">Send Tip</button>
               </div>
-            </div>
+              <div class="tip-msg muted" data-tip-msg="${pKey}"></div>
+            </div>` : ''}
             ${canEdit ? `
-            <div class="inline-edit form-grid" data-edit-box="${opts.tt}:${opts.tid}:${opts.seq}" hidden>
+            <div class="inline-edit form-grid" data-edit-box="${pKey}" hidden>
               ${opts.tt === 0 ? `<input type="text" class="input" data-edit-title value="${esc(opts.rawTitle || '')}">` : ''}
               <textarea class="input" rows="4" data-edit-body>${esc(opts.rawBody || '')}</textarea>
-              <input type="text" class="input" data-edit-media value="${esc(opts.media || '')}" placeholder="optional /media/... path">
+              <input type="text" class="input" data-edit-media value="${esc(opts.media || '')}" placeholder="optional /kv/... or /media/... path">
               <div class="form-row">
-                <button type="button" class="btn btn-primary btn-sm" data-edit-save="${opts.tt}:${opts.tid}:${opts.seq}" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}">Save Edit</button>
+                <button type="button" class="btn btn-primary btn-sm" data-edit-save="${pKey}" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}">Save Edit</button>
               </div>
             </div>` : ''}
             ` : ''}
@@ -1160,7 +1177,7 @@
             <input id="rp-file" type="file" accept="image/*" hidden>
             <button type="button" id="rp-attach" class="btn btn-sm">Attach Image</button>
             <button type="button" id="rp-attach-clr" class="btn btn-sm btn-danger" hidden>Remove</button>
-            <span id="rp-attach-info" class="muted">Attach or paste image (stored on-chain)</span>
+            <span id="rp-attach-info" class="muted">Attach or paste image (metadata stripped, stored on-chain)</span>
           </div>
           <img id="rp-attach-img" class="attach-preview" alt="attachment preview" hidden>
           <div class="form-row">
@@ -1202,14 +1219,35 @@
           const box = app.querySelector(`[data-tip-box="${k}"]`);
           if (box) box.hidden = !box.hidden;
         } else if (tipVal || tipCustomGo) {
+          if (!st.account.signedIn) return openAccountModal('signin');
+          const pKey = btn.getAttribute('data-tip-key');
+          const msgEl = pKey ? app.querySelector(`[data-tip-msg="${pKey}"]`) : null;
+          const boxEl = pKey ? app.querySelector(`[data-tip-box="${pKey}"]`) : null;
           const rawVal = tipVal || app.querySelector(`[data-tip-custom="${tipCustomGo}"]`)?.value;
           const micro = parseOctRaw(rawVal);
-          if (!micro || BigInt(micro) <= 0n) return flashBanner('tx-banner', 'Enter a valid OCT tip amount.', 'err');
-          await executeCircleCall('tip', [
-            Number(btn.getAttribute('data-tt')),
-            Number(btn.getAttribute('data-tid')),
-            Number(btn.getAttribute('data-seq'))
-          ], micro);
+          if (!micro || BigInt(micro) <= 0n) {
+            if (msgEl) msgEl.textContent = 'Enter a valid OCT tip amount.';
+            return flashBanner('tx-banner', 'Enter a valid OCT tip amount.', 'err');
+          }
+          const bal = await fetchBalance(st.account.address, true);
+          if (!bal || bal.raw < BigInt(micro) + 10000n) {
+            const errTxt = `Insufficient forum account balance (${fmtUnit(bal?.raw || 0n)}). Open your Account menu to Add OCT.`;
+            if (msgEl) msgEl.textContent = errTxt;
+            return flashBanner('tx-banner', errTxt, 'err');
+          }
+          if (boxEl) boxEl.querySelectorAll('button').forEach((b) => { b.disabled = true; });
+          if (msgEl) msgEl.textContent = `Sending ${rawVal} OCT tip on-chain (waiting for epoch)...`;
+          try {
+            await executeCircleCall('tip', [
+              Number(btn.getAttribute('data-tt')),
+              Number(btn.getAttribute('data-tid')),
+              Number(btn.getAttribute('data-seq'))
+            ], micro);
+          } catch (err) {
+            if (boxEl) boxEl.querySelectorAll('button').forEach((b) => { b.disabled = false; });
+            if (msgEl) msgEl.textContent = err.message || String(err);
+            throw err;
+          }
         } else if (act === 'reply-to') {
           setReplyParent(Number(btn.getAttribute('data-seq')));
           $('rp-body')?.focus();
@@ -1315,9 +1353,9 @@
       <table class="board">
         <tr><th class="th-label">Display Name</th><td>${esc(name || '(unset)')}</td></tr>
         <tr><th>Forum Account Address</th><td class="mono">${esc(addr)}</td></tr>
-        <tr><th>Total Holder Weight</th><td><strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.verified ? ' <span class="badge verified">Verified Main Wallet</span>' : ''}</td></tr>
+        <tr><th>Total Holder Weight</th><td><strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.verified ? ` <span class="badge verified">${holder.funders.length} Linked Funder${holder.funders.length > 1 ? 's' : ''} ✓</span>` : ''}</td></tr>
         <tr><th>Forum Wallet Balance</th><td>${esc(fmtUnit(holder.posterRaw))}</td></tr>
-        ${holder.verified ? `<tr><th>Verified Main Wallet</th><td class="mono">${esc(holder.mainAddr)}</td></tr>` : ''}
+        ${holder.funders.length ? `<tr><th>Linked Funder Wallets</th><td><div class="funder-list">${holder.funders.map((f) => `<div>${esc(f.addr)} (${esc(fmtUnit(f.raw, true))})</div>`).join('')}</div></td></tr>` : ''}
         <tr><th>Bio</th><td>${esc(bio || '(none)')}</td></tr>
         <tr><th>Lifetime Posts</th><td>${posts}</td></tr>
         <tr><th>Lifetime Reputation</th><td>${rep}</td></tr>
@@ -1426,6 +1464,43 @@
       <table class="board"><thead><tr><th class="num">ID</th><th>Topic</th><th class="num">Replies</th><th class="num">Score</th><th class="num">Epoch</th></tr></thead>
       <tbody>${await renderThreadRows(hits, cats, route.prefix)}</tbody></table>`;
     await hydrateBalances($('app'));
+  }
+
+  function renderDocs() {
+    const m = st.active.meta;
+    const src = st.cfg.source_url || 'https://github.com/octralex/octra-forum';
+    $('app').innerHTML = `
+      <div class="cat-bar"><span>Documentation</span><span>Architecture &amp; Usage</span></div>
+      <div class="box docs-box">
+        <h3>What Is This Forum?</h3>
+        <p><strong>${esc(m.title || 'Octra Forum')}</strong> runs natively on the Octra network with no backend server, no database, and no custodial accounts. Every topic, reply, vote, tip, moderation action, encrypted account vault, and uploaded image lives on-chain inside a linked chain of Octra Circles.</p>
+
+        <h3>Technologies Used</h3>
+        <table class="board">
+          <thead><tr><th>Layer</th><th>Technology</th><th>Role</th></tr></thead>
+          <tbody>
+            <tr><td><strong>On-Chain Program</strong></td><td>Octra <code>wasm_v1</code> Circle (<code>#![no_std]</code> Rust → <code>wasm32-unknown-unknown</code>, Binaryen <code>wasm-opt -Oz</code>, 0 crates)</td><td>Enforces forum rules, packed binary KV state, encrypted account vaults, native OCT tipping, media storage, and on-chain shard spawning (~34 KB binary).</td></tr>
+            <tr><td><strong>Sharding &amp; Scale</strong></td><td>Native Octra <code>circle_spawn</code> (<code>spawn_next</code>)</td><td>Automatically links successor shards (<code>prev_circle</code> / <code>next_circle</code>) as storage grows toward the 32 MB per-shard limit.</td></tr>
+            <tr><td><strong>Accounts &amp; Signing</strong></td><td>Browser WebCrypto API (<code>Ed25519</code>, <code>PBKDF2-SHA256</code> 210k iterations, <code>AES-256-GCM</code>)</td><td>Generates a persistent forum account encrypted locally with your password and stored in-circle; signs transactions directly in your browser without extensions or downloads.</td></tr>
+            <tr><td><strong>Holder Weight &amp; Tips</strong></td><td>Octra L1 JSON-RPC (<code>octra_balance</code>, <code>octra_account</code>, <code>octra_transaction</code>) + <code>call_value</code> / <code>oct_transfer</code></td><td>Automatically links every wallet that funds your account (&ge; 0.1 OCT) to compute combined OCT holder weight; routes tips atomically on-chain.</td></tr>
+            <tr><td><strong>Native Media</strong></td><td>In-Circle KV (<code>put_media</code> / <code>get_media</code>) + HTML5 <code>&lt;canvas&gt;</code> WebP/JPEG encoder + Blob URLs</td><td>Compresses attached or pasted images to &le; 44 KB and strips all EXIF/GPS/XMP metadata client-side before storing on-chain.</td></tr>
+            <tr><td><strong>Privacy Modes</strong></td><td>Public (<code>0</code>), Passphrase-Encrypted E2E (<code>1</code>, WebCrypto <code>AES-256-GCM</code>), Passphrase-Sealed Circle (<code>2</code>, Octra native <code>sealed_read</code> <code>OCRS1</code>)</td><td>Supports open forums, multi-user encrypted private groups with member allowlists, and native passphrase-sealed Octra Circles.</td></tr>
+            <tr><td><strong>Web Interface</strong></td><td>Zero-dependency static HTML/CSS/JS SPA + strict CSP (<code>script-src 'self'</code>, <code>style-src 'self'</code>)</td><td>Stateless static frontend communicating directly with Octra JSON-RPC endpoints.</td></tr>
+            <tr><td><strong>CLI &amp; Agents</strong></td><td>Zero-dependency Node 20+ ESM CLI (<code>cli/forum.mjs</code>), <a href="/llms.txt">/llms.txt</a>, <a href="/agent.json">/agent.json</a></td><td>Direct JSON-RPC discovery and scripting for terminal users and autonomous agents.</td></tr>
+          </tbody>
+        </table>
+
+        <h3>How Accounts, Holder Weight &amp; Tips Work</h3>
+        <ul>
+          <li><strong>Register once (1 OCT):</strong> Click <em>Sign In / Register</em>, choose a username and password, and send <strong>1 OCT</strong> from your regular Octra wallet to the generated account address. Your 1 OCT stays 100% yours for posting fees, tipping, or withdrawal back anytime.</li>
+          <li><strong>Add OCT &amp; link multiple wallets:</strong> Open your Account panel and send OCT from any of your wallets to your forum address. Any wallet sending &ge; 0.1 OCT is automatically linked and included in your verified holder weight.</li>
+          <li><strong>Sign in anywhere:</strong> Because your password-encrypted key vault lives on-chain inside the Circle, you can sign in from any browser or device with just username and password.</li>
+          <li><strong>Privacy on image uploads:</strong> Every image attached or pasted in a post is re-encoded locally in your browser via HTML5 Canvas before upload, stripping EXIF, GPS, camera, and timestamp metadata.</li>
+        </ul>
+
+        <h3>Run Your Own Forum</h3>
+        <p>This forum software is open source under the MIT License (<a href="${esc(src)}" target="_blank" rel="noopener noreferrer">${esc(src)}</a>). Fork the repository to customize the title, branding, and RPC config for your own community, or <a href="${esc(routeHref('/launch'))}">deploy a new Public, Encrypted, or Sealed Circle</a> directly on-chain.</p>
+      </div>`;
   }
 
   function renderLaunch() {
@@ -1600,22 +1675,35 @@
       const body = $('wm-body');
       if (st.account.signedIn) {
         $('wm-title').textContent = st.account.handle ? `Account @${st.account.handle}` : 'Forum Account';
-        const holder = await resolveHolderInfo(st.account.address);
+        const holder = await resolveHolderInfo(st.account.address, true);
+        const funderHtml = holder.funders.length
+          ? holder.funders.map((f) => `<div>${esc(f.addr)} — <strong>${esc(fmtUnit(f.raw, true))}</strong></div>`).join('')
+          : '<div class="muted">None linked yet (send &ge; 0.1 OCT from any Octra wallet below).</div>';
         body.innerHTML = `
           <div class="code-box">Username: <strong>${esc(st.account.handle ? '@' + st.account.handle : '(imported key)')}</strong>
-Account Address: ${esc(st.account.address)}
-Account Balance: <strong>${esc(fmtUnit(holder.posterRaw))}</strong> (pays tx fees and tips)
-${holder.verified ? `Original Funder Wallet: ${esc(holder.mainAddr)}\nTotal Holder Weight: <strong>${esc(fmtUnit(holder.totalRaw))} ✓</strong>` : 'Original Funder Wallet: none detected'}</div>
-          <div class="copy-row">
-            <span class="copy-val">${esc(st.account.address)}</span>
-            <button type="button" id="ac-copy-addr" class="btn btn-sm">Copy Address (Top Up)</button>
+Forum Wallet Balance: <strong>${esc(fmtUnit(holder.posterRaw))}</strong> (for fees and tipping)
+Total Holder Weight: <strong>${esc(fmtUnit(holder.totalRaw))}${holder.verified ? ' ✓' : ''}</strong></div>
+          <div class="form-grid">
+            <strong>Add OCT (Top Up &amp; Auto-Link Funder Wallet)</strong>
+            <div class="muted">Send OCT from any of your Octra wallets to your forum address below. Any wallet sending &ge; 0.1 OCT is automatically linked to your holder weight.</div>
+            <div class="copy-row">
+              <span class="copy-val">${esc(st.account.address)}</span>
+              <button type="button" id="ac-copy-addr" class="btn btn-sm">Copy</button>
+            </div>
+            <div class="form-row">
+              <button type="button" id="ac-check-topup" class="btn btn-primary btn-sm">Refresh Balance &amp; Linked Wallets</button>
+            </div>
+            <div>
+              <div class="field-label">Linked Funder Wallets (${holder.funders.length})</div>
+              <div class="code-box funder-list">${funderHtml}</div>
+            </div>
           </div>
           <div class="form-grid">
             <strong>Withdraw OCT</strong>
             <div class="form-row">
               <input id="wd-to" class="input flex-1" type="text" placeholder="Recipient address (oct...)" value="${esc(holder.mainAddr || '')}">
               <input id="wd-amt" class="input input-inline" type="text" placeholder="OCT (e.g. 0.5)">
-              <button type="button" id="wd-go" class="btn btn-primary">Send</button>
+              <button type="button" id="wd-go" class="btn">Send</button>
             </div>
           </div>
           ${st.account.handle ? `
@@ -1640,7 +1728,17 @@ ${holder.verified ? `Original Funder Wallet: ${esc(holder.mainAddr)}\nTotal Hold
         };
         $('ac-copy-addr').onclick = async () => {
           try { await navigator.clipboard.writeText(st.account.address); } catch (_) {}
-          setMsg('Copied account address. Send OCT here anytime to top up.', 'status-ok');
+          setMsg('Copied account address. Send OCT from any wallet to top up and auto-link its holder weight.', 'status-ok');
+        };
+        $('ac-check-topup').onclick = async () => {
+          $('ac-check-topup').disabled = true;
+          setMsg('Checking on-chain balance and incoming funder transfers...', 'status-wait');
+          st.balCache.clear();
+          st.funderCache.clear();
+          st.acctCache.clear();
+          await refreshAccountContext();
+          await draw();
+          render();
         };
         $('wd-go').onclick = async () => {
           const to = $('wd-to').value.trim();
@@ -1963,6 +2061,7 @@ ${holder.verified ? `Original Funder Wallet: ${esc(holder.mainAddr)}\nTotal Hold
       const mThr = route.p.match(/^\/t\/(\d+)$/);
       const mUsr = route.p.match(/^\/u\/(oct[1-9A-HJ-NP-Za-km-z]{44})$/);
       if (route.p === '/shards') renderShards();
+      else if (route.p === '/docs') renderDocs();
       else if (route.p === '/launch') renderLaunch();
       else if (route.p === '/mod') await renderMod(route);
       else if (route.p === '/search') await renderSearch(route, route.sp.get('q') || '');
