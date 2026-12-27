@@ -329,16 +329,86 @@
     return `${path}${qs(extra)}`;
   }
 
+  const WASM_ERR = {
+    100: 'Forum is not initialized.',
+    101: 'This shard is archived and read-only.',
+    103: 'Your account is banned from posting on this forum.',
+    104: 'This private forum requires member allowlist approval.',
+    118: 'Invalid username (3-32 letters, numbers, _ or -).',
+    119: 'Username is already taken.',
+    130: 'Selected board does not exist.',
+    142: 'This topic is locked or hidden.',
+    165: 'You cannot vote on your own post.',
+    173: 'You cannot tip your own post.',
+    190: 'Admin or moderator permissions are required.',
+    193: 'Maximum of 16 pinned topics reached.',
+    201: 'Cannot modify the forum owner role.',
+    212: 'Only the forum owner can ban an admin.',
+    250: 'Forum is currently in emergency read-only mode.',
+    251: 'New account registrations are temporarily paused by an admin.',
+    252: 'New-account cooldown is active. Wait for the registration cooldown epochs to pass.',
+    253: 'Post cooldown is active. Wait before submitting another post.',
+    254: 'Insufficient reputation to create a new topic.',
+    255: 'Insufficient reputation to upload or attach images.',
+    256: 'Image uploads are currently disabled by an admin.',
+    257: 'Insufficient reputation to vote on posts.',
+    258: 'Image exceeds the admin maximum size limit.'
+  };
+
   function formatRpcError(e, fallback = 'request failed') {
     if (!e) return fallback;
-    if (typeof e === 'string') return e;
-    if (typeof e === 'object') {
-      if (typeof e.reason === 'string' && e.reason) return e.reason;
-      if (typeof e.message === 'string' && e.message) return e.message;
-      if (e.error) return formatRpcError(e.error, fallback);
-      try { return JSON.stringify(e); } catch (_) {}
-    }
-    return String(e);
+    let msg = '';
+    if (typeof e === 'string') msg = e;
+    else if (typeof e === 'object') {
+      if (typeof e.reason === 'string' && e.reason) msg = e.reason;
+      else if (typeof e.message === 'string' && e.message) msg = e.message;
+      else if (e.error) msg = formatRpcError(e.error, fallback);
+      else { try { msg = JSON.stringify(e); } catch (_) { msg = String(e); } }
+    } else msg = String(e);
+    const m = msg.match(/wasm export returned (\d+)/);
+    if (m && WASM_ERR[Number(m[1])]) return WASM_ERR[Number(m[1])];
+    return msg || fallback;
+  }
+
+  let cadenceCache = { ts: 0, sec: null, sample: 0, head: 0 };
+
+  async function fetchEpochCadence(force = false) {
+    const now = Date.now();
+    if (!force && cadenceCache.sec && now - cadenceCache.ts < 60000) return cadenceCache;
+    try {
+      const ns = await rpcCall('node_status', []);
+      const head = Number(ns?.head_epoch || ns?.epoch || ns?.current_epoch || 0);
+      if (!head) return cadenceCache;
+      const ids = Array.from({ length: 16 }, (_, i) => head - i).filter((x) => x > 0);
+      const sums = await rpcCall('epoch_summaries', [ids]);
+      const arr = Array.isArray(sums) ? sums : [];
+      const gaps = [];
+      for (let i = 0; i + 1 < arr.length; i++) {
+        const a = Number(arr[i]?.finalized_at);
+        const b = Number(arr[i + 1]?.finalized_at);
+        if (Number.isFinite(a) && Number.isFinite(b) && a > b && a - b < 3600) gaps.push(a - b);
+      }
+      gaps.sort((x, y) => x - y);
+      const sec = gaps.length ? gaps[Math.floor(gaps.length / 2)] : null;
+      if (sec) cadenceCache = { ts: now, sec, sample: gaps.length, head };
+    } catch (_) {}
+    return cadenceCache;
+  }
+
+  function fmtDuration(totalSec) {
+    if (!Number.isFinite(totalSec) || totalSec <= 0) return '0s';
+    const s = Math.round(totalSec);
+    if (s < 60) return `${s}s`;
+    const d = Math.floor(s / 86400);
+    const h = Math.floor((s % 86400) / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const r = s % 60;
+    const parts = [];
+    if (d) parts.push(`${d}d`);
+    if (h) parts.push(`${h}h`);
+    if (m) parts.push(`${m}m`);
+    if (!d && !h && r) parts.push(`${r}s`);
+    return parts.join(' ');
   }
 
   async function rpcCall(method, params = []) {
@@ -704,7 +774,7 @@
       b64 = bytesToB64(merged);
     }
     flashBanner('tx-banner', `Uploading image on-chain (${Math.round(item.bytes.length / 1024)} KB)...`);
-    const txHash = await submitSignedTx(st.account, circle, '0', 15000, 'circle_call', 'put_media', JSON.stringify([ct, b64]));
+    const txHash = await submitSignedTx(st.account, circle, '0', 10000, 'circle_call', 'put_media', JSON.stringify([ct, b64]));
     flashBanner('tx-banner', `Confirming on-chain image (${txHash.slice(0, 12)}...)...`);
     await waitTxConfirmed(txHash, 'circle_call');
     const rcpt = await rpcCall('contract_receipt', [txHash]).catch(() => null);
@@ -914,12 +984,16 @@
     $('site-subtitle').textContent = m.description || st.cfg.subtitle || '';
 
     const nav = $('forum-nav');
+    const isAdmin = st.userRole >= 2 || (effectiveAddr() && effectiveAddr() === m.owner);
     let navHtml = '<div class="nav-links">';
-    navHtml += `<a href="${esc(routeHref(`${route.prefix}/`))}" class="${route.p === '/' ? 'active' : ''}">Board Index</a>`;
-    navHtml += `<a href="${esc(routeHref(`${route.prefix}/recent`))}" class="${route.p === '/recent' ? 'active' : ''}">Recent Topics</a>`;
-    navHtml += `<a href="${esc(routeHref('/shards'))}" class="${route.p === '/shards' ? 'active' : ''}">Shards</a>`;
+    navHtml += `<a href="${esc(routeHref(`${route.prefix}/`))}" class="${route.p === '/' || route.p.startsWith('/c/') ? 'active' : ''}">Board Index</a>`;
+    navHtml += `<a href="${esc(routeHref(`${route.prefix}/users`))}" class="${route.p === '/users' ? 'active' : ''}">Users</a>`;
     navHtml += `<a href="${esc(routeHref(`${route.prefix}/mod`))}" class="${route.p === '/mod' ? 'active' : ''}">Moderation</a>`;
-    navHtml += `<a href="${esc(routeHref('/docs'))}" class="${route.p === '/docs' ? 'active' : ''}">Docs</a>`;
+    navHtml += `<a href="${esc(routeHref('/shards'))}" class="${route.p === '/shards' ? 'active' : ''}">Shards</a>`;
+    navHtml += `<a href="${esc(routeHref('/faq'))}" class="${route.p === '/faq' ? 'active' : ''}">FAQ</a>`;
+    if (isAdmin || route.p === '/admin') {
+      navHtml += `<a href="${esc(routeHref(`${route.prefix}/admin`))}" class="${route.p === '/admin' ? 'active' : ''}">Admin</a>`;
+    }
     navHtml += '</div>';
     if (st.shards.length > 1) {
       navHtml += '<select id="shard-picker" class="shard-select" aria-label="Select shard">';
@@ -970,8 +1044,8 @@
       <div class="footer-disc">Reading <span class="mono">${esc(route.active.circle)}</span> directly via Octra JSON-RPC | ${esc(disc)}</div>`;
   }
 
-  async function renderThreadRows(threads, cats, prefix) {
-    if (!threads.length) return '<tr><td colspan="5" class="muted">No threads found.</td></tr>';
+  async function renderThreadRows(threads, cats, prefix, showModPin = false) {
+    if (!threads.length) return '<tr><td colspan="5" class="muted">No topics found.</td></tr>';
     const rows = [];
     for (const t of threads) {
       const decTitle = t.hidden ? '[hidden]' : await e2eDecrypt(t.title);
@@ -983,11 +1057,12 @@
         t.tips > 0 ? `<span class="badge tip">${esc(fmtUnit(t.tips, true))}</span>` : ''
       ].join('');
       const author = t.author_name ? esc(t.author_name) : `<span class="mono">${esc(shortAddr(t.author))}</span>`;
+      const pinBtn = showModPin ? ` <button type="button" class="btn btn-sm" data-quick-pin="${t.tid}" data-pinned="${t.pinned ? '1' : '0'}">${t.pinned ? 'Unpin' : 'Pin'}</button>` : '';
       rows.push(`<tr>
         <td class="num muted">#${t.tid}</td>
         <td>
-          <div class="topic-title"><a href="${esc(routeHref(`${prefix}/t/${t.tid}`))}">${esc(decTitle)}</a>${badges}</div>
-          <div class="topic-sub">${esc(cats[t.cat] || 'General')} | by <a href="${esc(routeHref(`/u/${t.author}`))}">${author}</a> <span class="badge bal hidden" data-bal="${esc(t.author)}"></span></div>
+          <div class="topic-title"><a href="${esc(routeHref(`${prefix}/t/${t.tid}`))}">${esc(decTitle)}</a>${badges}${pinBtn}</div>
+          <div class="topic-sub"><a href="${esc(routeHref(`${prefix}/c/${t.cat}`))}">${esc(cats[t.cat] || 'General')}</a> | by <a href="${esc(routeHref(`/u/${t.author}`))}">${author}</a> <span class="badge bal hidden" data-bal="${esc(t.author)}"></span></div>
         </td>
         <td class="num">${t.replies}</td>
         <td class="num">${t.score}</td>
@@ -997,70 +1072,14 @@
     return rows.join('');
   }
 
-  async function renderBoardIndex(route) {
-    const app = $('app');
-    const cats = route.active.meta.categories || ['General'];
-    const eff = effectiveAddr();
-    const canPost = !route.active.meta.archived;
-    const previews = await Promise.all(cats.map((_, i) =>
-      view(route.active.circle, 'get_threads', [i, 1, 1]).catch(() => ({ total: 0, threads: [] }))
-    ));
-    const rows = [];
-    for (let i = 0; i < cats.length; i++) {
-      const p = previews[i] || { total: 0, threads: [] };
-      const latest = p.threads?.[0] || null;
-      let lastHtml = '<span class="muted">No topics yet</span>';
-      if (latest) {
-        const decTitle = latest.hidden ? '[hidden]' : await e2eDecrypt(latest.title);
-        const author = latest.author_name ? esc(latest.author_name) : `<span class="mono">${esc(shortAddr(latest.author))}</span>`;
-        lastHtml = `<div class="topic-title"><a href="${esc(routeHref(`${route.prefix}/t/${latest.tid}`))}">${esc(decTitle)}</a></div>
-          <div class="topic-sub">by <a href="${esc(routeHref(`/u/${latest.author}`))}">${author}</a> <span class="badge bal hidden" data-bal="${esc(latest.author)}"></span> | epoch ${latest.created}</div>`;
-      }
-      rows.push(`<tr>
-        <td>
-          <div class="board-name"><a href="${esc(routeHref(`${route.prefix}/c/${i}`))}">${esc(cats[i])}</a></div>
-          <div class="board-desc">Browse and discuss topics in ${esc(cats[i])}.</div>
-        </td>
-        <td class="num">${p.total || 0}</td>
-        <td>${lastHtml}</td>
-      </tr>`);
-    }
-
-    const catOpts = cats.map((c, i) => `<option value="${i}">${esc(c)}</option>`).join('');
-    app.innerHTML = `
-      <div class="cat-bar">
-        <span>Boards</span>
-        <div class="cat-bar-right">
-          ${eff ? `<a class="btn btn-sm" href="${esc(routeHref(`/u/${eff}`))}">My Profile</a>` : ''}
-          ${canPost ? `<button type="button" id="toggle-compose" class="btn btn-accent btn-sm">+ New Topic</button>` : ''}
-        </div>
-      </div>
-      <div id="compose-panel" class="box form-grid" hidden>
-        <div class="form-row">
-          <select id="nt-cat" class="input input-inline">${catOpts}</select>
-          <input id="nt-title" class="input flex-1" type="text" maxlength="140" placeholder="Topic title">
-        </div>
-        <textarea id="nt-body" class="input" rows="5" maxlength="4096" placeholder="Write your post (plain text or markdown, paste an image directly)..."></textarea>
-        <div class="attach-bar">
-          <input id="nt-file" type="file" accept="image/*" hidden>
-          <button type="button" id="nt-attach" class="btn btn-sm">Attach Image</button>
-          <button type="button" id="nt-attach-clr" class="btn btn-sm btn-danger" hidden>Remove</button>
-          <span id="nt-attach-info" class="muted">Attach or paste image (metadata stripped, stored on-chain)</span>
-        </div>
-        <img id="nt-attach-img" class="attach-preview" alt="attachment preview" hidden>
-        <div class="form-row">
-          <button type="button" id="nt-submit" class="btn btn-primary">Publish Topic</button>
-          <button type="button" id="nt-cancel" class="btn">Cancel</button>
-          <span class="muted">${eff ? `Posting as ${st.account.handle ? '@' + st.account.handle : shortAddr(eff)}` : 'Sign in or register to publish'}</span>
-        </div>
-      </div>
-      <table class="board">
-        <thead><tr><th>Board</th><th class="num">Topics</th><th>Latest Topic</th></tr></thead>
-        <tbody>${rows.join('')}</tbody>
-      </table>`;
-
-    wireFeedComposer(route);
-    await hydrateBalances(app);
+  function renderBoardFilterBar(cats, activeCat, prefix) {
+    let html = `<div class="filter-bar"><span class="muted">Board:</span>`;
+    html += `<a class="filter-pill${activeCat < 0 ? ' active' : ''}" href="${esc(routeHref(`${prefix}/`))}">All Topics</a>`;
+    cats.forEach((c, i) => {
+      html += `<a class="filter-pill${activeCat === i ? ' active' : ''}" href="${esc(routeHref(`${prefix}/c/${i}`))}">${esc(c)}</a>`;
+    });
+    html += '</div>';
+    return html;
   }
 
   function wireFeedComposer(route) {
@@ -1099,22 +1118,80 @@
         }
       };
     }
+    const app = $('app');
+    app.onclick = async (e) => {
+      const b = e.target.closest('[data-quick-pin]');
+      if (!b) return;
+      const tid = Number(b.getAttribute('data-quick-pin'));
+      const act = b.getAttribute('data-pinned') === '1' ? 'unpin' : 'pin';
+      try {
+        b.disabled = true;
+        await executeCircleCall('mod_action', [act, tid, 0, '']);
+      } catch (err) {
+        b.disabled = false;
+        flashBanner('tx-banner', err.message || String(err), 'err');
+      }
+    };
   }
 
   async function renderFeed(route, cat = -1) {
     const app = $('app');
+    const m = route.active.meta;
+    const cats = m.categories || ['General'];
     const data = await view(route.active.circle, 'get_threads', [cat, route.page, 20]);
-    const cats = route.active.meta.categories || [];
-    const heading = cat < 0 ? 'Recent Topics' : (cats[cat] || `Board #${cat}`);
+    const heading = cat < 0 ? 'All Topics' : (cats[cat] || `Board #${cat}`);
     const totalPages = Math.max(1, Math.ceil((data.total || 0) / 20));
-    const base = cat < 0 ? `${route.prefix}/recent` : `${route.prefix}/c/${cat}`;
+    const base = cat < 0 ? `${route.prefix}/` : `${route.prefix}/c/${cat}`;
     const eff = effectiveAddr();
-    const canPost = !route.active.meta.archived;
-    const rowsHtml = await renderThreadRows(data.threads, cats, route.prefix);
+    const isMod = st.userRole >= 1 || (eff && eff === m.owner);
+    const canPost = !m.archived && (!m.read_only || st.userRole >= 2);
+    const mediaAllowed = m.media_enabled !== false || isMod;
+    const rowsHtml = await renderThreadRows(data.threads, cats, route.prefix, isMod && !m.archived);
     const catOpts = cats.map((c, i) => `<option value="${i}"${cat === i ? ' selected' : ''}>${esc(c)}</option>`).join('');
 
+    let boardsBlock = '';
+    if (cat < 0 && route.page === 1) {
+      const previews = await Promise.all(cats.map((_, i) =>
+        view(route.active.circle, 'get_threads', [i, 1, 1]).catch(() => ({ total: 0, threads: [] }))
+      ));
+      const bRows = [];
+      for (let i = 0; i < cats.length; i++) {
+        const p = previews[i] || { total: 0, threads: [] };
+        const latest = p.threads?.[0] || null;
+        let lastHtml = '<span class="muted">No topics yet</span>';
+        if (latest) {
+          const decTitle = latest.hidden ? '[hidden]' : await e2eDecrypt(latest.title);
+          const author = latest.author_name ? esc(latest.author_name) : `<span class="mono">${esc(shortAddr(latest.author))}</span>`;
+          lastHtml = `<a href="${esc(routeHref(`${route.prefix}/t/${latest.tid}`))}">${esc(decTitle)}</a> <span class="muted">by ${author} | epoch ${latest.created}</span>`;
+        }
+        bRows.push(`<tr>
+          <td class="board-name"><a href="${esc(routeHref(`${route.prefix}/c/${i}`))}">${esc(cats[i])}</a></td>
+          <td class="num">${p.total || 0}</td>
+          <td>${lastHtml}</td>
+        </tr>`);
+      }
+      boardsBlock = `
+        <div class="cat-bar">
+          <span>Boards</span>
+          <div class="cat-bar-right">
+            ${st.userRole >= 2 || (eff && eff === m.owner) ? `<a class="btn btn-sm" href="${esc(routeHref(`${route.prefix}/admin`))}">Manage Boards</a>` : ''}
+          </div>
+        </div>
+        <table class="board">
+          <thead><tr><th>Board</th><th class="num">Topics</th><th>Latest Activity</th></tr></thead>
+          <tbody>${bRows.join('')}</tbody>
+        </table>`;
+    }
+
+    const crumbs = cat >= 0
+      ? `<div class="crumbs"><a href="${esc(routeHref(`${route.prefix}/`))}">Board Index</a> <span>&rsaquo;</span> <span>${esc(heading)}</span></div>`
+      : '';
+    const noticeRo = m.read_only ? '<div class="banner">This forum is currently in read-only mode (admin lock active).</div>' : '';
+
     app.innerHTML = `
-      <div class="crumbs"><a href="${esc(routeHref(`${route.prefix}/`))}">Board Index</a> <span>&rsaquo;</span> <span>${esc(heading)}</span></div>
+      ${noticeRo}
+      ${crumbs}
+      ${boardsBlock}
       <div class="cat-bar">
         <span>${esc(heading)} (${data.total})</span>
         <div class="cat-bar-right">
@@ -1122,19 +1199,21 @@
           ${canPost ? `<button type="button" id="toggle-compose" class="btn btn-accent btn-sm">+ New Topic</button>` : ''}
         </div>
       </div>
+      ${renderBoardFilterBar(cats, cat, route.prefix)}
       <div id="compose-panel" class="box form-grid" hidden>
         <div class="form-row">
           <select id="nt-cat" class="input input-inline">${catOpts}</select>
           <input id="nt-title" class="input flex-1" type="text" maxlength="140" placeholder="Topic title">
         </div>
-        <textarea id="nt-body" class="input" rows="5" maxlength="4096" placeholder="Write your post (plain text or markdown, paste an image directly)..."></textarea>
+        <textarea id="nt-body" class="input" rows="5" maxlength="4096" placeholder="Write your post (plain text or markdown${mediaAllowed ? ', paste an image directly' : ''})..."></textarea>
+        ${mediaAllowed ? `
         <div class="attach-bar">
           <input id="nt-file" type="file" accept="image/*" hidden>
           <button type="button" id="nt-attach" class="btn btn-sm">Attach Image</button>
           <button type="button" id="nt-attach-clr" class="btn btn-sm btn-danger" hidden>Remove</button>
           <span id="nt-attach-info" class="muted">Attach or paste image (metadata stripped, stored on-chain)</span>
         </div>
-        <img id="nt-attach-img" class="attach-preview" alt="attachment preview" hidden>
+        <img id="nt-attach-img" class="attach-preview" alt="attachment preview" hidden>` : '<div class="muted">Image uploads are currently disabled by forum settings.</div>'}
         <div class="form-row">
           <button type="button" id="nt-submit" class="btn btn-primary">Publish Topic</button>
           <button type="button" id="nt-cancel" class="btn">Cancel</button>
@@ -1326,7 +1405,7 @@
             return flashBanner('tx-banner', 'Enter a valid OCT tip amount.', 'err');
           }
           const bal = await fetchBalance(st.account.address, true);
-          if (!bal || bal.raw < BigInt(micro) + 20000n) {
+          if (!bal || bal.raw < BigInt(micro) + 10000n) {
             const errTxt = `Insufficient forum account balance (${fmtUnit(bal?.raw || 0n)}). Open your Account menu to Add OCT.`;
             if (msgEl) msgEl.textContent = errTxt;
             return flashBanner('tx-banner', errTxt, 'err');
@@ -1338,7 +1417,7 @@
               Number(btn.getAttribute('data-tt')),
               Number(btn.getAttribute('data-tid')),
               Number(btn.getAttribute('data-seq'))
-            ], micro, '20000');
+            ], micro, '10000');
           } catch (err) {
             if (boxEl) boxEl.querySelectorAll('button').forEach((b) => { b.disabled = false; });
             if (msgEl) msgEl.textContent = err.message || String(err);
@@ -1365,7 +1444,7 @@
             Number(btn.getAttribute('data-tid')),
             Number(btn.getAttribute('data-seq')),
             title, body, media
-          ], '0', '15000');
+          ]);
         } else if (act === 'flag') {
           const reason = prompt('Reason for flagging this post:');
           if (!reason || !reason.trim()) return;
@@ -1407,7 +1486,7 @@
           const body = route.active.meta.privacy_mode === 1 ? await e2eEncrypt(rawBody) : rawBody;
           const parent = st.replyParent || 0;
           st.replyParent = 0;
-          await executeCircleCall('create_reply', [th.tid, parent, body, media], '0', '15000');
+          await executeCircleCall('create_reply', [th.tid, parent, body, media]);
         } catch (err) {
           flashBanner('tx-banner', err.message || String(err), 'err');
           rpSubmit.disabled = false;
@@ -1562,40 +1641,470 @@
     await hydrateBalances($('app'));
   }
 
+  async function renderUsers(route) {
+    const app = $('app');
+    const m = route.active.meta;
+    const eff = effectiveAddr();
+    const isAdmin = st.userRole >= 2 || (eff && eff === m.owner);
+    const isMod = st.userRole >= 1 || isAdmin;
+    const data = await view(route.active.circle, 'get_users', [route.page, 50]);
+    const totalPages = Math.max(1, Math.ceil((data.total || 0) / 50));
+    const users = data.users || [];
+
+    const drawTable = (q, roleF) => {
+      const ql = (q || '').trim().toLowerCase();
+      const filtered = users.filter((u) => {
+        if (roleF === 'admin' && u.role < 2 && u.addr !== m.owner) return false;
+        if (roleF === 'mod' && u.role !== 1) return false;
+        if (roleF === 'banned' && !u.banned) return false;
+        if (!ql) return true;
+        return `${u.handle || ''} ${u.name || ''} ${u.addr}`.toLowerCase().includes(ql);
+      });
+      const tbody = $('users-tbody');
+      if (!tbody) return;
+      if (!filtered.length) {
+        tbody.innerHTML = `<tr><td colspan="${isMod ? 7 : 6}" class="muted">No matching users.</td></tr>`;
+        return;
+      }
+      tbody.innerHTML = filtered.map((u) => {
+        const isOwner = u.addr === m.owner;
+        const roleLabel = isOwner ? 'Owner' : (ROLE[u.role] || 'Member');
+        const roleCls = isOwner || u.role >= 2 ? 'ok' : (u.role === 1 ? 'img' : '');
+        const label = u.handle ? `@${u.handle}` : (u.name || shortAddr(u.addr));
+        const sub = u.name && u.handle && u.name.toLowerCase() !== u.handle.toLowerCase() ? `${u.name} | ` : '';
+        const canBan = isMod && !isOwner && (u.role < 2 || eff === m.owner);
+        const canRole = isAdmin && !isOwner;
+        let actHtml = '';
+        if (isMod) {
+          actHtml = `<div class="form-row">`;
+          if (canRole) {
+            actHtml += `<select class="input inline-select" data-role-sel="${esc(u.addr)}">
+              <option value="0"${u.role === 0 ? ' selected' : ''}>Member</option>
+              <option value="1"${u.role === 1 ? ' selected' : ''}>Moderator</option>
+              <option value="2"${u.role === 2 ? ' selected' : ''}>Admin</option>
+            </select><button type="button" class="btn btn-sm" data-role-save="${esc(u.addr)}">Set Role</button>`;
+          }
+          if (canBan) {
+            actHtml += `<button type="button" class="btn btn-sm${u.banned ? '' : ' btn-danger'}" data-ban-addr="${esc(u.addr)}" data-ban-val="${u.banned ? '0' : '1'}">${u.banned ? 'Unban' : 'Ban'}</button>`;
+          }
+          if (!canRole && !canBan) actHtml += '<span class="muted">—</span>';
+          actHtml += '</div>';
+        }
+        return `<tr>
+          <td>
+            <div class="topic-title"><a href="${esc(routeHref(`/u/${u.addr}`))}">${esc(label)}</a></div>
+            <div class="topic-sub">${esc(sub)}<span class="mono">${esc(shortAddr(u.addr))}</span></div>
+          </td>
+          <td><span class="badge ${roleCls}">${esc(roleLabel)}</span>${u.banned ? '<span class="badge err">BANNED</span>' : ''}</td>
+          <td><span class="badge bal hidden" data-bal="${esc(u.addr)}"></span></td>
+          <td class="num">${u.rep}</td>
+          <td class="num">${u.posts}</td>
+          <td class="num muted">${u.joined}</td>
+          ${isMod ? `<td>${actHtml}</td>` : ''}
+        </tr>`;
+      }).join('');
+      hydrateBalances(tbody);
+    };
+
+    app.innerHTML = `
+      <div class="cat-bar"><span>Registered Users (Shard #${route.active.index})</span><span>${data.total || 0} total</span></div>
+      <div class="filter-bar">
+        <input id="usr-q" class="input input-inline flex-1" type="search" placeholder="Filter by username, display name, or address...">
+        <select id="usr-rf" class="input input-inline">
+          <option value="all">All roles</option>
+          <option value="admin">Admins &amp; Owner</option>
+          <option value="mod">Moderators</option>
+          <option value="banned">Banned</option>
+        </select>
+      </div>
+      <table class="board">
+        <thead><tr><th>User</th><th>Role</th><th>Holder Weight</th><th class="num">Rep</th><th class="num">Posts</th><th class="num">Joined</th>${isMod ? '<th>Actions</th>' : ''}</tr></thead>
+        <tbody id="users-tbody"></tbody>
+      </table>
+      ${totalPages > 1 ? `<div class="pager"><span>Page ${route.page} of ${totalPages}</span><div>
+        ${route.page > 1 ? `<a class="btn" href="${esc(routeHref(`${route.prefix}/users`, { page: route.page - 1 }))}">Prev</a>` : ''}
+        ${route.page < totalPages ? `<a class="btn" href="${esc(routeHref(`${route.prefix}/users`, { page: route.page + 1 }))}">Next</a>` : ''}
+      </div></div>` : ''}`;
+
+    drawTable('', 'all');
+    $('usr-q').oninput = () => drawTable($('usr-q').value, $('usr-rf').value);
+    $('usr-rf').onchange = () => drawTable($('usr-q').value, $('usr-rf').value);
+
+    app.onclick = async (e) => {
+      const rBtn = e.target.closest('[data-role-save]');
+      if (rBtn) {
+        const addr = rBtn.getAttribute('data-role-save');
+        const sel = app.querySelector(`[data-role-sel="${addr}"]`);
+        if (!sel) return;
+        try {
+          rBtn.disabled = true;
+          await executeCircleCall('set_role', [addr, Number(sel.value)]);
+        } catch (err) {
+          rBtn.disabled = false;
+          flashBanner('tx-banner', err.message || String(err), 'err');
+        }
+        return;
+      }
+      const bBtn = e.target.closest('[data-ban-addr]');
+      if (bBtn) {
+        const addr = bBtn.getAttribute('data-ban-addr');
+        const banVal = Number(bBtn.getAttribute('data-ban-val'));
+        const note = prompt(banVal ? 'Optional reason for banning this user:' : 'Optional reason for unbanning this user:');
+        if (note === null) return;
+        try {
+          bBtn.disabled = true;
+          await executeCircleCall('set_ban', [addr, banVal, note.trim()]);
+        } catch (err) {
+          bBtn.disabled = false;
+          flashBanner('tx-banner', err.message || String(err), 'err');
+        }
+      }
+    };
+  }
+
+  async function renderAdmin(route) {
+    const app = $('app');
+    const m = route.active.meta;
+    const eff = effectiveAddr();
+    const isAdmin = st.userRole >= 2 || (eff && eff === m.owner);
+    const [cad, recent] = await Promise.all([
+      fetchEpochCadence(),
+      view(route.active.circle, 'get_threads', [-1, 1, 25]).catch(() => ({ threads: [] }))
+    ]);
+    const secPerEp = cad.sec || 10;
+    const cats = [...(m.categories || ['General'])];
+    const threads = recent.threads || [];
+    const pinned = threads.filter((t) => t.pinned);
+    const unpinned = threads.filter((t) => !t.pinned);
+    const dis = isAdmin ? '' : ' disabled';
+
+    const cadText = cad.sec
+      ? `Recent cadence: <strong>${cad.sec.toFixed(1)} s / epoch</strong> (median of last ${cad.sample} finalized epochs around #${cad.head})`
+      : 'Recent cadence unavailable from RPC (using 10.0 s / epoch estimate)';
+
+    const boardRowsHtml = cats.map((c, i) => `
+      <div class="board-edit-row">
+        <span class="board-idx">#${i}</span>
+        <input class="input flex-1" type="text" maxlength="32" data-board-in="${i}" value="${esc(c)}"${dis}>
+      </div>`).join('');
+
+    const pinRowsHtml = pinned.length
+      ? pinned.map((t) => `<tr>
+          <td class="num">#${t.tid}</td>
+          <td><a href="${esc(routeHref(`${route.prefix}/t/${t.tid}`))}">${esc(t.title)}</a></td>
+          <td>${esc(cats[t.cat] || 'General')}</td>
+          <td>${isAdmin ? `<button type="button" class="btn btn-sm" data-adm-pin="${t.tid}" data-act="unpin">Unpin</button>` : ''}</td>
+        </tr>`).join('')
+      : '<tr><td colspan="4" class="muted">No pinned topics.</td></tr>';
+
+    const pinOpts = unpinned.map((t) => `<option value="${t.tid}">#${t.tid} — ${esc(t.title.slice(0, 72))}</option>`).join('');
+
+    app.innerHTML = `
+      ${!isAdmin ? '<div class="banner">Read-only view: sign in with an Admin or Owner account to change on-chain settings.</div>' : ''}
+      <div class="cat-bar"><span>Admin Settings &amp; Anti-Spam Policy</span><span>Enforced On-Chain</span></div>
+      <div class="box form-grid">
+        <div class="cadence-box">
+          <div class="form-row">
+            <span id="cad-summary">${cadText}</span>
+            <button type="button" id="cad-refresh" class="btn btn-sm">Refresh Cadence</button>
+          </div>
+          <div class="form-row">
+            <label for="cad-mins">Epoch calculator:</label>
+            <input id="cad-mins" class="input input-inline" type="number" min="1" value="15">
+            <span>minutes &approx; <strong id="cad-eps">${Math.max(1, Math.round((15 * 60) / secPerEp))}</strong> epochs</span>
+            <button type="button" class="btn btn-sm" data-cad-preset="5">5m</button>
+            <button type="button" class="btn btn-sm" data-cad-preset="15">15m</button>
+            <button type="button" class="btn btn-sm" data-cad-preset="60">1h</button>
+            <button type="button" class="btn btn-sm" data-cad-preset="1440">24h</button>
+            ${isAdmin ? `<button type="button" id="cad-apply-reg" class="btn btn-sm">Use for Reg Cooldown</button>
+            <button type="button" id="cad-apply-post" class="btn btn-sm">Use for Post Cooldown</button>` : ''}
+          </div>
+        </div>
+
+        <div class="admin-grid">
+          <div class="setting-field">
+            <label class="field-label" for="pol-reg">New-Account Cooldown (epochs)</label>
+            <input id="pol-reg" class="input" type="number" min="0" max="1000000" value="${m.reg_cooldown || 0}"${dis}>
+            <span id="pol-reg-est" class="muted"></span>
+          </div>
+          <div class="setting-field">
+            <label class="field-label" for="pol-post">Cooldown Between Posts (epochs)</label>
+            <input id="pol-post" class="input" type="number" min="0" max="1000000" value="${m.post_cooldown || 0}"${dis}>
+            <span id="pol-post-est" class="muted"></span>
+          </div>
+          <div class="setting-field">
+            <label class="field-label" for="pol-rep-topic">Min Reputation to Create Topics</label>
+            <input id="pol-rep-topic" class="input" type="number" min="-1000" max="100000" value="${m.min_rep_topic || 0}"${dis}>
+            <span class="muted">Mods and Admins are exempt.</span>
+          </div>
+          <div class="setting-field">
+            <label class="field-label" for="pol-rep-media">Min Reputation to Post Images</label>
+            <input id="pol-rep-media" class="input" type="number" min="-1000" max="100000" value="${m.min_rep_media || 0}"${dis}>
+            <span class="muted">Applies to uploads and media attachments.</span>
+          </div>
+          <div class="setting-field">
+            <label class="field-label" for="pol-rep-vote">Min Reputation to Vote</label>
+            <input id="pol-rep-vote" class="input" type="number" min="-1000" max="100000" value="${m.min_rep_vote || 0}"${dis}>
+            <span class="muted">Protects against fresh-account vote brigading.</span>
+          </div>
+          <div class="setting-field">
+            <label class="field-label" for="pol-media-kb">Max On-Chain Image Payload (KB, 8-60)</label>
+            <input id="pol-media-kb" class="input" type="number" min="8" max="60" value="${m.max_media_kb || 60}"${dis}>
+            <span class="muted">Base64 ceiling per uploaded image.</span>
+          </div>
+        </div>
+
+        <div class="form-grid">
+          <label class="check-row"><input id="pol-media-on" type="checkbox"${m.media_enabled !== false ? ' checked' : ''}${dis}> Allow user image uploads</label>
+          <label class="check-row"><input id="pol-reg-paused" type="checkbox"${m.reg_paused ? ' checked' : ''}${dis}> Pause new account registrations (existing members stay active)</label>
+          <label class="check-row"><input id="pol-ro" type="checkbox"${m.read_only ? ' checked' : ''}${dis}> Emergency read-only mode (blocks all non-admin writes)</label>
+        </div>
+
+        ${isAdmin ? `<div class="form-row">
+          <button type="button" id="pol-save" class="btn btn-primary">Save On-Chain Policy</button>
+          <span class="muted">Enforced directly by the WASM Circle program for web, CLI, and RPC callers.</span>
+        </div>` : ''}
+      </div>
+
+      <div class="cat-bar"><span>Forum Identity &amp; Boards</span><span>${cats.length} / 16 boards</span></div>
+      <div class="box form-grid">
+        <div class="admin-grid">
+          <div class="setting-field">
+            <label class="field-label" for="cfg-title">Forum Title</label>
+            <input id="cfg-title" class="input" type="text" maxlength="80" value="${esc(m.title || '')}"${dis}>
+          </div>
+          <div class="setting-field">
+            <label class="field-label" for="cfg-desc">Subtitle / Description</label>
+            <input id="cfg-desc" class="input" type="text" maxlength="280" value="${esc(m.description || '')}"${dis}>
+          </div>
+        </div>
+        <div class="field-label">Boards (existing board indices stay stable so topic links never break)</div>
+        <div id="boards-edit-list" class="form-grid">${boardRowsHtml}</div>
+        ${isAdmin ? `
+        <div class="form-row">
+          <input id="new-board-name" class="input flex-1" type="text" maxlength="32" placeholder="New board name (e.g. Governance, Releases)...">
+          <button type="button" id="add-board-btn" class="btn">+ Add Board</button>
+        </div>
+        <div class="form-row">
+          <button type="button" id="cfg-save" class="btn btn-primary">Save Title &amp; Boards</button>
+        </div>` : ''}
+      </div>
+
+      <div class="cat-bar"><span>Pinned Topics</span><span>${pinned.length} / 16 pinned</span></div>
+      <table class="board">
+        <thead><tr><th class="num">ID</th><th>Topic</th><th>Board</th><th>Action</th></tr></thead>
+        <tbody>${pinRowsHtml}</tbody>
+      </table>
+      ${isAdmin && unpinned.length ? `
+      <div class="box form-row">
+        <select id="adm-pin-sel" class="input flex-1">${pinOpts}</select>
+        <button type="button" id="adm-pin-go" class="btn btn-primary">Pin Topic</button>
+      </div>` : ''}`;
+
+    let curSec = secPerEp;
+    const syncEst = () => {
+      const rVal = Math.max(0, Number($('pol-reg').value) || 0);
+      const pVal = Math.max(0, Number($('pol-post').value) || 0);
+      $('pol-reg-est').textContent = rVal > 0 ? `≈ ${fmtDuration(rVal * curSec)} at ${curSec.toFixed(1)}s/epoch` : 'No wait after registering';
+      $('pol-post-est').textContent = pVal > 0 ? `≈ ${fmtDuration(pVal * curSec)} at ${curSec.toFixed(1)}s/epoch` : 'No wait between posts';
+      const mins = Math.max(1, Number($('cad-mins').value) || 1);
+      $('cad-eps').textContent = String(Math.max(1, Math.round((mins * 60) / curSec)));
+    };
+    syncEst();
+    $('pol-reg').oninput = syncEst;
+    $('pol-post').oninput = syncEst;
+    $('cad-mins').oninput = syncEst;
+
+    $('cad-refresh').onclick = async () => {
+      $('cad-refresh').disabled = true;
+      const fresh = await fetchEpochCadence(true);
+      if (fresh.sec) {
+        curSec = fresh.sec;
+        $('cad-summary').innerHTML = `Recent cadence: <strong>${fresh.sec.toFixed(1)} s / epoch</strong> (median of last ${fresh.sample} finalized epochs around #${fresh.head})`;
+        syncEst();
+      }
+      $('cad-refresh').disabled = false;
+    };
+
+    app.onclick = async (e) => {
+      const pre = e.target.closest('[data-cad-preset]');
+      if (pre) { $('cad-mins').value = pre.getAttribute('data-cad-preset'); syncEst(); return; }
+      const pBtn = e.target.closest('[data-adm-pin]');
+      if (pBtn) {
+        try {
+          pBtn.disabled = true;
+          await executeCircleCall('mod_action', [pBtn.getAttribute('data-act'), Number(pBtn.getAttribute('data-adm-pin')), 0, '']);
+        } catch (err) { pBtn.disabled = false; flashBanner('tx-banner', err.message || String(err), 'err'); }
+      }
+    };
+
+    const appReg = $('cad-apply-reg');
+    if (appReg) appReg.onclick = () => { $('pol-reg').value = $('cad-eps').textContent; syncEst(); };
+    const appPost = $('cad-apply-post');
+    if (appPost) appPost.onclick = () => { $('pol-post').value = $('cad-eps').textContent; syncEst(); };
+
+    const polSave = $('pol-save');
+    if (polSave) {
+      polSave.onclick = async () => {
+        const flags = ($('pol-media-on').checked ? 0 : 1) | ($('pol-reg-paused').checked ? 2 : 0) | ($('pol-ro').checked ? 4 : 0);
+        try {
+          polSave.disabled = true;
+          await executeCircleCall('set_policy', [
+            Math.max(0, Number($('pol-reg').value) || 0),
+            Math.max(0, Number($('pol-post').value) || 0),
+            Number($('pol-rep-topic').value) || 0,
+            Number($('pol-rep-media').value) || 0,
+            Number($('pol-rep-vote').value) || 0,
+            flags,
+            Math.min(60, Math.max(8, Number($('pol-media-kb').value) || 60))
+          ]);
+        } catch (err) {
+          polSave.disabled = false;
+          flashBanner('tx-banner', err.message || String(err), 'err');
+        }
+      };
+    }
+
+    const addB = $('add-board-btn');
+    if (addB) {
+      addB.onclick = () => {
+        const name = $('new-board-name').value.trim();
+        if (!name) return;
+        const list = $('boards-edit-list');
+        const idx = list.querySelectorAll('[data-board-in]').length;
+        if (idx >= 16) return flashBanner('tx-banner', 'Maximum of 16 boards supported per shard.', 'err');
+        const row = document.createElement('div');
+        row.className = 'board-edit-row';
+        row.innerHTML = `<span class="board-idx">#${idx}</span><input class="input flex-1" type="text" maxlength="32" data-board-in="${idx}" value="${esc(name)}">`;
+        list.appendChild(row);
+        $('new-board-name').value = '';
+      };
+    }
+
+    const cfgSave = $('cfg-save');
+    if (cfgSave) {
+      cfgSave.onclick = async () => {
+        const title = $('cfg-title').value.trim();
+        const desc = $('cfg-desc').value.trim();
+        const names = Array.from($('boards-edit-list').querySelectorAll('[data-board-in]'))
+          .map((el) => el.value.trim()).filter(Boolean);
+        if (!title || !names.length) return flashBanner('tx-banner', 'Title and at least one board are required.', 'err');
+        try {
+          cfgSave.disabled = true;
+          await executeCircleCall('set_config', [title, desc, names.join('\n')]);
+        } catch (err) {
+          cfgSave.disabled = false;
+          flashBanner('tx-banner', err.message || String(err), 'err');
+        }
+      };
+    }
+
+    const pinGo = $('adm-pin-go');
+    if (pinGo) {
+      pinGo.onclick = async () => {
+        const tid = Number($('adm-pin-sel').value);
+        if (!tid) return;
+        try {
+          pinGo.disabled = true;
+          await executeCircleCall('mod_action', ['pin', tid, 0, '']);
+        } catch (err) {
+          pinGo.disabled = false;
+          flashBanner('tx-banner', err.message || String(err), 'err');
+        }
+      };
+    }
+  }
+
+  async function renderFaq(route) {
+    const m = route.active.meta;
+    const title = m.title || st.cfg.title || 'This Forum';
+    const cad = await fetchEpochCadence();
+    const sec = cad.sec || 10;
+    const fmtCd = (ep) => ep > 0 ? `${ep} epochs (≈ ${fmtDuration(ep * sec)})` : 'None';
+    const items = Array.isArray(st.cfg.faq) && st.cfg.faq.length ? st.cfg.faq : [
+      {
+        q: `What is ${title}?`,
+        a: `${title} is a community discussion board running directly on the Octra network. Every topic, reply, vote, tip, uploaded image, moderation log entry, and encrypted account vault is stored on-chain inside a linked chain of Octra Circles with no central backend or database.`
+      },
+      {
+        q: 'How do I create an account, and why is 1 OCT required to register?',
+        a: 'Click "Sign In / Register", pick a username and password, and send 1 OCT from your regular Octra wallet to the generated forum address. Requiring 1 OCT deters automated spam while funding your own transaction fees and tips. Your balance remains 100% yours and can be withdrawn back to any wallet anytime.'
+      },
+      {
+        q: 'Can I sign in from another device or browser?',
+        a: 'Yes. Your account key is encrypted locally in your browser (PBKDF2-SHA256 + AES-256-GCM) and stored on-chain inside the forum Circle, so signing in with your username and password restores your account on any browser.'
+      },
+      {
+        q: 'What is the difference between Wallet Balance in the header and Holder Weight in posts?',
+        a: 'The top-right header displays your forum account spendable balance used for posting fees and tips. Holder Weight shown next to posts and in your Account panel sums your forum balance plus every confirmed wallet that has funded your forum address with at least 0.1 OCT (marked with ✓). You can top up from additional wallets inside Account → Add OCT to link them automatically.'
+      },
+      {
+        q: 'How do upvotes, reputation, and OCT tips work?',
+        a: 'Upvoting or downvoting another member updates the post score directly underneath the post and adjusts that author’s on-chain reputation. Tipping sends real OCT atomically to the post author through the Circle program (you cannot vote on or tip your own posts).'
+      },
+      {
+        q: 'How are images handled and what happens to my photo metadata?',
+        a: 'You can attach or paste images directly into topics and replies. Before uploading on-chain, your browser re-encodes the image via HTML5 Canvas, automatically stripping EXIF, GPS, camera, and timestamp metadata.'
+      },
+      {
+        q: 'How do roles, moderation, and sharding work?',
+        a: 'Forum owners and admins can configure on-chain posting limits, create boards, pin topics, promote moderators or admins, and ban abusive accounts. Every moderation action is recorded permanently in the public Moderation Log. As a shard fills up, a new linked shard is spawned automatically so older history stays readable in the Shards tab.'
+      }
+    ];
+
+    const faqHtml = items.map((it) => `
+      <div class="faq-item">
+        <div class="faq-q">${esc(it.q)}</div>
+        <p class="faq-a">${esc(it.a)}</p>
+      </div>`).join('');
+
+    $('app').innerHTML = `
+      <div class="cat-bar"><span>${esc(title)} — Frequently Asked Questions</span><span>${esc(st.cfg.network || 'octra')}</span></div>
+      <div class="box docs-box">${faqHtml}</div>
+      <div class="cat-bar"><span>Current On-Chain Rules &amp; Posting Limits</span><span>Live Policy</span></div>
+      <table class="board">
+        <tbody>
+          <tr><th class="th-label">Status</th><td>${m.read_only ? '<span class="badge err">Read-Only</span>' : '<span class="badge ok">Open</span>'}${m.reg_paused ? ' <span class="badge arch">Registrations Paused</span>' : ''}</td></tr>
+          <tr><th>New-Account Cooldown</th><td>${esc(fmtCd(m.reg_cooldown || 0))}</td></tr>
+          <tr><th>Post Cooldown</th><td>${esc(fmtCd(m.post_cooldown || 0))}</td></tr>
+          <tr><th>Min Reputation (Topics)</th><td>${m.min_rep_topic || 0}</td></tr>
+          <tr><th>Min Reputation (Images)</th><td>${m.min_rep_media || 0}</td></tr>
+          <tr><th>Min Reputation (Voting)</th><td>${m.min_rep_vote || 0}</td></tr>
+          <tr><th>Image Uploads</th><td>${m.media_enabled !== false ? `Enabled (max ${m.max_media_kb || 60} KB base64 on-chain)` : 'Disabled'}</td></tr>
+          <tr><th>Active Circle</th><td class="mono">${esc(route.active.circle)}</td></tr>
+        </tbody>
+      </table>`;
+  }
+
   function renderDocs() {
-    const m = st.active.meta;
     const src = st.cfg.source_url || 'https://github.com/octralex/octra-forum';
     $('app').innerHTML = `
-      <div class="cat-bar"><span>Documentation</span><span>Architecture &amp; Usage</span></div>
+      <div class="cat-bar"><span>Forum Engine Documentation</span><span>Open Source (MIT)</span></div>
       <div class="box docs-box">
-        <h3>What Is This Forum?</h3>
-        <p><strong>${esc(m.title || 'Octra Forum')}</strong> runs natively on the Octra network with no backend server, no database, and no custodial accounts. Every topic, reply, vote, tip, moderation action, encrypted account vault, and uploaded image lives on-chain inside a linked chain of Octra Circles.</p>
+        <h3>Overview</h3>
+        <p>This discussion board runs on a general-purpose, MIT-licensed on-chain forum engine. It requires no backend server, no external database, and no browser wallet extension: all program state, boards, topics, replies, votes, tips, moderation logs, encrypted user vaults, and uploaded images live inside a linked chain of WebAssembly Circles queried directly via JSON-RPC.</p>
 
         <h3>Technologies Used</h3>
         <table class="board">
           <thead><tr><th>Layer</th><th>Technology</th><th>Role</th></tr></thead>
           <tbody>
-            <tr><td><strong>On-Chain Program</strong></td><td>Octra <code>wasm_v1</code> Circle (<code>#![no_std]</code> Rust → <code>wasm32-unknown-unknown</code>, Binaryen <code>wasm-opt -Oz</code>, 0 crates)</td><td>Enforces forum rules, packed binary KV state, encrypted account vaults, native OCT tipping, media storage, and on-chain shard spawning (~34 KB binary).</td></tr>
-            <tr><td><strong>Sharding &amp; Scale</strong></td><td>Native Octra <code>circle_spawn</code> (<code>spawn_next</code>)</td><td>Automatically links successor shards (<code>prev_circle</code> / <code>next_circle</code>) as storage grows toward the 32 MB per-shard limit.</td></tr>
-            <tr><td><strong>Accounts &amp; Signing</strong></td><td>Browser WebCrypto API (<code>Ed25519</code>, <code>PBKDF2-SHA256</code> 210k iterations, <code>AES-256-GCM</code>)</td><td>Generates a persistent forum account encrypted locally with your password and stored in-circle; signs transactions directly in your browser without extensions or downloads.</td></tr>
-            <tr><td><strong>Holder Weight &amp; Tips</strong></td><td>Octra L1 JSON-RPC (<code>octra_balance</code>, <code>octra_account</code>, <code>octra_transaction</code>) + <code>call_value</code> / <code>oct_transfer</code></td><td>Automatically links every wallet that funds your account (&ge; 0.1 OCT) to compute combined OCT holder weight; routes tips atomically on-chain.</td></tr>
-            <tr><td><strong>Native Media</strong></td><td>In-Circle KV (<code>put_media</code> / <code>get_media</code>) + HTML5 <code>&lt;canvas&gt;</code> WebP/JPEG encoder + Blob URLs</td><td>Compresses attached or pasted images to &le; 44 KB and strips all EXIF/GPS/XMP metadata client-side before storing on-chain.</td></tr>
-            <tr><td><strong>Privacy Modes</strong></td><td>Public (<code>0</code>), Passphrase-Encrypted E2E (<code>1</code>, WebCrypto <code>AES-256-GCM</code>), Passphrase-Sealed Circle (<code>2</code>, Octra native <code>sealed_read</code> <code>OCRS1</code>)</td><td>Supports open forums, multi-user encrypted private groups with member allowlists, and native passphrase-sealed Octra Circles.</td></tr>
-            <tr><td><strong>Web Interface</strong></td><td>Zero-dependency static HTML/CSS/JS SPA + strict CSP (<code>script-src 'self'</code>, <code>style-src 'self'</code>)</td><td>Stateless static frontend communicating directly with Octra JSON-RPC endpoints.</td></tr>
-            <tr><td><strong>CLI &amp; Agents</strong></td><td>Zero-dependency Node 20+ ESM CLI (<code>cli/forum.mjs</code>), <a href="/llms.txt">/llms.txt</a>, <a href="/agent.json">/agent.json</a></td><td>Direct JSON-RPC discovery and scripting for terminal users and autonomous agents.</td></tr>
+            <tr><td><strong>On-Chain Program</strong></td><td><code>wasm_v1</code> WebAssembly (<code>#![no_std]</code> Rust → <code>wasm32-unknown-unknown</code>, Binaryen <code>wasm-opt -Oz</code>, zero crates)</td><td>Enforces board rules, anti-spam cooldowns, reputation gates, roles, packed binary KV storage, encrypted account vaults, native tipping, media storage, and shard spawning (~29 KB binary).</td></tr>
+            <tr><td><strong>Horizontal Sharding</strong></td><td>Native <code>circle_spawn</code> (<code>spawn_next</code>)</td><td>Links archived shards to fresh successor shards (<code>prev_circle</code> / <code>next_circle</code>) for unbounded history.</td></tr>
+            <tr><td><strong>Account Vaults &amp; Signing</strong></td><td>Browser WebCrypto API (<code>Ed25519</code>, <code>PBKDF2-SHA256</code> 210k iterations, <code>AES-256-GCM</code>)</td><td>Encrypts per-user signing keys client-side and persists the ciphertext on-chain so accounts work across devices without downloads.</td></tr>
+            <tr><td><strong>Native Media &amp; Privacy</strong></td><td>In-Circle KV (<code>put_media</code> / <code>get_media</code>), HTML5 <code>&lt;canvas&gt;</code> WebP/JPEG encoder, Blob URLs</td><td>Compresses uploaded or pasted images and strips EXIF, GPS, and camera metadata client-side prior to submission.</td></tr>
+            <tr><td><strong>Privacy Modes</strong></td><td>Public (<code>0</code>), Passphrase-Encrypted E2E (<code>1</code>, <code>AES-256-GCM</code>), Passphrase-Sealed (<code>2</code>, native <code>sealed_read</code> <code>OCRS1</code>)</td><td>Supports open boards, private allowlisted groups, and native sealed Circles from the same program binary.</td></tr>
+            <tr><td><strong>Static Web Client</strong></td><td>Zero-dependency HTML/CSS/JS SPA with strict CSP (<code>script-src 'self'</code>, <code>style-src 'self'</code>)</td><td>Hostable on any static CDN or Pages host; configurable via <code>forum.config.json</code>.</td></tr>
+            <tr><td><strong>CLI &amp; Automation</strong></td><td>Zero-dependency Node 20+ ESM CLI (<code>cli/forum.mjs</code>), <a href="/llms.txt">/llms.txt</a>, <a href="/agent.json">/agent.json</a></td><td>Supports deployment, upgrades, administration, moderation, shard rollover, and machine-readable agent discovery.</td></tr>
           </tbody>
         </table>
 
-        <h3>How Accounts, Holder Weight &amp; Tips Work</h3>
+        <h3>Deploy &amp; Customize Your Own Instance</h3>
         <ul>
-          <li><strong>Register once (1 OCT):</strong> Click <em>Sign In / Register</em>, choose a username and password, and send <strong>1 OCT</strong> from your regular Octra wallet to the generated account address. Your 1 OCT stays 100% yours for posting fees, tipping, or withdrawal back anytime.</li>
-          <li><strong>Add OCT &amp; link multiple wallets:</strong> Open your Account panel and send OCT from any of your wallets to your forum address. Any wallet sending &ge; 0.1 OCT is automatically linked and included in your verified holder weight.</li>
-          <li><strong>Sign in anywhere:</strong> Because your password-encrypted key vault lives on-chain inside the Circle, you can sign in from any browser or device with just username and password.</li>
-          <li><strong>Privacy on image uploads:</strong> Every image attached or pasted in a post is re-encoded locally in your browser via HTML5 Canvas before upload, stripping EXIF, GPS, camera, and timestamp metadata.</li>
+          <li><strong>Fork &amp; configure:</strong> Clone <a href="${esc(src)}" target="_blank" rel="noopener noreferrer">${esc(src)}</a> and edit <code>mirror/forum.config.json</code> to set your own <code>title</code>, <code>subtitle</code>, <code>theme</code> colors, <code>faq</code> entries, <code>rpc_url</code>, and <code>root_circle</code>.</li>
+          <li><strong>Launch a Circle:</strong> Deploy a new Public, Encrypted, or Sealed forum directly from the <a href="${esc(routeHref('/launch'))}">Launch page</a> or via <code>node cli/forum.mjs deploy</code>.</li>
+          <li><strong>Administer on-chain:</strong> The deploying wallet starts as Owner (<code>role = 2</code>) and can add boards, pin topics, promote admins/moderators, ban abusive accounts, and tune cooldowns and reputation minimums from the <code>/admin</code> and <code>/users</code> pages.</li>
+          <li><strong>Host anywhere:</strong> Publish the static <code>mirror/</code> directory on Cloudflare Pages, GitHub Pages, IPFS, or any static file server.</li>
         </ul>
-
-        <h3>Run Your Own Forum</h3>
-        <p>This forum software is open source under the MIT License (<a href="${esc(src)}" target="_blank" rel="noopener noreferrer">${esc(src)}</a>). Fork the repository to customize the title, branding, and RPC config for your own community, or <a href="${esc(routeHref('/launch'))}">deploy a new Public, Encrypted, or Sealed Circle</a> directly on-chain.</p>
       </div>`;
   }
 
@@ -1646,7 +2155,7 @@
         <label><input id="ln-ui" type="checkbox" checked> Upload built-in on-chain Circle UI (/index.html)</label>
         <div class="form-row">
           <button type="button" id="ln-go" class="btn btn-primary">${eff ? 'Deploy Forum On-Chain' : 'Sign In to Deploy'}</button>
-          <span class="muted">Deploys audited 33 KB wasm_v1 program (~0.75 OCT deploy + init + UI).</span>
+          <span class="muted">Deploys audited 29 KB wasm_v1 program (~0.62 OCT deploy + init + UI).</span>
         </div>
         <div id="ln-out" class="code-box" hidden></div>
         <details>
@@ -2158,14 +2667,17 @@ Total Holder Weight: <strong>${esc(fmtUnit(holder.totalRaw))}${holder.verified ?
       const mUsr = route.p.match(/^\/u\/(oct[1-9A-HJ-NP-Za-km-z]{44})$/);
       if (route.p === '/shards') renderShards();
       else if (route.p === '/docs') renderDocs();
+      else if (route.p === '/faq') await renderFaq(route);
       else if (route.p === '/launch') renderLaunch();
+      else if (route.p === '/users') await renderUsers(route);
+      else if (route.p === '/admin') await renderAdmin(route);
       else if (route.p === '/recent') await renderFeed(route, -1);
       else if (route.p === '/mod') await renderMod(route);
       else if (route.p === '/search') await renderSearch(route, route.sp.get('q') || '');
       else if (mCat) await renderFeed(route, Number(mCat[1]));
       else if (mThr) await renderThread(route, Number(mThr[1]));
       else if (mUsr) await renderUser(mUsr[1]);
-      else await renderBoardIndex(route);
+      else await renderFeed(route, -1);
     } catch (err) {
       $('app').innerHTML = `<div class="box">Error loading state: ${esc(err.message || err)}</div>`;
     }

@@ -628,12 +628,12 @@ global flags:
     print(await rpc.viewJson(target, 'get_user', [pos[1]], readSigner));
     return;
   }
-  if (cmd === 'account') {
-    print(await rpc.viewJson(target, 'get_account', [pos[1]], readSigner));
+  if (cmd === 'users') {
+    print(await rpc.viewJson(target, 'get_users', [Number(opts.page || 1), Number(opts.limit || 50)], readSigner));
     return;
   }
-  if (cmd === 'delegate') {
-    print(await rpc.viewJson(target, 'get_delegate', [pos[1]], readSigner));
+  if (cmd === 'account') {
+    print(await rpc.viewJson(target, 'get_account', [pos[1]], readSigner));
     return;
   }
   if (cmd === 'is-member') {
@@ -715,25 +715,34 @@ global flags:
   } else if (cmd === 'reply') {
     const key = await getE2eKey();
     const body = key ? e2eEncrypt(opts.body || '', key) : (opts.body || '');
-    print(await signer.circleCall(target, 'create_reply', [Number(pos[1]), Number(opts.parent || 0), body, opts.media || ''], Number(opts.ou || 15000)));
+    print(await signer.circleCall(target, 'create_reply', [Number(pos[1]), Number(opts.parent || 0), body, opts.media || ''], ou));
   } else if (cmd === 'edit') {
     const key = await getE2eKey();
     const title = opts.title ? (key ? e2eEncrypt(opts.title, key) : opts.title) : '';
     const body = key ? e2eEncrypt(opts.body || '', key) : (opts.body || '');
-    print(await signer.circleCall(target, 'edit_post', [Number(pos[1]), Number(pos[2]), Number(pos[3] || 0), title, body, opts.media || ''], Number(opts.ou || 15000)));
+    print(await signer.circleCall(target, 'edit_post', [Number(pos[1]), Number(pos[2]), Number(pos[3] || 0), title, body, opts.media || ''], ou));
   } else if (cmd === 'vote') {
     print(await signer.circleCall(target, 'vote', [Number(pos[1]), Number(pos[2]), Number(pos[3]), Number(pos[4])], ou));
   } else if (cmd === 'tip') {
     const raw = parseOctRaw(opts.amount || '0');
-    print(await signer.circleCall(target, 'tip', [Number(pos[1]), Number(pos[2]), Number(pos[3])], Number(opts.ou || 20000), raw));
+    print(await signer.circleCall(target, 'tip', [Number(pos[1]), Number(pos[2]), Number(pos[3])], ou, raw));
   } else if (cmd === 'flag') {
     print(await signer.circleCall(target, 'flag', [Number(pos[1]), Number(pos[2]), Number(pos[3]), opts.reason || ''], ou));
   } else if (cmd === 'profile') {
     print(await signer.circleCall(target, 'set_profile', [opts.name || '', opts.bio || ''], ou));
-  } else if (cmd === 'link-poster') {
-    print(await signer.circleCall(target, 'link_poster', [pos[1]], ou));
-  } else if (cmd === 'unlink-poster') {
-    print(await signer.circleCall(target, 'unlink_poster', [], ou));
+  } else if (cmd === 'policy') {
+    const flags = (opts['media-disabled'] ? 1 : 0) | (opts['reg-paused'] ? 2 : 0) | (opts['read-only'] ? 4 : 0);
+    print(await signer.circleCall(target, 'set_policy', [
+      Number(opts['reg-cooldown'] || 0),
+      Number(opts['post-cooldown'] || 0),
+      Number(opts['min-rep-topic'] || 0),
+      Number(opts['min-rep-media'] || 0),
+      Number(opts['min-rep-vote'] || 0),
+      flags,
+      Number(opts['max-media-kb'] || 60)
+    ], ou));
+  } else if (cmd === 'index-users') {
+    print(await signer.circleCall(target, 'index_users', [pos[1] || ''], ou));
   } else if (cmd === 'member') {
     print(await signer.circleCall(target, 'set_member', [pos[1], Number(pos[2] ?? 1)], ou));
   } else if (cmd === 'gate') {
@@ -767,8 +776,8 @@ global flags:
     print(await signer.uploadSealedAsset(target, pos[1], pos[2], opts.passphrase, opts['key-id'] || 'k1', opts.padding || '4k'));
   } else if (cmd === 'rollover') {
     const meta = await rpc.viewJson(target, 'get_meta', [], signer);
-    const maxBytes = Number(opts['max-bytes'] || 16000000);
-    const maxEntries = Number(opts['max-entries'] || 4000);
+    const maxBytes = Number(opts['max-bytes'] || 320000);
+    const maxEntries = Number(opts['max-entries'] || 1500);
     if (!opts.force && meta.kv_bytes < maxBytes && meta.kv_entries < maxEntries) {
       print({ ok: true, action: 'noop', circle: target, kv_entries: meta.kv_entries, kv_bytes: meta.kv_bytes });
       return;
@@ -789,6 +798,18 @@ global flags:
       meta.gated ? 1 : 0,
       meta.salt || ''
     ], 10000);
+    if (init.ok && (meta.reg_cooldown || meta.post_cooldown || meta.min_rep_topic || meta.min_rep_media || meta.min_rep_vote || meta.media_enabled === false || meta.reg_paused || meta.read_only || (meta.max_media_kb && meta.max_media_kb !== 60))) {
+      const pFlags = (meta.media_enabled === false ? 1 : 0) | (meta.reg_paused ? 2 : 0) | (meta.read_only ? 4 : 0);
+      await signer.circleCall(nextId, 'set_policy', [
+        Number(meta.reg_cooldown || 0),
+        Number(meta.post_cooldown || 0),
+        Number(meta.min_rep_topic || 0),
+        Number(meta.min_rep_media || 0),
+        Number(meta.min_rep_vote || 0),
+        pFlags,
+        Number(meta.max_media_kb || 60)
+      ], 10000);
+    }
     let ui = null;
     if (init.ok && opts.ui !== 'none') {
       const uiDir = opts.ui && opts.ui !== true ? opts.ui : path.join(ROOT, 'circle');

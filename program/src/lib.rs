@@ -1,6 +1,5 @@
 #![no_std]
 
-use core::cell::UnsafeCell;
 use core::ptr;
 use core::slice;
 
@@ -9,6 +8,7 @@ const RES_MAGIC: &[u8; 5] = b"OCWS1";
 const REPLY_BUCKET: u32 = 16;
 const FLAG_BUCKET: u32 = 32;
 const MOD_BUCKET: u32 = 32;
+const USER_BUCKET: u32 = 64;
 const MAX_VOTERS: usize = 1000;
 
 const MANIFEST: &[u8] = concat!(
@@ -18,10 +18,10 @@ const MANIFEST: &[u8] = concat!(
     r#"{"name":"get_thread","view":true},"#,
     r#"{"name":"get_replies","view":true},"#,
     r#"{"name":"get_user","view":true},"#,
+    r#"{"name":"get_users","view":true},"#,
     r#"{"name":"get_vote","view":true},"#,
     r#"{"name":"get_flags","view":true},"#,
     r#"{"name":"get_mod_log","view":true},"#,
-    r#"{"name":"get_delegate","view":true},"#,
     r#"{"name":"get_member","view":true},"#,
     r#"{"name":"get_account","view":true},"#,
     r#"{"name":"get_media","view":true},"#,
@@ -29,8 +29,6 @@ const MANIFEST: &[u8] = concat!(
     r#"{"name":"set_profile","view":false},"#,
     r#"{"name":"register_account","view":false},"#,
     r#"{"name":"put_media","view":false},"#,
-    r#"{"name":"link_poster","view":false},"#,
-    r#"{"name":"unlink_poster","view":false},"#,
     r#"{"name":"create_thread","view":false},"#,
     r#"{"name":"create_reply","view":false},"#,
     r#"{"name":"edit_post","view":false},"#,
@@ -41,6 +39,8 @@ const MANIFEST: &[u8] = concat!(
     r#"{"name":"set_role","view":false},"#,
     r#"{"name":"set_ban","view":false},"#,
     r#"{"name":"set_config","view":false},"#,
+    r#"{"name":"set_policy","view":false},"#,
+    r#"{"name":"index_users","view":false},"#,
     r#"{"name":"set_member","view":false},"#,
     r#"{"name":"set_gate","view":false},"#,
     r#"{"name":"seal_next","view":false},"#,
@@ -64,57 +64,36 @@ extern "C" {
     fn host_circle_invoke(req_ptr: i32, req_len: i32, out_ptr: i32, out_cap: i32) -> i32;
 }
 
-struct Heap {
-    pos: UnsafeCell<usize>,
-    end: UnsafeCell<usize>,
-}
+static mut HEAP_POS: usize = 0;
+static mut HEAP_END: usize = 0;
 
-unsafe impl Sync for Heap {}
-
-static HEAP: Heap = Heap {
-    pos: UnsafeCell::new(0),
-    end: UnsafeCell::new(0),
-};
-
+#[inline(never)]
 fn bump_alloc(size: usize) -> *mut u8 {
     unsafe {
-        let mut cur = *HEAP.pos.get();
-        let mut cap = *HEAP.end.get();
-        if cap == 0 {
-            cur = core::arch::wasm32::memory_size(0) * 65536;
-            cap = cur;
+        if HEAP_END == 0 {
+            HEAP_POS = core::arch::wasm32::memory_size(0) * 65536;
+            HEAP_END = HEAP_POS;
         }
-        let start = (cur + 7) & !7;
-        let need_size = if size == 0 { 1 } else { size };
-        let next = match start.checked_add(need_size) {
-            Some(v) => v,
-            None => core::arch::wasm32::unreachable(),
-        };
-        if next > cap {
-            let pages = (next - cap + 65535) / 65536;
+        let start = (HEAP_POS + 7) & !7;
+        let next = start.wrapping_add(if size == 0 { 1 } else { size });
+        if next < start { core::arch::wasm32::unreachable(); }
+        if next > HEAP_END {
+            let pages = (next - HEAP_END + 65535) / 65536;
             let prev = core::arch::wasm32::memory_grow(0, pages);
-            if prev == usize::MAX {
-                core::arch::wasm32::unreachable();
-            }
-            cap = (prev + pages) * 65536;
-            *HEAP.end.get() = cap;
+            if prev == usize::MAX { core::arch::wasm32::unreachable(); }
+            HEAP_END = (prev + pages) * 65536;
         }
-        *HEAP.pos.get() = next;
+        HEAP_POS = next;
         start as *mut u8
     }
 }
 
 #[panic_handler]
-fn panic(_: &core::panic::PanicInfo) -> ! {
-    core::arch::wasm32::unreachable()
-}
+fn panic(_: &core::panic::PanicInfo) -> ! { core::arch::wasm32::unreachable() }
 
 #[no_mangle]
 pub extern "C" fn octra_alloc(len: i32) -> i32 {
-    if len < 0 {
-        return -1;
-    }
-    bump_alloc(len as usize) as usize as i32
+    if len < 0 { -1 } else { bump_alloc(len as usize) as usize as i32 }
 }
 
 #[no_mangle]
@@ -128,215 +107,361 @@ pub extern "C" fn octra_manifest(_ptr: i32, _len: i32) -> i32 {
 }
 
 #[no_mangle]
-pub extern "C" fn octra_query(ptr: i32, len: i32) -> i32 {
-    run_entry(ptr, len, true)
-}
+pub extern "C" fn octra_query(ptr: i32, len: i32) -> i32 { run_entry(ptr, len, true) }
 
 #[no_mangle]
-pub extern "C" fn octra_update(ptr: i32, len: i32) -> i32 {
-    run_entry(ptr, len, false)
+pub extern "C" fn octra_update(ptr: i32, len: i32) -> i32 { run_entry(ptr, len, false) }
+
+// Packed slice: (ptr | (len << 32))
+type Sl = u64;
+#[inline(always)]
+fn sl_pack(s: &[u8]) -> Sl { (s.as_ptr() as usize as u64) | ((s.len() as u64) << 32) }
+#[inline(always)]
+fn sl_ptr(v: Sl) -> *const u8 { (v as u32) as usize as *const u8 }
+#[inline(always)]
+fn sl_len(v: Sl) -> usize { (v >> 32) as usize }
+#[inline(always)]
+fn sl_as(v: Sl) -> &'static [u8] {
+    let n = sl_len(v);
+    if n == 0 { &[] } else { unsafe { slice::from_raw_parts(sl_ptr(v), n) } }
 }
 
-struct Buf {
-    ptr: *mut u8,
-    len: usize,
-    cap: usize,
-}
-
-impl Buf {
-    #[inline(never)]
-    fn with_cap(cap: usize) -> Self {
-        let p = bump_alloc(cap);
-        Self { ptr: p, len: 0, cap }
-    }
-
-    #[inline(never)]
-    fn reserve(&mut self, add: usize) {
-        let need = self.len + add;
-        if need <= self.cap {
-            return;
-        }
-        let mut ncap = if self.cap == 0 { 64 } else { self.cap * 2 };
-        while ncap < need {
-            ncap *= 2;
-        }
-        let np = bump_alloc(ncap);
-        if self.len > 0 {
-            unsafe { ptr::copy_nonoverlapping(self.ptr, np, self.len); }
-        }
-        self.ptr = np;
-        self.cap = ncap;
-    }
-
-    #[inline(never)]
-    fn push(&mut self, v: u8) {
-        self.reserve(1);
-        unsafe { *self.ptr.add(self.len) = v; }
-        self.len += 1;
-    }
-
-    #[inline(never)]
-    fn ext(&mut self, s: &[u8]) {
-        if s.is_empty() { return; }
-        self.reserve(s.len());
-        unsafe { ptr::copy_nonoverlapping(s.as_ptr(), self.ptr.add(self.len), s.len()); }
-        self.len += s.len();
-    }
-
-    fn as_slice(&self) -> &[u8] {
-        if self.len == 0 { &[] } else { unsafe { slice::from_raw_parts(self.ptr, self.len) } }
-    }
-
-    fn u8(&mut self, v: u8) { self.push(v); }
-    #[inline(never)]
-    fn u16(&mut self, v: u16) { self.ext(&v.to_le_bytes()); }
-    #[inline(never)]
-    fn u32(&mut self, v: u32) { self.ext(&v.to_le_bytes()); }
-    fn i32(&mut self, v: i32) { self.u32(v as u32); }
-    #[inline(never)]
-    fn u64(&mut self, v: u64) { self.ext(&v.to_le_bytes()); }
-    #[inline(never)]
-    fn bstr(&mut self, s: &[u8]) {
-        let n = if s.len() > 65535 { 65535 } else { s.len() };
-        self.u16(n as u16);
-        self.ext(&s[..n]);
-    }
-    #[inline(never)]
-    fn dec_u64(&mut self, mut v: u64) {
-        if v == 0 { self.push(b'0'); return; }
-        let mut t = [0u8; 20];
-        let mut i = 20;
-        while v > 0 {
-            i -= 1;
-            t[i] = b'0' + (v % 10) as u8;
-            v /= 10;
-        }
-        self.ext(&t[i..]);
-    }
-    #[inline(never)]
-    fn dec_i64(&mut self, v: i64) {
-        if v < 0 {
-            self.push(b'-');
-            self.dec_u64(v.unsigned_abs());
-        } else {
-            self.dec_u64(v as u64);
-        }
-    }
-    #[inline(never)]
-    fn jstr(&mut self, s: &[u8]) {
-        self.push(b'"');
-        for &b in s {
-            match b {
-                b'"' => self.ext(b"\\\""),
-                b'\\' => self.ext(b"\\\\"),
-                b'\n' => self.ext(b"\\n"),
-                b'\r' => self.ext(b"\\r"),
-                b'\t' => self.ext(b"\\t"),
-                0x00..=0x1f => {
-                    self.ext(b"\\u00");
-                    let hi = b >> 4;
-                    let lo = b & 0xf;
-                    self.push(if hi < 10 { b'0' + hi } else { b'a' + hi - 10 });
-                    self.push(if lo < 10 { b'0' + lo } else { b'a' + lo - 10 });
-                }
-                _ => self.push(b),
-            }
-        }
-        self.push(b'"');
-    }
-    #[inline(never)]
-    fn ju(&mut self, k: &[u8], v: u64) { self.ext(k); self.dec_u64(v); }
-    #[inline(never)]
-    fn ji(&mut self, k: &[u8], v: i64) { self.ext(k); self.dec_i64(v); }
-    #[inline(never)]
-    fn js(&mut self, k: &[u8], v: &[u8]) { self.ext(k); self.jstr(v); }
-    #[inline(never)]
-    fn jb(&mut self, k: &[u8], v: bool) { self.ext(k); self.ext(if v { b"true" } else { b"false" }); }
-}
-
-struct BinR<'a> {
-    b: &'a [u8],
-    i: usize,
-    ok: bool,
-}
-
-impl<'a> BinR<'a> {
-    fn new(b: &'a [u8]) -> Self { Self { b, i: 0, ok: true } }
-    #[inline(never)]
-    fn take(&mut self, n: usize) -> &'a [u8] {
-        if !self.ok || self.i + n > self.b.len() { self.ok = false; return &[]; }
-        let s = &self.b[self.i..self.i + n];
-        self.i += n;
-        s
-    }
-    #[inline(never)]
-    fn u8(&mut self) -> u8 { let s = self.take(1); if s.is_empty() { 0 } else { s[0] } }
-    #[inline(never)]
-    fn u16(&mut self) -> u16 { let s = self.take(2); if s.len() < 2 { 0 } else { u16::from_le_bytes([s[0], s[1]]) } }
-    #[inline(never)]
-    fn u32(&mut self) -> u32 { let s = self.take(4); if s.len() < 4 { 0 } else { u32::from_le_bytes([s[0], s[1], s[2], s[3]]) } }
-    fn i32(&mut self) -> i32 { self.u32() as i32 }
-    #[inline(never)]
-    fn u64(&mut self) -> u64 {
-        let s = self.take(8);
-        if s.len() < 8 { return 0; }
-        let mut a = [0u8; 8];
-        a.copy_from_slice(s);
-        u64::from_le_bytes(a)
-    }
-    #[inline(never)]
-    fn bstr(&mut self) -> &'a [u8] {
-        let n = self.u16() as usize;
-        self.take(n)
-    }
-}
+// Global write buffer W — zero &mut Buf arg across all 250+ calls!
+static mut W_PTR: *mut u8 = ptr::null_mut();
+static mut W_LEN: usize = 0;
+static mut W_CAP: usize = 0;
 
 #[inline(never)]
-fn find_method(list: &[&[u8]], m: &[u8]) -> Option<usize> {
-    for (i, &name) in list.iter().enumerate() {
-        if name == m { return Some(i); }
+fn w_reset(cap: usize) {
+    unsafe { W_PTR = bump_alloc(cap); W_LEN = 0; W_CAP = cap; }
+}
+#[inline(never)]
+fn w_reserve(add: usize) {
+    unsafe {
+        let need = W_LEN + add;
+        if need <= W_CAP { return; }
+        let mut nc = if W_CAP == 0 { 64 } else { W_CAP * 2 };
+        while nc < need { nc *= 2; }
+        let np = bump_alloc(nc);
+        if W_LEN > 0 { ptr::copy_nonoverlapping(W_PTR, np, W_LEN); }
+        W_PTR = np; W_CAP = nc;
     }
-    None
 }
-
-#[derive(Copy, Clone)]
-struct Param<'a> {
-    tag: u8,
-    data: &'a [u8],
+#[inline(never)]
+fn w_u8(v: u8) {
+    w_reserve(1);
+    unsafe { *W_PTR.add(W_LEN) = v; W_LEN += 1; }
 }
-
-struct Request<'a> {
-    method: &'a [u8],
-    params: [Param<'a>; 8],
-    pcnt: usize,
+#[inline(never)]
+fn w_ext(s: &[u8]) {
+    if s.is_empty() { return; }
+    w_reserve(s.len());
+    unsafe { ptr::copy_nonoverlapping(s.as_ptr(), W_PTR.add(W_LEN), s.len()); W_LEN += s.len(); }
 }
-
-fn parse_request<'a>(raw: &'a [u8]) -> Option<Request<'a>> {
-    if raw.len() < 9 || &raw[..5] != REQ_MAGIC {
-        return None;
+fn w_sl() -> &'static [u8] {
+    unsafe { if W_LEN == 0 { &[] } else { slice::from_raw_parts(W_PTR, W_LEN) } }
+}
+#[inline(never)]
+fn w_u16(v: u16) { w_ext(&v.to_le_bytes()); }
+#[inline(never)]
+fn w_u32(v: u32) { w_ext(&v.to_le_bytes()); }
+fn w_i32(v: i32) { w_u32(v as u32); }
+#[inline(never)]
+fn w_u64(v: u64) { w_ext(&v.to_le_bytes()); }
+#[inline(never)]
+fn w_bstr(s: &[u8]) { let n = s.len().min(65535); w_u16(n as u16); w_ext(&s[..n]); }
+#[inline(never)]
+fn w_dec(mut v: u64) {
+    if v == 0 { w_u8(b'0'); return; }
+    let mut t = [0u8; 20]; let mut i = 20;
+    while v > 0 { i -= 1; t[i] = b'0' + (v % 10) as u8; v /= 10; }
+    w_ext(&t[i..]);
+}
+#[inline(never)]
+fn w_idec(v: i64) { if v < 0 { w_u8(b'-'); w_dec(v.unsigned_abs()); } else { w_dec(v as u64); } }
+#[inline(never)]
+fn w_jstr(s: &[u8]) {
+    w_u8(b'"');
+    for &b in s {
+        match b {
+            b'"' => w_ext(b"\\\""),
+            b'\\' => w_ext(b"\\\\"),
+            b'\n' => w_ext(b"\\n"),
+            b'\r' => w_ext(b"\\r"),
+            b'\t' => w_ext(b"\\t"),
+            0x00..=0x1f => {
+                w_ext(b"\\u00");
+                let hi = b >> 4; let lo = b & 0xf;
+                w_u8(if hi < 10 { b'0' + hi } else { b'a' + hi - 10 });
+                w_u8(if lo < 10 { b'0' + lo } else { b'a' + lo - 10 });
+            }
+            _ => w_u8(b),
+        }
     }
+    w_u8(b'"');
+}
+#[inline(never)]
+fn w_jkey(k: &[u8]) {
+    unsafe {
+        if W_LEN > 0 {
+            let last = *W_PTR.add(W_LEN - 1);
+            if last != b'{' && last != b'[' { w_u8(b','); }
+        }
+    }
+    w_u8(b'"'); w_ext(k); w_ext(b"\":");
+}
+#[inline(never)]
+fn w_ju(k: &[u8], v: u64) { w_jkey(k); w_dec(v); }
+#[inline(never)]
+fn w_ji(k: &[u8], v: i64) { w_jkey(k); w_idec(v); }
+#[inline(never)]
+fn w_js(k: &[u8], v: &[u8]) { w_jkey(k); w_jstr(v); }
+#[inline(never)]
+fn w_jb(k: &[u8], v: bool) { w_jkey(k); w_ext(if v { b"true" } else { b"false" }); }
+
+// Global binary reader R — zero &mut BinR arg!
+static mut R_PTR: *const u8 = ptr::null();
+static mut R_LEN: usize = 0;
+static mut R_I: usize = 0;
+static mut R_OK: bool = true;
+
+#[inline(never)]
+fn r_init(s: &[u8]) { unsafe { R_PTR = s.as_ptr(); R_LEN = s.len(); R_I = 0; R_OK = true; } }
+#[inline(never)]
+fn r_take(n: usize) -> Sl {
+    unsafe {
+        if !R_OK || R_I + n > R_LEN { R_OK = false; return 0; }
+        let p = R_PTR.add(R_I); R_I += n;
+        (p as usize as u64) | ((n as u64) << 32)
+    }
+}
+#[inline(never)]
+fn r_u8() -> u8 {
+    unsafe {
+        if !R_OK || R_I >= R_LEN { R_OK = false; return 0; }
+        let v = *R_PTR.add(R_I); R_I += 1; v
+    }
+}
+#[inline(never)]
+fn r_u16() -> u16 { let s = sl_as(r_take(2)); if s.len() < 2 { 0 } else { u16::from_le_bytes([s[0], s[1]]) } }
+#[inline(never)]
+fn r_u32() -> u32 { let s = sl_as(r_take(4)); if s.len() < 4 { 0 } else { u32::from_le_bytes([s[0], s[1], s[2], s[3]]) } }
+fn r_i32() -> i32 { r_u32() as i32 }
+#[inline(never)]
+fn r_u64() -> u64 {
+    let s = sl_as(r_take(8));
+    if s.len() < 8 { return 0; }
+    let mut a = [0u8; 8]; a.copy_from_slice(s); u64::from_le_bytes(a)
+}
+#[inline(never)]
+fn r_bstr_sl() -> Sl { let n = r_u16() as usize; r_take(n) }
+fn r_bstr() -> &'static [u8] { sl_as(r_bstr_sl()) }
+fn r_ok() -> bool { unsafe { R_OK } }
+
+// Global key buffer K — zero key slice passing!
+static mut KBUF: [u8; 80] = [0; 80];
+static mut KLEN: usize = 0;
+
+#[inline(never)]
+fn k_set(s: &[u8]) {
+    let n = s.len().min(80);
+    unsafe { ptr::copy_nonoverlapping(s.as_ptr(), ptr::addr_of_mut!(KBUF) as *mut u8, n); KLEN = n; }
+}
+#[inline(never)]
+fn k_pref(p: u8, s: &[u8]) {
+    let n = s.len().min(79);
+    unsafe {
+        let kp = ptr::addr_of_mut!(KBUF) as *mut u8;
+        *kp = p;
+        ptr::copy_nonoverlapping(s.as_ptr(), kp.add(1), n);
+        KLEN = 1 + n;
+    }
+}
+#[inline(never)]
+fn k_ids(p: u8, a: u32, b: u32, c: u32, cnt: u8) {
+    let vals = [a, b, c];
+    unsafe {
+        let kp = ptr::addr_of_mut!(KBUF) as *mut u8;
+        *kp = p; let mut pos = 1usize;
+        for i in 0..cnt as usize {
+            if i > 0 { *kp.add(pos) = b':'; pos += 1; }
+            let mut v = vals[i];
+            if v == 0 { *kp.add(pos) = b'0'; pos += 1; } else {
+                let mut t = [0u8; 10]; let mut j = 10;
+                while v > 0 { j -= 1; t[j] = b'0' + (v % 10) as u8; v /= 10; }
+                let n = 10 - j;
+                ptr::copy_nonoverlapping(t.as_ptr().add(j), kp.add(pos), n);
+                pos += n;
+            }
+        }
+        KLEN = pos;
+    }
+}
+fn k_num(p: u8, a: u32) { k_ids(p, a, 0, 0, 1); }
+fn k_pair(p: u8, a: u32, b: u32) { k_ids(p, a, b, 0, 2); }
+fn k_vote(tt: u8, tid: u32, seq: u32) { k_ids(b'v', tt as u32, tid, seq, 3); }
+
+#[inline(never)]
+fn k_get_raw() -> u64 {
+    unsafe {
+        let kp = ptr::addr_of!(KBUF) as *const u8 as i32;
+        let kl = KLEN as i32;
+        let len = host_kv_get_len(kp, kl);
+        if len < 0 { return 0; }
+        if len == 0 { return 1u64 << 32; }
+        let ptr = bump_alloc(len as usize);
+        let r = host_kv_get(kp, kl, ptr as i32, len);
+        if r < 0 { 0 } else { (ptr as usize as u64) | (((r as u64) + 1) << 32) }
+    }
+}
+#[inline(never)]
+fn r_kv() -> bool {
+    let v = k_get_raw();
+    if v == 0 { return false; }
+    let len = ((v >> 32) - 1) as usize;
+    unsafe {
+        R_PTR = if len == 0 { ptr::null() } else { (v as u32) as usize as *const u8 };
+        R_LEN = len; R_I = 0; R_OK = true;
+    }
+    true
+}
+fn k_get_opt() -> Option<&'static [u8]> {
+    let v = k_get_raw();
+    if v == 0 { None } else {
+        let len = ((v >> 32) - 1) as usize;
+        if len == 0 { Some(&[]) } else { Some(unsafe { slice::from_raw_parts((v as u32) as usize as *const u8, len) }) }
+    }
+}
+#[inline(never)]
+fn k_put_bytes(val: &[u8], tracked: bool) -> bool {
+    unsafe {
+        let kp = ptr::addr_of!(KBUF) as *const u8 as i32;
+        let kl = KLEN as i32;
+        if tracked {
+            let m = meta_mut();
+            let prev = host_kv_get_len(kp, kl);
+            if prev < 0 {
+                m.kv_entries = m.kv_entries.saturating_add(1);
+                m.kv_bytes = m.kv_bytes.saturating_add((KLEN + val.len()) as u64);
+            } else {
+                let old = prev as u64; let new = val.len() as u64;
+                m.kv_bytes = if new >= old { m.kv_bytes.saturating_add(new - old) } else { m.kv_bytes.saturating_sub(old - new) };
+            }
+        }
+        if host_kv_put(kp, kl, val.as_ptr() as i32, val.len() as i32) == 0 { true } else { ERR = 60; false }
+    }
+}
+fn k_put_w() -> bool { k_put_bytes(w_sl(), true) }
+fn k_del() { unsafe { host_kv_del(ptr::addr_of!(KBUF) as *const u8 as i32, KLEN as i32); } }
+
+// Request & response helpers
+static mut REQ_METH: Sl = 0;
+static mut REQ_PTAG: [u8; 8] = [0; 8];
+static mut REQ_PDAT: [Sl; 8] = [0; 8];
+static mut REQ_PCNT: usize = 0;
+static mut ERR: i32 = 0;
+
+#[inline(never)]
+fn parse_request(raw: &[u8]) -> bool {
+    if raw.len() < 9 || &raw[..5] != REQ_MAGIC { return false; }
     let mlen = u16::from_be_bytes([raw[5], raw[6]]) as usize;
     let mut off = 7;
-    if off + mlen + 2 > raw.len() { return None; }
-    let method = &raw[off..off + mlen];
+    if off + mlen + 2 > raw.len() { return false; }
+    unsafe { REQ_METH = sl_pack(&raw[off..off + mlen]); }
     off += mlen;
     let pcnt = u16::from_be_bytes([raw[off], raw[off + 1]]) as usize;
     off += 2;
-    if pcnt > 8 { return None; }
-    let mut params = [Param { tag: 0, data: &[] }; 8];
+    if pcnt > 8 { return false; }
+    unsafe { REQ_PCNT = pcnt; }
     for i in 0..pcnt {
-        if off + 5 > raw.len() { return None; }
+        if off + 5 > raw.len() { return false; }
         let tag = raw[off];
         let plen = u32::from_be_bytes([raw[off + 1], raw[off + 2], raw[off + 3], raw[off + 4]]) as usize;
         off += 5;
-        if off + plen > raw.len() { return None; }
-        params[i] = Param { tag, data: &raw[off..off + plen] };
+        if off + plen > raw.len() { return false; }
+        unsafe { REQ_PTAG[i] = tag; REQ_PDAT[i] = sl_pack(&raw[off..off + plen]); }
         off += plen;
     }
-    if off != raw.len() { return None; }
-    Some(Request { method, params, pcnt })
+    off == raw.len()
 }
 
+#[inline(never)]
+fn find_method(list: &[&[u8]], m: &[u8]) -> i32 {
+    for (i, &name) in list.iter().enumerate() { if name == m { return i as i32; } }
+    -1
+}
+
+#[inline(never)]
+fn p_bytes_sl(idx: usize) -> Sl {
+    unsafe {
+        if idx >= REQ_PCNT { ERR = 10; return 0; }
+        match REQ_PTAG[idx] { 4 => REQ_PDAT[idx], 0 => 0, _ => { ERR = 10; 0 } }
+    }
+}
+fn p_bytes(idx: usize) -> &'static [u8] { sl_as(p_bytes_sl(idx)) }
+#[inline(never)]
+fn p_opt_sl(idx: usize) -> Sl { unsafe { if idx < REQ_PCNT && REQ_PTAG[idx] == 4 { REQ_PDAT[idx] } else { 0 } } }
+fn p_opt(idx: usize) -> &'static [u8] { sl_as(p_opt_sl(idx)) }
+
+#[inline(never)]
+fn trim_sl(s: &[u8]) -> Sl {
+    let mut a = 0; let mut b = s.len();
+    while a < b && matches!(s[a], b' ' | b'\t' | b'\r' | b'\n') { a += 1; }
+    while b > a && matches!(s[b - 1], b' ' | b'\t' | b'\r' | b'\n') { b -= 1; }
+    sl_pack(&s[a..b])
+}
+fn trim_ws(s: &[u8]) -> &'static [u8] { sl_as(trim_sl(s)) }
+fn p_trim(idx: usize) -> &'static [u8] { trim_ws(p_bytes(idx)) }
+fn p_opt_trim(idx: usize) -> &'static [u8] { trim_ws(p_opt(idx)) }
+
+#[inline(never)]
+fn parse_i64_err(s: &[u8]) -> i64 {
+    if s.is_empty() { err(11); return 0; }
+    let (neg, st) = if s[0] == b'-' { (true, 1) } else { (false, 0) };
+    if st >= s.len() { err(11); return 0; }
+    let mut acc: i64 = 0;
+    for &b in &s[st..] {
+        if !b.is_ascii_digit() { err(11); return 0; }
+        let d = (b - b'0') as i64;
+        let Some(m) = acc.checked_mul(10) else { err(11); return 0; };
+        let Some(n) = (if neg { m.checked_sub(d) } else { m.checked_add(d) }) else { err(11); return 0; };
+        acc = n;
+    }
+    acc
+}
+
+#[inline(never)]
+fn p_i64(idx: usize) -> i64 {
+    unsafe {
+        if idx >= REQ_PCNT { ERR = 11; return 0; }
+        let t = REQ_PTAG[idx];
+        if t == 3 || t == 4 { parse_i64_err(sl_as(REQ_PDAT[idx])) } else { ERR = 11; 0 }
+    }
+}
+#[inline(never)]
+fn p_u32(idx: usize) -> u32 {
+    let v = p_i64(idx);
+    if !ok() { return 0; }
+    if v < 0 || v > u32::MAX as i64 { err(12); 0 } else { v as u32 }
+}
+#[inline(never)]
+fn p_opt_i64(idx: usize, def: i64) -> i64 {
+    unsafe {
+        if idx >= REQ_PCNT { return def; }
+        let t = REQ_PTAG[idx];
+        if t != 3 && t != 4 { return def; }
+        let prev = ERR; ERR = 0;
+        let v = parse_i64_err(sl_as(REQ_PDAT[idx]));
+        let good = ERR == 0; ERR = prev;
+        if good { v } else { def }
+    }
+}
+fn p_opt_u32(idx: usize, def: u32) -> u32 {
+    let v = p_opt_i64(idx, def as i64);
+    if v >= 0 && v <= u32::MAX as i64 { v as u32 } else { def }
+}
+
+#[inline(never)]
 fn write_framed(tag: u8, payload: &[u8]) {
     let mut hdr = [0u8; 10];
     hdr[..5].copy_from_slice(RES_MAGIC);
@@ -345,1455 +470,1067 @@ fn write_framed(tag: u8, payload: &[u8]) {
     unsafe {
         host_response_reset();
         host_response_write(hdr.as_ptr() as i32, 10);
-        if !payload.is_empty() {
-            host_response_write(payload.as_ptr() as i32, payload.len() as i32);
-        }
+        if !payload.is_empty() { host_response_write(payload.as_ptr() as i32, payload.len() as i32); }
         host_response_finish(0);
     }
 }
-
 fn write_bool(v: bool) { write_framed(if v { 2 } else { 1 }, &[]); }
-fn write_i64(v: i64) {
-    let mut b = Buf::with_cap(24);
-    b.dec_i64(v);
-    write_framed(3, b.as_slice());
-}
-fn write_u64(v: u64) {
-    let mut b = Buf::with_cap(24);
-    b.dec_u64(v);
-    write_framed(3, b.as_slice());
-}
+#[inline(never)]
+fn write_i64(v: i64) { w_reset(24); w_idec(v); write_framed(3, w_sl()); }
+#[inline(never)]
+fn write_u64(v: u64) { w_reset(24); w_dec(v); write_framed(3, w_sl()); }
 fn write_str(s: &[u8]) { write_framed(4, s); }
+fn write_w() { write_framed(4, w_sl()); }
 
 #[inline(never)]
-fn kv_get(key: &[u8]) -> Option<&'static [u8]> {
-    let len = unsafe { host_kv_get_len(key.as_ptr() as i32, key.len() as i32) };
-    if len < 0 { return None; }
-    if len == 0 { return Some(&[]); }
-    let ptr = bump_alloc(len as usize);
-    let r = unsafe { host_kv_get(key.as_ptr() as i32, key.len() as i32, ptr as i32, len) };
-    if r < 0 { return None; }
-    Some(unsafe { slice::from_raw_parts(ptr, r as usize) })
-}
-
-fn kv_put(key: &[u8], val: &[u8]) -> Result<(), i32> {
-    let r = unsafe { host_kv_put(key.as_ptr() as i32, key.len() as i32, val.as_ptr() as i32, val.len() as i32) };
-    if r == 0 { Ok(()) } else { Err(60) }
-}
-
-fn kv_del(key: &[u8]) {
-    unsafe { host_kv_del(key.as_ptr() as i32, key.len() as i32); }
-}
-
-#[inline(never)]
-fn kv_put_tracked(meta: &mut Meta, key: &[u8], val: &[u8]) -> Result<(), i32> {
-    let prev = unsafe { host_kv_get_len(key.as_ptr() as i32, key.len() as i32) };
-    if prev < 0 {
-        meta.kv_entries = meta.kv_entries.saturating_add(1);
-        meta.kv_bytes = meta.kv_bytes.saturating_add((key.len() + val.len()) as u64);
-    } else {
-        let old = prev as u64;
-        let new = val.len() as u64;
-        if new >= old {
-            meta.kv_bytes = meta.kv_bytes.saturating_add(new - old);
-        } else {
-            meta.kv_bytes = meta.kv_bytes.saturating_sub(old - new);
-        }
-    }
-    kv_put(key, val)
-}
-
-fn caller_addr() -> &'static [u8] {
+fn caller_sl() -> Sl {
     let len = unsafe { host_caller_len() };
-    if len <= 0 { return &[]; }
+    if len <= 0 { return 0; }
     let ptr = bump_alloc(len as usize);
     let n = unsafe { host_caller_read(ptr as i32, len) };
-    if n <= 0 { return &[]; }
-    unsafe { slice::from_raw_parts(ptr, n as usize) }
+    if n <= 0 { 0 } else { (ptr as usize as u64) | ((n as u64) << 32) }
 }
-
-fn current_epoch() -> u64 {
-    let e = unsafe { host_epoch() };
-    if e < 0 { 0 } else { e as u64 }
-}
-
+fn current_epoch() -> u64 { let e = unsafe { host_epoch() }; if e < 0 { 0 } else { e as u64 } }
 #[inline(never)]
 fn emit_event(topic: &[u8], data: &[u8]) {
-    unsafe {
-        host_emit_event(topic.as_ptr() as i32, topic.len() as i32, data.as_ptr() as i32, data.len() as i32);
-    }
-}
-
-fn circle_invoke_small(method: &[u8], params: &[(u8, &[u8])]) -> Result<(u8, [u8; 96], usize), i32> {
-    let mut req = Buf::with_cap(64);
-    req.ext(REQ_MAGIC);
-    req.ext(&(method.len() as u16).to_be_bytes());
-    req.ext(method);
-    req.ext(&(params.len() as u16).to_be_bytes());
-    for &(tag, data) in params {
-        req.push(tag);
-        req.ext(&(data.len() as u32).to_be_bytes());
-        req.ext(data);
-    }
-    let mut out = [0u8; 112];
-    let n = unsafe {
-        host_circle_invoke(
-            req.ptr as i32,
-            req.len as i32,
-            out.as_mut_ptr() as i32,
-            out.len() as i32,
-        )
-    };
-    if n < 10 || &out[..5] != RES_MAGIC {
-        return Err(50);
-    }
-    let tag = out[5];
-    let plen = u32::from_be_bytes([out[6], out[7], out[8], out[9]]) as usize;
-    if 10 + plen != n as usize || plen > 96 {
-        return Err(51);
-    }
-    let mut body = [0u8; 96];
-    body[..plen].copy_from_slice(&out[10..10 + plen]);
-    Ok((tag, body, plen))
+    unsafe { host_emit_event(topic.as_ptr() as i32, topic.len() as i32, data.as_ptr() as i32, data.len() as i32); }
 }
 
 #[inline(never)]
-fn trim_ws(mut s: &[u8]) -> &[u8] {
-    while !s.is_empty() && matches!(s[0], b' ' | b'\t' | b'\r' | b'\n') { s = &s[1..]; }
-    while !s.is_empty() && matches!(s[s.len() - 1], b' ' | b'\t' | b'\r' | b'\n') { s = &s[..s.len() - 1]; }
-    s
-}
-
-fn parse_i64(s: &[u8]) -> Option<i64> {
-    if s.is_empty() { return None; }
-    let (neg, st) = if s[0] == b'-' { (true, 1) } else { (false, 0) };
-    if st >= s.len() { return None; }
-    let mut acc: i64 = 0;
-    for &b in &s[st..] {
-        if !b.is_ascii_digit() { return None; }
-        let d = (b - b'0') as i64;
-        acc = acc.checked_mul(10)?;
-        acc = if neg { acc.checked_sub(d)? } else { acc.checked_add(d)? };
-    }
-    Some(acc)
-}
-
-fn parse_u64(s: &[u8]) -> Option<u64> {
-    let v = parse_i64(s)?;
-    if v < 0 { None } else { Some(v as u64) }
-}
-
-#[inline(never)]
-fn param_bytes<'a>(req: &Request<'a>, idx: usize) -> Result<&'a [u8], i32> {
-    if idx >= req.pcnt { return Err(10); }
-    match req.params[idx].tag {
-        4 => Ok(req.params[idx].data),
-        0 => Ok(&[]),
-        _ => Err(10),
-    }
-}
-
-#[inline(never)]
-fn param_opt_bytes<'a>(req: &Request<'a>, idx: usize) -> &'a [u8] {
-    if idx < req.pcnt && req.params[idx].tag == 4 { req.params[idx].data } else { &[] }
-}
-
-#[inline(never)]
-fn param_i64(req: &Request, idx: usize) -> Result<i64, i32> {
-    if idx >= req.pcnt { return Err(11); }
-    let p = req.params[idx];
-    if p.tag == 3 || p.tag == 4 { parse_i64(p.data).ok_or(11) } else { Err(11) }
-}
-
-#[inline(never)]
-fn param_u32(req: &Request, idx: usize) -> Result<u32, i32> {
-    let v = param_i64(req, idx)?;
-    if v < 0 || v > u32::MAX as i64 { Err(12) } else { Ok(v as u32) }
-}
-
-fn param_opt_u32(req: &Request, idx: usize, def: u32) -> u32 {
-    let v = param_opt_i64(req, idx, def as i64);
-    if v >= 0 && v <= u32::MAX as i64 { v as u32 } else { def }
-}
-
-fn param_opt_i64(req: &Request, idx: usize, def: i64) -> i64 {
-    if idx >= req.pcnt { return def; }
-    let p = req.params[idx];
-    if p.tag == 3 || p.tag == 4 { parse_i64(p.data).unwrap_or(def) } else { def }
-}
-
 fn is_valid_addr(b: &[u8]) -> bool {
     if b.len() != 47 || &b[..3] != b"oct" { return false; }
     for &c in &b[3..] {
-        let ok = (b'1'..=b'9').contains(&c)
-            || (b'A'..=b'H').contains(&c)
-            || (b'J'..=b'N').contains(&c)
-            || (b'P'..=b'Z').contains(&c)
-            || (b'a'..=b'k').contains(&c)
-            || (b'm'..=b'z').contains(&c);
+        let ok = (b'1'..=b'9').contains(&c) || (b'A'..=b'H').contains(&c)
+            || (b'J'..=b'N').contains(&c) || (b'P'..=b'Z').contains(&c)
+            || (b'a'..=b'k').contains(&c) || (b'm'..=b'z').contains(&c);
         if !ok { return false; }
     }
     true
 }
 
-fn has_dotdot(s: &[u8]) -> bool {
-    let mut i = 0;
-    while i + 1 < s.len() {
-        if s[i] == b'.' && s[i + 1] == b'.' { return true; }
-        i += 1;
-    }
-    false
-}
-
+#[inline(never)]
 fn is_valid_media(s: &[u8]) -> bool {
     if s.is_empty() { return true; }
-    if s.len() > 256 || has_dotdot(s) { return false; }
-    for &b in s {
+    if s.len() > 256 { return false; }
+    for i in 0..s.len() {
+        let b = s[i];
         if b < 0x20 || b == 0x7f || b == b'<' || b == b'>' || b == b'"' || b == b'\\' { return false; }
+        if i + 1 < s.len() && b == b'.' && s[i + 1] == b'.' { return false; }
     }
-    if (s.len() > 7 && &s[..7] == b"/media/") || (s.len() > 4 && &s[..4] == b"/kv/") { return true; }
-    if s.len() > 57 && &s[..6] == b"oct://" && is_valid_addr(&s[6..53]) {
-        let rest = &s[53..];
-        return (rest.len() > 7 && &rest[..7] == b"/media/") || (rest.len() > 4 && &rest[..4] == b"/kv/");
-    }
-    false
+    let rest = if s.len() > 57 && &s[..6] == b"oct://" && is_valid_addr(&s[6..53]) { &s[53..] } else { s };
+    (rest.len() > 7 && &rest[..7] == b"/media/") || (rest.len() > 4 && &rest[..4] == b"/kv/")
 }
 
 #[inline(never)]
-fn key_ids(p: u8, ids: &[u32]) -> Buf {
-    let mut k = Buf::with_cap(28);
-    k.push(p);
-    for (i, &v) in ids.iter().enumerate() {
-        if i > 0 { k.push(b':'); }
-        k.dec_u64(v as u64);
-    }
-    k
-}
-fn key_num(prefix: u8, n: u32) -> Buf { key_ids(prefix, &[n]) }
-fn key_pair(prefix: u8, a: u32, b: u32) -> Buf { key_ids(prefix, &[a, b]) }
-fn key_vote(tt: u8, tid: u32, seq: u32) -> Buf { key_ids(b'v', &[tt as u32, tid, seq]) }
-
-#[inline(never)]
-fn key_pref(p: u8, addr: &[u8]) -> Buf {
-    let mut k = Buf::with_cap(1 + addr.len());
-    k.push(p);
-    k.ext(addr);
-    k
-}
-
-fn bucket_start(key: &[u8], extra: usize) -> Buf {
-    if let Some(raw) = kv_get(key) {
-        if raw.len() >= 2 {
-            let mut w = Buf::with_cap(raw.len() + extra);
-            let old_cnt = u16::from_le_bytes([raw[0], raw[1]]);
-            w.u16(old_cnt.saturating_add(1));
-            w.ext(&raw[2..]);
-            return w;
-        }
-    }
-    let mut w = Buf::with_cap(extra);
-    w.u16(1);
-    w
-}
-
-fn dup(s: &[u8]) -> &'static [u8] {
-    if s.is_empty() { return &[]; }
+fn dup_sl(s: &[u8]) -> Sl {
+    if s.is_empty() { return 0; }
     let p = bump_alloc(s.len());
-    unsafe {
-        ptr::copy_nonoverlapping(s.as_ptr(), p, s.len());
-        slice::from_raw_parts(p, s.len())
-    }
+    unsafe { ptr::copy_nonoverlapping(s.as_ptr(), p, s.len()); }
+    (p as usize as u64) | ((s.len() as u64) << 32)
 }
+fn dup(s: &[u8]) -> &'static [u8] { sl_as(dup_sl(s)) }
 
-fn target_author(tt: u32, tid: u32, seq: u32) -> Result<&'static [u8], i32> {
-    if tt == 0 {
-        Ok(Thread::load(tid).ok_or(161)?.author)
-    } else if tt == 1 {
-        if seq == 0 { return Err(162); }
-        let mut items = [empty_reply(); 16];
-        let cnt = load_replies_bucket(tid, (seq - 1) / REPLY_BUCKET, &mut items);
-        for i in 0..cnt {
-            if items[i].seq == seq { return Ok(items[i].author); }
+#[inline(never)]
+fn w_bucket_start(extra: usize) {
+    if let Some(raw) = k_get_opt() {
+        if raw.len() >= 2 {
+            w_reset(raw.len() + extra);
+            w_u16(u16::from_le_bytes([raw[0], raw[1]]).saturating_add(1));
+            w_ext(&raw[2..]);
+            return;
         }
-        Err(163)
-    } else {
-        Err(164)
     }
+    w_reset(extra); w_u16(1);
 }
 
-fn resolve_actor(caller: &'static [u8]) -> &'static [u8] {
-    let k = key_pref(b'd', caller);
-    if let Some(main) = kv_get(k.as_slice()) {
-        if is_valid_addr(main) { return main; }
-    }
-    caller
-}
-
-fn is_member_allowed(meta: &Meta, actor: &[u8], role: u8) -> bool {
-    if !meta.gated || role >= 1 || actor == meta.owner { return true; }
-    let k = key_pref(b'a', actor);
-    matches!(kv_get(k.as_slice()), Some(v) if !v.is_empty() && v[0] != 0)
+#[inline(never)]
+fn circle_invoke_sl(method: &[u8], p0_tag: u8, p0: &[u8], p1_tag: u8, p1: &[u8], pcnt: u16) -> Sl {
+    w_reset(64 + p0.len() + p1.len());
+    w_ext(REQ_MAGIC); w_ext(&(method.len() as u16).to_be_bytes()); w_ext(method); w_ext(&pcnt.to_be_bytes());
+    if pcnt >= 1 { w_u8(p0_tag); w_ext(&(p0.len() as u32).to_be_bytes()); w_ext(p0); }
+    if pcnt >= 2 { w_u8(p1_tag); w_ext(&(p1.len() as u32).to_be_bytes()); w_ext(p1); }
+    let out = bump_alloc(112);
+    let n = unsafe { host_circle_invoke(W_PTR as i32, W_LEN as i32, out as i32, 112) };
+    let buf = unsafe { slice::from_raw_parts(out, 112) };
+    if n < 10 || &buf[..5] != RES_MAGIC { err(50); return 0; }
+    let tag = buf[5];
+    let plen = u32::from_be_bytes([buf[6], buf[7], buf[8], buf[9]]) as usize;
+    if 10 + plen != n as usize || plen > 96 { err(51); return 0; }
+    unsafe { REQ_PTAG[7] = tag; }
+    sl_pack(&buf[10..10 + plen])
 }
 
 struct Meta {
-    initialized: bool,
-    archived: bool,
-    shard_index: u32,
-    thread_count: u32,
-    post_count: u32,
-    flag_count: u32,
-    mod_count: u32,
-    user_count: u32,
-    kv_entries: u32,
-    kv_bytes: u64,
-    owner: &'static [u8],
-    title: &'static [u8],
-    desc: &'static [u8],
-    cats: &'static [u8],
-    prev: &'static [u8],
-    next: &'static [u8],
-    privacy_mode: u8,
-    gated: bool,
-    salt: &'static [u8],
-    media_count: u32,
+    initialized: bool, archived: bool, shard_index: u32,
+    thread_count: u32, post_count: u32, flag_count: u32, mod_count: u32,
+    user_count: u32, kv_entries: u32, kv_bytes: u64,
+    owner: &'static [u8], title: &'static [u8], desc: &'static [u8],
+    cats: &'static [u8], prev: &'static [u8], next: &'static [u8],
+    privacy_mode: u8, gated: bool, salt: &'static [u8], media_count: u32,
+}
+static mut META: Meta = Meta {
+    initialized: false, archived: false, shard_index: 1,
+    thread_count: 0, post_count: 0, flag_count: 0, mod_count: 0,
+    user_count: 0, kv_entries: 0, kv_bytes: 0,
+    owner: &[], title: &[], desc: &[], cats: b"General",
+    prev: &[], next: &[], privacy_mode: 0, gated: false, salt: &[], media_count: 0,
+};
+#[inline(always)]
+fn meta_mut() -> &'static mut Meta { unsafe { &mut *ptr::addr_of_mut!(META) } }
+
+#[inline(never)]
+fn load_meta() {
+    let m = meta_mut();
+    m.initialized = false; m.archived = false; m.shard_index = 1;
+    m.thread_count = 0; m.post_count = 0; m.flag_count = 0; m.mod_count = 0;
+    m.user_count = 0; m.kv_entries = 0; m.kv_bytes = 0;
+    m.owner = &[]; m.title = &[]; m.desc = &[]; m.cats = b"General";
+    m.prev = &[]; m.next = &[]; m.privacy_mode = 0; m.gated = false; m.salt = &[]; m.media_count = 0;
+    k_set(b"m");
+    if !r_kv() { return; }
+    let (init, arch) = (r_u8(), r_u8());
+    let (si, tc, pc, fc, mc, uc, ke, kb) = (r_u32(), r_u32(), r_u32(), r_u32(), r_u32(), r_u32(), r_u32(), r_u64());
+    let (ow, ti, de, ca, pr, nx) = (r_bstr(), r_bstr(), r_bstr(), r_bstr(), r_bstr(), r_bstr());
+    if !r_ok() { return; }
+    m.initialized = init != 0; m.archived = arch != 0; m.shard_index = si;
+    m.thread_count = tc; m.post_count = pc; m.flag_count = fc; m.mod_count = mc;
+    m.user_count = uc; m.kv_entries = ke; m.kv_bytes = kb;
+    m.owner = ow; m.title = ti; m.desc = de; m.cats = ca; m.prev = pr; m.next = nx;
+    m.privacy_mode = r_u8(); m.gated = r_u8() != 0; m.salt = r_bstr(); m.media_count = r_u32();
 }
 
-impl Meta {
-    fn empty() -> Self {
-        Self {
-            initialized: false, archived: false, shard_index: 1,
-            thread_count: 0, post_count: 0, flag_count: 0, mod_count: 0,
-            user_count: 0, kv_entries: 0, kv_bytes: 0,
-            owner: &[], title: &[], desc: &[],
-            cats: b"General", prev: &[], next: &[],
-            privacy_mode: 0, gated: false, salt: &[], media_count: 0,
+#[inline(never)]
+fn save_meta() -> bool {
+    let m = meta_mut();
+    w_reset(288);
+    w_u8(m.initialized as u8); w_u8(m.archived as u8);
+    w_u32(m.shard_index); w_u32(m.thread_count); w_u32(m.post_count);
+    w_u32(m.flag_count); w_u32(m.mod_count); w_u32(m.user_count);
+    w_u32(m.kv_entries); w_u64(m.kv_bytes);
+    w_bstr(m.owner); w_bstr(m.title); w_bstr(m.desc);
+    w_bstr(m.cats); w_bstr(m.prev); w_bstr(m.next);
+    w_u8(m.privacy_mode); w_u8(m.gated as u8); w_bstr(m.salt); w_u32(m.media_count);
+    k_set(b"m"); k_put_bytes(w_sl(), false)
+}
+
+fn finish_bool() { if save_meta() { write_bool(true); } }
+
+fn cat_count() -> u32 {
+    let mut cnt = 0u32;
+    for part in meta_mut().cats.split(|&b| b == b'\n') { if !part.is_empty() { cnt += 1; } }
+    cnt
+}
+
+struct Policy {
+    reg_cd: u32, post_cd: u32, min_rep_topic: i32, min_rep_media: i32,
+    min_rep_vote: i32, flags: u8, max_media_kb: u16,
+}
+static mut POL: Policy = Policy {
+    reg_cd: 0, post_cd: 0, min_rep_topic: 0, min_rep_media: 0, min_rep_vote: 0, flags: 0, max_media_kb: 0,
+};
+#[inline(always)]
+fn pol_mut() -> &'static mut Policy { unsafe { &mut *ptr::addr_of_mut!(POL) } }
+
+#[inline(never)]
+fn load_policy() {
+    let p = pol_mut();
+    p.reg_cd = 0; p.post_cd = 0; p.min_rep_topic = 0; p.min_rep_media = 0;
+    p.min_rep_vote = 0; p.flags = 0; p.max_media_kb = 0;
+    k_set(b"cfg");
+    if r_kv() {
+        let (a, b, c, d, e, f, g) = (r_u32(), r_u32(), r_i32(), r_i32(), r_i32(), r_u8(), r_u16());
+        if r_ok() {
+            p.reg_cd = a; p.post_cd = b; p.min_rep_topic = c; p.min_rep_media = d;
+            p.min_rep_vote = e; p.flags = f; p.max_media_kb = g;
         }
     }
+}
 
-    #[inline(never)]
-    fn load() -> Self {
-        let Some(raw) = kv_get(b"m") else { return Self::empty(); };
-        let mut r = BinR::new(raw);
-        let init = r.u8();
-        let arch = r.u8();
-        let shard_index = r.u32();
-        let thread_count = r.u32();
-        let post_count = r.u32();
-        let flag_count = r.u32();
-        let mod_count = r.u32();
-        let user_count = r.u32();
-        let kv_entries = r.u32();
-        let kv_bytes = r.u64();
-        let owner = r.bstr();
-        let title = r.bstr();
-        let desc = r.bstr();
-        let cats = r.bstr();
-        let prev = r.bstr();
-        let next = r.bstr();
-        if !r.ok { return Self::empty(); }
-        let privacy_mode = r.u8();
-        let gated = r.u8() != 0;
-        let salt = r.bstr();
-        let media_count = r.u32();
-        Self {
-            initialized: init != 0, archived: arch != 0, shard_index,
-            thread_count, post_count, flag_count, mod_count, user_count,
-            kv_entries, kv_bytes, owner, title, desc, cats, prev, next,
-            privacy_mode, gated, salt, media_count,
-        }
-    }
+#[inline(never)]
+fn save_policy() -> bool {
+    let p = pol_mut();
+    w_reset(24);
+    w_u32(p.reg_cd); w_u32(p.post_cd);
+    w_i32(p.min_rep_topic); w_i32(p.min_rep_media); w_i32(p.min_rep_vote);
+    w_u8(p.flags); w_u16(p.max_media_kb);
+    k_set(b"cfg"); k_put_w()
+}
 
-    #[inline(never)]
-    fn save(&self) -> Result<(), i32> {
-        let mut w = Buf::with_cap(288);
-        w.u8(if self.initialized { 1 } else { 0 });
-        w.u8(if self.archived { 1 } else { 0 });
-        w.u32(self.shard_index);
-        w.u32(self.thread_count);
-        w.u32(self.post_count);
-        w.u32(self.flag_count);
-        w.u32(self.mod_count);
-        w.u32(self.user_count);
-        w.u32(self.kv_entries);
-        w.u64(self.kv_bytes);
-        w.bstr(self.owner);
-        w.bstr(self.title);
-        w.bstr(self.desc);
-        w.bstr(self.cats);
-        w.bstr(self.prev);
-        w.bstr(self.next);
-        w.u8(self.privacy_mode);
-        w.u8(if self.gated { 1 } else { 0 });
-        w.bstr(self.salt);
-        w.u32(self.media_count);
-        kv_put(b"m", w.as_slice())
-    }
+fn eff_media_kb() -> u16 { let v = pol_mut().max_media_kb; if v == 0 { 60 } else { v.clamp(8, 60) } }
 
-    fn cat_count(&self) -> u32 {
-        let mut cnt = 0u32;
-        for part in self.cats.split(|&b| b == b'\n') {
-            if !part.is_empty() { cnt += 1; }
-        }
-        cnt
+struct User {
+    exists: bool, role: u8, banned: bool, indexed: bool,
+    joined: u64, last_post: u64, rep: i32, posts: u32,
+    tips_in: u64, tips_out: u64, name: &'static [u8], bio: &'static [u8],
+}
+const EMPTY_USER: User = User {
+    exists: false, role: 0, banned: false, indexed: false,
+    joined: 0, last_post: 0, rep: 0, posts: 0, tips_in: 0, tips_out: 0, name: &[], bio: &[],
+};
+static mut USR: User = EMPTY_USER;
+static mut USR2: User = EMPTY_USER;
+
+fn user_index_count() -> u32 {
+    k_set(b"uc");
+    if let Some(raw) = k_get_opt() {
+        if raw.len() >= 4 { return u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]); }
     }
+    0
+}
+
+#[inline(never)]
+fn append_user_index(addr: &[u8]) -> bool {
+    if !is_valid_addr(addr) { return true; }
+    let idx = user_index_count();
+    k_num(b'U', idx / USER_BUCKET);
+    if let Some(raw) = k_get_opt() { w_reset(raw.len() + 47); w_ext(raw); } else { w_reset(64); }
+    w_ext(addr);
+    if !k_put_w() { return false; }
+    k_set(b"uc"); k_put_bytes(&(idx + 1).to_le_bytes(), true)
+}
+
+#[inline(never)]
+fn load_user_into(addr: &[u8], dst: &mut User) {
+    *dst = EMPTY_USER;
+    k_pref(b'u', addr);
+    if !r_kv() { return; }
+    let (role, uf, joined, rep, posts, ti, to) = (r_u8(), r_u8(), r_u64(), r_i32(), r_u32(), r_u64(), r_u64());
+    let (name, bio) = (r_bstr(), r_bstr());
+    if !r_ok() { return; }
+    let lp = if unsafe { R_I + 8 <= R_LEN } { r_u64() } else { 0 };
+    dst.exists = true; dst.role = role; dst.banned = (uf & 1) != 0; dst.indexed = (uf & 2) != 0;
+    dst.joined = joined; dst.last_post = lp; dst.rep = rep; dst.posts = posts;
+    dst.tips_in = ti; dst.tips_out = to; dst.name = name; dst.bio = bio;
+}
+
+#[inline(never)]
+fn save_user(u: &mut User, addr: &[u8], ep: u64) -> bool {
+    let m = meta_mut();
+    if !u.exists { u.exists = true; u.joined = ep; m.user_count = m.user_count.saturating_add(1); }
+    if !u.indexed && is_valid_addr(addr) { u.indexed = true; if !append_user_index(addr) { return false; } }
+    w_reset(72 + u.name.len() + u.bio.len());
+    w_u8(u.role); w_u8((u.banned as u8) | ((u.indexed as u8) << 1));
+    w_u64(u.joined); w_i32(u.rep); w_u32(u.posts);
+    w_u64(u.tips_in); w_u64(u.tips_out);
+    w_bstr(u.name); w_bstr(u.bio); w_u64(u.last_post);
+    k_pref(b'u', addr); k_put_w()
+}
+
+#[inline(never)]
+fn enforce_policy(u: &User, ep: u64, kind: u8, has_media: bool) -> bool {
+    load_policy();
+    let p = pol_mut();
+    if (p.flags & 4) != 0 && u.role < 2 { err(250); return false; }
+    if kind == 4 { if (p.flags & 2) != 0 && u.role < 2 { err(251); return false; } return true; }
+    if u.role >= 1 { return true; }
+    if kind <= 3 && p.reg_cd > 0 && u.exists && ep < u.joined.saturating_add(p.reg_cd as u64) { err(252); return false; }
+    if kind <= 1 && p.post_cd > 0 && u.last_post > 0 && ep < u.last_post.saturating_add(p.post_cd as u64) { err(253); return false; }
+    if kind == 0 && u.rep < p.min_rep_topic { err(254); return false; }
+    if kind == 2 || has_media {
+        if (p.flags & 1) != 0 { err(256); return false; }
+        if u.rep < p.min_rep_media { err(255); return false; }
+    }
+    if kind == 3 && u.rep < p.min_rep_vote { err(257); return false; }
+    true
 }
 
 struct Thread {
-    tid: u32,
-    cat: u16,
-    created: u64,
-    edited: u64,
-    flags: u8,
-    score: i32,
-    tips: u64,
-    replies: u32,
-    author: &'static [u8],
-    title: &'static [u8],
-    body: &'static [u8],
-    media: &'static [u8],
+    tid: u32, cat: u16, created: u64, edited: u64, flags: u8,
+    score: i32, tips: u64, replies: u32,
+    author: &'static [u8], title: &'static [u8], body: &'static [u8], media: &'static [u8],
+}
+static mut THR: Thread = Thread {
+    tid: 0, cat: 0, created: 0, edited: 0, flags: 0, score: 0, tips: 0, replies: 0,
+    author: &[], title: &[], body: &[], media: &[],
+};
+#[inline(always)]
+fn thr_mut() -> &'static mut Thread { unsafe { &mut *ptr::addr_of_mut!(THR) } }
+
+#[inline(never)]
+fn load_thread(tid: u32) -> bool {
+    k_num(b't', tid);
+    if !r_kv() { return false; }
+    let t = thr_mut();
+    t.tid = r_u32(); t.cat = r_u16(); t.created = r_u64(); t.edited = r_u64();
+    t.flags = r_u8(); t.score = r_i32(); t.tips = r_u64(); t.replies = r_u32();
+    t.author = r_bstr(); t.title = r_bstr(); t.body = r_bstr(); t.media = r_bstr();
+    r_ok()
 }
 
-impl Thread {
-    #[inline(never)]
-    fn load(tid: u32) -> Option<Self> {
-        let k = key_num(b't', tid);
-        let raw = kv_get(k.as_slice())?;
-        let mut r = BinR::new(raw);
-        let th = Self {
-            tid: r.u32(), cat: r.u16(), created: r.u64(), edited: r.u64(),
-            flags: r.u8(), score: r.i32(), tips: r.u64(), replies: r.u32(),
-            author: r.bstr(), title: r.bstr(), body: r.bstr(), media: r.bstr(),
-        };
-        if r.ok { Some(th) } else { None }
-    }
-
-    #[inline(never)]
-    fn save(&self, meta: &mut Meta) -> Result<(), i32> {
-        let mut w = Buf::with_cap(128 + self.title.len() + self.body.len());
-        w.u32(self.tid); w.u16(self.cat); w.u64(self.created); w.u64(self.edited);
-        w.u8(self.flags); w.i32(self.score); w.u64(self.tips); w.u32(self.replies);
-        w.bstr(self.author); w.bstr(self.title); w.bstr(self.body); w.bstr(self.media);
-        let k = key_num(b't', self.tid);
-        kv_put_tracked(meta, k.as_slice(), w.as_slice())
-    }
-
-    fn locked(&self) -> bool { (self.flags & 1) != 0 }
-    fn pinned(&self) -> bool { (self.flags & 2) != 0 }
-    fn hidden(&self) -> bool { (self.flags & 4) != 0 }
+#[inline(never)]
+fn save_thread() -> bool {
+    let t = thr_mut();
+    w_reset(128 + t.title.len() + t.body.len());
+    w_u32(t.tid); w_u16(t.cat); w_u64(t.created); w_u64(t.edited);
+    w_u8(t.flags); w_i32(t.score); w_u64(t.tips); w_u32(t.replies);
+    w_bstr(t.author); w_bstr(t.title); w_bstr(t.body); w_bstr(t.media);
+    k_num(b't', t.tid); k_put_w()
 }
 
 #[derive(Copy, Clone)]
-struct Reply<'a> {
-    seq: u32,
-    parent: u32,
-    created: u64,
-    edited: u64,
-    hidden: bool,
-    score: i32,
-    tips: u64,
-    author: &'a [u8],
-    body: &'a [u8],
-    media: &'a [u8],
+struct Reply {
+    seq: u32, parent: u32, created: u64, edited: u64, hidden: bool,
+    score: i32, tips: u64, author: &'static [u8], body: &'static [u8], media: &'static [u8],
+}
+const EMPTY_REPLY: Reply = Reply {
+    seq: 0, parent: 0, created: 0, edited: 0, hidden: false,
+    score: 0, tips: 0, author: &[], body: &[], media: &[],
+};
+static mut REPLIES: [Reply; 16] = [EMPTY_REPLY; 16];
+fn replies_slice(cnt: usize) -> &'static [Reply] {
+    unsafe { slice::from_raw_parts(ptr::addr_of!(REPLIES) as *const Reply, cnt) }
+}
+fn replies_mut(cnt: usize) -> &'static mut [Reply] {
+    unsafe { slice::from_raw_parts_mut(ptr::addr_of_mut!(REPLIES) as *mut Reply, cnt) }
 }
 
 #[inline(never)]
-fn load_replies_bucket(tid: u32, bucket: u32, out: &mut [Reply<'static>; 16]) -> usize {
-    let k = key_pair(b'p', tid, bucket);
-    let Some(raw) = kv_get(k.as_slice()) else { return 0; };
-    let mut r = BinR::new(raw);
-    let n = (r.u16() as usize).min(16);
-    if !r.ok { return 0; }
+fn load_replies_bucket(tid: u32, bucket: u32) -> usize {
+    k_pair(b'p', tid, bucket);
+    if !r_kv() { return 0; }
+    let n = (r_u16() as usize).min(16);
+    if !r_ok() { return 0; }
+    let out = replies_mut(16);
     let mut got = 0;
     for i in 0..n {
         let item = Reply {
-            seq: r.u32(), parent: r.u32(), created: r.u64(), edited: r.u64(),
-            hidden: r.u8() != 0, score: r.i32(), tips: r.u64(),
-            author: r.bstr(), body: r.bstr(), media: r.bstr(),
+            seq: r_u32(), parent: r_u32(), created: r_u64(), edited: r_u64(),
+            hidden: r_u8() != 0, score: r_i32(), tips: r_u64(),
+            author: r_bstr(), body: r_bstr(), media: r_bstr(),
         };
-        if !r.ok { break; }
-        out[i] = item;
-        got += 1;
+        if !r_ok() { break; }
+        out[i] = item; got += 1;
     }
     got
-}
-
-fn empty_reply() -> Reply<'static> {
-    Reply { seq: 0, parent: 0, created: 0, edited: 0, hidden: false, score: 0, tips: 0, author: &[], body: &[], media: &[] }
 }
 
 #[inline(never)]
-fn save_replies_bucket(meta: &mut Meta, tid: u32, bucket: u32, items: &[Reply]) -> Result<(), i32> {
-    let mut w = Buf::with_cap(256);
-    w.u16(items.len() as u16);
-    for it in items {
-        w.u32(it.seq); w.u32(it.parent); w.u64(it.created); w.u64(it.edited);
-        w.u8(if it.hidden { 1 } else { 0 }); w.i32(it.score); w.u64(it.tips);
-        w.bstr(it.author); w.bstr(it.body); w.bstr(it.media);
+fn save_replies_bucket(tid: u32, bucket: u32, cnt: usize) -> bool {
+    w_reset(256); w_u16(cnt as u16);
+    for it in replies_slice(cnt) {
+        w_u32(it.seq); w_u32(it.parent); w_u64(it.created); w_u64(it.edited);
+        w_u8(it.hidden as u8); w_i32(it.score); w_u64(it.tips);
+        w_bstr(it.author); w_bstr(it.body); w_bstr(it.media);
     }
-    let k = key_pair(b'p', tid, bucket);
-    kv_put_tracked(meta, k.as_slice(), w.as_slice())
+    k_pair(b'p', tid, bucket); k_put_w()
 }
 
-struct User {
-    exists: bool,
-    role: u8,
-    banned: bool,
-    joined: u64,
-    rep: i32,
-    posts: u32,
-    tips_in: u64,
-    tips_out: u64,
-    name: &'static [u8],
-    bio: &'static [u8],
+#[inline(never)]
+fn target_author_sl(tt: u32, tid: u32, seq: u32) -> Sl {
+    if tt == 0 {
+        if !load_thread(tid) { err(161); return 0; }
+        return sl_pack(thr_mut().author);
+    }
+    if tt == 1 && seq > 0 {
+        let cnt = load_replies_bucket(tid, (seq - 1) / REPLY_BUCKET);
+        for it in replies_slice(cnt) { if it.seq == seq { return sl_pack(it.author); } }
+        err(163); return 0;
+    }
+    err(164); 0
 }
 
-impl User {
-    fn empty() -> Self {
-        Self {
-            exists: false, role: 0, banned: false, joined: 0, rep: 0,
-            posts: 0, tips_in: 0, tips_out: 0, name: &[], bio: &[],
-        }
-    }
-
-    #[inline(never)]
-    fn load(addr: &[u8]) -> Self {
-        let k = key_pref(b'u', addr);
-        let Some(raw) = kv_get(k.as_slice()) else { return Self::empty(); };
-        let mut r = BinR::new(raw);
-        let u = Self {
-            exists: true, role: r.u8(), banned: r.u8() != 0, joined: r.u64(),
-            rep: r.i32(), posts: r.u32(), tips_in: r.u64(), tips_out: r.u64(),
-            name: r.bstr(), bio: r.bstr(),
-        };
-        if r.ok { u } else { Self::empty() }
-    }
-
-    #[inline(never)]
-    fn save(&mut self, meta: &mut Meta, addr: &[u8], ep: u64) -> Result<(), i32> {
-        if !self.exists {
-            self.exists = true;
-            self.joined = ep;
-            meta.user_count = meta.user_count.saturating_add(1);
-        }
-        let mut w = Buf::with_cap(64 + self.name.len() + self.bio.len());
-        w.u8(self.role); w.u8(if self.banned { 1 } else { 0 });
-        w.u64(self.joined); w.i32(self.rep); w.u32(self.posts);
-        w.u64(self.tips_in); w.u64(self.tips_out);
-        w.bstr(self.name); w.bstr(self.bio);
-        let k = key_pref(b'u', addr);
-        kv_put_tracked(meta, k.as_slice(), w.as_slice())
-    }
+fn is_member_allowed(actor: &[u8], role: u8) -> bool {
+    let m = meta_mut();
+    if !m.gated || role >= 1 || actor == m.owner { return true; }
+    k_pref(b'a', actor);
+    matches!(k_get_opt(), Some(v) if !v.is_empty() && v[0] != 0)
 }
 
+#[inline(never)]
+fn require_open(actor: &[u8]) -> bool {
+    let m = meta_mut();
+    if !m.initialized { err(100); return false; }
+    if m.archived { err(101); return false; }
+    if !is_valid_addr(actor) { err(102); return false; }
+    let u = unsafe { &mut *ptr::addr_of_mut!(USR) };
+    load_user_into(actor, u);
+    if u.banned { err(103); return false; }
+    if !is_member_allowed(actor, u.role) { err(104); return false; }
+    true
+}
+
+#[inline(never)]
+fn require_role(caller: &[u8], min_role: u8) -> bool {
+    if !require_open(caller) { return false; }
+    if unsafe { USR.role } < min_role { err(190); return false; }
+    true
+}
+
+#[inline(never)]
 fn load_pins(out: &mut [u32; 16]) -> usize {
-    let Some(raw) = kv_get(b"pins") else { return 0; };
-    let mut r = BinR::new(raw);
-    let n = (r.u16() as usize).min(16);
-    if !r.ok { return 0; }
+    k_set(b"pins");
+    if !r_kv() { return 0; }
+    let n = (r_u16() as usize).min(16);
+    if !r_ok() { return 0; }
     let mut got = 0;
-    for i in 0..n {
-        let tid = r.u32();
-        if !r.ok { break; }
-        out[i] = tid;
-        got += 1;
-    }
+    for i in 0..n { let tid = r_u32(); if !r_ok() { break; } out[i] = tid; got += 1; }
     got
 }
 
-fn save_pins(meta: &mut Meta, pins: &[u32]) -> Result<(), i32> {
-    let mut w = Buf::with_cap(2 + pins.len() * 4);
-    w.u16(pins.len() as u16);
-    for &t in pins { w.u32(t); }
-    kv_put_tracked(meta, b"pins", w.as_slice())
-}
-
-fn clean_cats(raw: &[u8]) -> Result<Buf, i32> {
-    if raw.len() > 512 { return Err(21); }
-    let mut out = Buf::with_cap(raw.len() + 1);
+#[inline(never)]
+fn clean_cats_sl(raw: &[u8]) -> Sl {
+    if raw.len() > 512 { err(21); return 0; }
+    w_reset(raw.len() + 1);
     let mut cnt = 0usize;
     for part in raw.split(|&b| b == b'\n' || b == b',') {
         let t = trim_ws(part);
         if t.is_empty() { continue; }
-        if t.len() > 32 || cnt >= 16 { return Err(22); }
-        if out.len > 0 { out.push(b'\n'); }
-        out.ext(t);
-        cnt += 1;
+        if t.len() > 32 || cnt >= 16 { err(22); return 0; }
+        if unsafe { W_LEN } > 0 { w_u8(b'\n'); }
+        w_ext(t); cnt += 1;
     }
-    if cnt == 0 { return Err(23); }
-    Ok(out)
-}
-
-fn append_mod_log(meta: &mut Meta, ep: u64, action: &[u8], target: &[u8], actor: &[u8], note: &[u8]) -> Result<(), i32> {
-    meta.mod_count = meta.mod_count.saturating_add(1);
-    let mid = meta.mod_count;
-    let bucket = (mid - 1) / MOD_BUCKET;
-    let k = key_num(b'l', bucket);
-    let mut w = bucket_start(k.as_slice(), 256);
-    w.u32(mid); w.u64(ep); w.bstr(action); w.bstr(target); w.bstr(actor); w.bstr(note);
-    kv_put_tracked(meta, k.as_slice(), w.as_slice())?;
-    let mut ev = Buf::with_cap(64);
-    ev.dec_u64(mid as u64); ev.push(b':'); ev.ext(action); ev.push(b':'); ev.ext(target);
-    emit_event(b"ModAction", ev.as_slice());
-    Ok(())
+    if cnt == 0 { err(23); return 0; }
+    sl_pack(w_sl())
 }
 
 #[inline(never)]
-fn norm_handle(s: &[u8]) -> Option<Buf> {
-    if s.len() < 3 || s.len() > 32 { return None; }
-    let mut b = Buf::with_cap(s.len());
-    for &c in s {
+fn norm_handle_sl(s: &[u8]) -> Sl {
+    if s.len() < 3 || s.len() > 32 { return 0; }
+    let p = bump_alloc(s.len());
+    for i in 0..s.len() {
+        let c = s[i];
         let lo = if (b'A'..=b'Z').contains(&c) { c + 32 } else { c };
-        if !(lo.is_ascii_lowercase() || lo.is_ascii_digit() || lo == b'_' || lo == b'-') { return None; }
-        b.push(lo);
+        if !(lo.is_ascii_lowercase() || lo.is_ascii_digit() || lo == b'_' || lo == b'-') { return 0; }
+        unsafe { *p.add(i) = lo; }
     }
-    Some(b)
+    (p as usize as u64) | ((s.len() as u64) << 32)
 }
 
 #[inline(never)]
-fn require_open(meta: &Meta, actor: &[u8]) -> Result<User, i32> {
-    if !meta.initialized { return Err(100); }
-    if meta.archived { return Err(101); }
-    if !is_valid_addr(actor) { return Err(102); }
-    let u = User::load(actor);
-    if u.banned { return Err(103); }
-    if !is_member_allowed(meta, actor, u.role) { return Err(104); }
-    Ok(u)
+fn append_mod_log(ep: u64, action: &[u8], target: &[u8], actor: &[u8], note: &[u8]) -> bool {
+    let m = meta_mut();
+    m.mod_count = m.mod_count.saturating_add(1);
+    let mid = m.mod_count;
+    k_num(b'l', (mid - 1) / MOD_BUCKET);
+    w_bucket_start(256);
+    w_u32(mid); w_u64(ep); w_bstr(action); w_bstr(target); w_bstr(actor); w_bstr(note);
+    if !k_put_w() { return false; }
+    w_reset(64); w_dec(mid as u64); w_u8(b':'); w_ext(action); w_u8(b':'); w_ext(target);
+    emit_event(b"ModAction", w_sl());
+    true
 }
 
 #[inline(never)]
-fn require_role(meta: &Meta, caller: &[u8], min_role: u8) -> Result<User, i32> {
-    let u = require_open(meta, caller)?;
-    if u.role < min_role { return Err(190); }
-    Ok(u)
+fn w_user_json(addr: &[u8], u: &User) {
+    let handle = { k_pref(b'k', addr); if r_kv() { let h = r_bstr(); if r_ok() { h } else { &[] } } else { &[] } };
+    w_u8(b'{');
+    w_js(b"addr", addr); w_jb(b"exists", u.exists); w_js(b"handle", handle);
+    w_ju(b"role", u.role as u64); w_jb(b"banned", u.banned);
+    w_ju(b"joined", u.joined); w_ju(b"last_post", u.last_post);
+    w_ji(b"rep", u.rep as i64); w_ju(b"posts", u.posts as u64);
+    w_ju(b"tips_in", u.tips_in); w_ju(b"tips_out", u.tips_out);
+    w_js(b"name", u.name); w_js(b"bio", u.bio);
+    w_u8(b'}');
 }
 
-fn run_entry(ptr: i32, len: i32, is_view: bool) -> i32 {
-    if ptr < 0 || len < 0 { return 1; }
-    let raw = unsafe { slice::from_raw_parts(ptr as usize as *const u8, len as usize) };
-    let Some(req) = parse_request(raw) else { return 2; };
-    let res = if is_view { handle_query(&req) } else { handle_update(&req) };
-    match res {
-        Ok(()) => 0,
-        Err(c) => c,
-    }
+#[inline(never)]
+fn w_thread_json() {
+    let t = thr_mut();
+    let au = unsafe { &mut *ptr::addr_of_mut!(USR2) };
+    load_user_into(t.author, au);
+    w_u8(b'{');
+    w_ju(b"tid", t.tid as u64); w_ju(b"cat", t.cat as u64);
+    w_js(b"author", t.author); w_js(b"author_name", au.name); w_ju(b"author_role", au.role as u64);
+    w_ju(b"created", t.created); w_ju(b"edited", t.edited);
+    w_jb(b"locked", (t.flags & 1) != 0); w_jb(b"pinned", (t.flags & 2) != 0); w_jb(b"hidden", (t.flags & 4) != 0);
+    w_ji(b"score", t.score as i64); w_ju(b"tips", t.tips); w_ju(b"replies", t.replies as u64);
+    w_js(b"title", t.title); w_js(b"body", t.body); w_js(b"media", t.media);
+    w_u8(b'}');
+}
+
+#[inline(never)]
+fn w_reply_json(rp: &Reply) {
+    let au = unsafe { &mut *ptr::addr_of_mut!(USR2) };
+    load_user_into(rp.author, au);
+    w_u8(b'{');
+    w_ju(b"seq", rp.seq as u64); w_ju(b"parent", rp.parent as u64);
+    w_js(b"author", rp.author); w_js(b"author_name", au.name); w_ju(b"author_role", au.role as u64);
+    w_ju(b"created", rp.created); w_ju(b"edited", rp.edited); w_jb(b"hidden", rp.hidden);
+    w_ji(b"score", rp.score as i64); w_ju(b"tips", rp.tips);
+    w_js(b"body", rp.body); w_js(b"media", rp.media);
+    w_u8(b'}');
 }
 
 const U_METHODS: &[&[u8]] = &[
-    b"init", b"register_account", b"link_poster", b"unlink_poster", b"set_profile",
-    b"create_thread", b"create_reply", b"edit_post", b"vote", b"tip", b"flag",
-    b"mod_action", b"set_role", b"set_ban", b"set_config", b"set_member", b"set_gate",
-    b"seal_next", b"spawn_next", b"put_media",
+    b"init", b"register_account", b"set_profile", b"create_thread", b"create_reply",
+    b"edit_post", b"vote", b"tip", b"flag", b"mod_action", b"set_role", b"set_ban",
+    b"set_config", b"set_member", b"set_gate", b"seal_next", b"spawn_next",
+    b"put_media", b"set_policy", b"index_users",
 ];
 const Q_METHODS: &[&[u8]] = &[
-    b"get_meta", b"get_delegate", b"get_member", b"get_account", b"get_thread",
-    b"get_threads", b"get_replies", b"get_user", b"get_vote", b"get_flags", b"get_mod_log",
-    b"get_media",
+    b"get_meta", b"get_member", b"get_account", b"get_thread", b"get_threads",
+    b"get_replies", b"get_user", b"get_vote", b"get_flags", b"get_mod_log",
+    b"get_media", b"get_users",
 ];
 
-#[inline(never)]
-fn handle_update(req: &Request) -> Result<(), i32> {
-    let ep = current_epoch();
-    let caller = caller_addr();
-    let actor = resolve_actor(caller);
-    let mut meta = Meta::load();
+fn ok() -> bool { unsafe { ERR == 0 } }
+fn err(c: i32) { unsafe { ERR = c; } }
 
-    match find_method(U_METHODS, req.method).ok_or(99)? {
+fn run_entry(ptr: i32, len: i32, is_view: bool) -> i32 {
+    if ptr < 0 || len < 0 { return 1; }
+    unsafe { ERR = 0; }
+    let raw = unsafe { slice::from_raw_parts(ptr as usize as *const u8, len as usize) };
+    if !parse_request(raw) { return 2; }
+    load_meta();
+    if is_view { handle_query(); } else { handle_update(); }
+    unsafe { ERR }
+}
+
+#[inline(never)]
+fn handle_update() {
+    let ep = current_epoch();
+    let caller = sl_as(caller_sl());
+    let m = meta_mut();
+    let u = unsafe { &mut *ptr::addr_of_mut!(USR) };
+
+    match find_method(U_METHODS, sl_as(unsafe { REQ_METH })) {
         0 => {
-            if meta.initialized || !is_valid_addr(caller) { return Err(110); }
-            let title = trim_ws(param_bytes(req, 0)?);
-            let desc = trim_ws(param_opt_bytes(req, 1));
-            let cats_raw = param_opt_bytes(req, 2);
-            let prev = trim_ws(param_opt_bytes(req, 3));
-            let shard_idx = param_opt_u32(req, 4, 1);
-            let pmode = param_opt_u32(req, 5, 0);
-            let gated = param_opt_u32(req, 6, 0) != 0;
-            let salt = trim_ws(param_opt_bytes(req, 7));
-            if title.is_empty() || title.len() > 80 || desc.len() > 280 || shard_idx == 0 || pmode > 2 || salt.len() > 64 { return Err(111); }
-            if !prev.is_empty() && !is_valid_addr(prev) { return Err(112); }
-            let cats = if trim_ws(cats_raw).is_empty() {
-                b"General\nDevelopment\nMeta".as_slice()
-            } else {
-                clean_cats(cats_raw)?.as_slice_static()
+            if m.initialized || !is_valid_addr(caller) { return err(110); }
+            let (title, desc, cats_raw, prev) = (p_trim(0), p_opt_trim(1), p_opt(2), p_opt_trim(3));
+            let (si, pmode, gated, salt) = (p_opt_u32(4, 1), p_opt_u32(5, 0), p_opt_u32(6, 0) != 0, p_opt_trim(7));
+            if !ok() { return; }
+            if title.is_empty() || title.len() > 80 || desc.len() > 280 || si == 0 || pmode > 2 || salt.len() > 64 { return err(111); }
+            if !prev.is_empty() && !is_valid_addr(prev) { return err(112); }
+            let cats = if trim_ws(cats_raw).is_empty() { b"General\nDevelopment\nMeta".as_slice() } else {
+                let s = clean_cats_sl(cats_raw); if !ok() { return; } sl_as(s)
             };
-            meta.initialized = true;
-            meta.archived = false;
-            meta.shard_index = shard_idx;
-            meta.owner = caller;
-            meta.title = dup(title);
-            meta.desc = dup(desc);
-            meta.cats = cats;
-            meta.prev = dup(prev);
-            meta.privacy_mode = pmode as u8;
-            meta.gated = gated;
-            meta.salt = dup(salt);
-            let mut admin = User::load(caller);
-            admin.role = 2;
-            admin.save(&mut meta, caller, ep)?;
-            meta.save()?;
-            emit_event(b"ForumInit", title);
-            write_bool(true);
-            Ok(())
+            m.initialized = true; m.archived = false; m.shard_index = si;
+            m.owner = caller; m.title = dup(title); m.desc = dup(desc);
+            m.cats = cats; m.prev = dup(prev); m.privacy_mode = pmode as u8; m.gated = gated; m.salt = dup(salt);
+            load_user_into(caller, u); u.role = 2;
+            if save_user(u, caller, ep) { emit_event(b"ForumInit", title); finish_bool(); }
         }
 
         1 => {
-            if caller != actor { return Err(114); }
-            let mut u = require_open(&meta, caller)?;
-            let handle = trim_ws(param_bytes(req, 0)?);
-            let vault = trim_ws(param_bytes(req, 1)?);
-            let main_addr = trim_ws(param_opt_bytes(req, 2));
-            let proof_tx = trim_ws(param_opt_bytes(req, 3));
-            let lh = norm_handle(handle).ok_or(118)?;
-            if vault.len() < 16 || vault.len() > 320 || proof_tx.len() > 96 { return Err(118); }
-            if !main_addr.is_empty() && !is_valid_addr(main_addr) { return Err(118); }
-            let hk = key_pref(b'h', lh.as_slice());
-            if let Some(owner) = kv_get(hk.as_slice()) {
-                if owner != caller { return Err(119); }
-            }
-            let kk = key_pref(b'k', caller);
-            if let Some(old_raw) = kv_get(kk.as_slice()) {
-                let mut r = BinR::new(old_raw);
-                let old_h = r.bstr();
-                if r.ok {
-                    if let Some(old_lh) = norm_handle(old_h) {
-                        if old_lh.as_slice() != lh.as_slice() {
-                            let old_hk = key_pref(b'h', old_lh.as_slice());
-                            kv_del(old_hk.as_slice());
-                        }
-                    }
+            if !require_open(caller) { return; }
+            let (handle, vault, main_addr, proof_tx) = (p_trim(0), p_trim(1), p_opt_trim(2), p_opt_trim(3));
+            if !ok() { return; }
+            let lh_sl = norm_handle_sl(handle);
+            if lh_sl == 0 || vault.len() < 16 || vault.len() > 320 || proof_tx.len() > 96 { return err(118); }
+            if !main_addr.is_empty() && !is_valid_addr(main_addr) { return err(118); }
+            let lh = sl_as(lh_sl);
+            k_pref(b'k', caller);
+            let existing_k = k_get_opt();
+            if !enforce_policy(u, ep, if existing_k.is_some() { 5 } else { 4 }, false) { return; }
+            k_pref(b'h', lh);
+            if let Some(ow) = k_get_opt() { if ow != caller { return err(119); } }
+            if let Some(old_raw) = existing_k {
+                r_init(old_raw); let old_h = r_bstr();
+                if r_ok() {
+                    let old_lh = norm_handle_sl(old_h);
+                    if old_lh != 0 && sl_as(old_lh) != lh { k_pref(b'h', sl_as(old_lh)); k_del(); }
                 }
             }
-            let mut w = Buf::with_cap(64 + vault.len());
-            w.bstr(handle); w.bstr(main_addr); w.bstr(proof_tx); w.bstr(vault);
-            kv_put_tracked(&mut meta, kk.as_slice(), w.as_slice())?;
-            kv_put_tracked(&mut meta, hk.as_slice(), caller)?;
+            w_reset(64 + vault.len()); w_bstr(handle); w_bstr(main_addr); w_bstr(proof_tx); w_bstr(vault);
+            k_pref(b'k', caller); if !k_put_w() { return; }
+            k_pref(b'h', lh); if !k_put_bytes(caller, true) { return; }
             if u.name.is_empty() { u.name = dup(handle); }
-            u.save(&mut meta, caller, ep)?;
-            meta.save()?;
-            emit_event(b"AccountRegistered", handle);
-            write_bool(true);
-            Ok(())
+            if save_user(u, caller, ep) { emit_event(b"AccountRegistered", handle); finish_bool(); }
         }
 
         2 => {
-            if caller != actor { return Err(115); }
-            let _u = require_open(&meta, caller)?;
-            let poster = trim_ws(param_bytes(req, 0)?);
-            if !is_valid_addr(poster) || poster == caller { return Err(115); }
-            let dk = key_pref(b'd', poster);
-            if let Some(existing) = kv_get(dk.as_slice()) {
-                if existing != caller { return Err(116); }
-            }
-            let rk = key_pref(b'r', caller);
-            if let Some(old_p) = kv_get(rk.as_slice()) {
-                if is_valid_addr(old_p) {
-                    let old_dk = key_pref(b'd', old_p);
-                    kv_del(old_dk.as_slice());
-                }
-            }
-            kv_put_tracked(&mut meta, dk.as_slice(), caller)?;
-            kv_put_tracked(&mut meta, rk.as_slice(), poster)?;
-            meta.save()?;
-            emit_event(b"PosterLinked", caller);
-            write_bool(true);
-            Ok(())
+            if !require_open(caller) || !enforce_policy(u, ep, 5, false) { return; }
+            let (name, bio) = (p_trim(0), p_opt_trim(1));
+            if !ok() { return; }
+            if name.len() > 48 || bio.len() > 200 { return err(120); }
+            u.name = dup(name); u.bio = dup(bio);
+            if save_user(u, caller, ep) { emit_event(b"ProfileUpdated", caller); finish_bool(); }
         }
 
         3 => {
-            if !meta.initialized || meta.archived || !is_valid_addr(caller) { return Err(117); }
-            let rk = key_pref(b'r', caller);
-            if let Some(p) = kv_get(rk.as_slice()) {
-                if is_valid_addr(p) {
-                    let dk = key_pref(b'd', p);
-                    kv_del(dk.as_slice());
-                }
-                kv_del(rk.as_slice());
-            } else {
-                let dk = key_pref(b'd', caller);
-                if let Some(m) = kv_get(dk.as_slice()) {
-                    if is_valid_addr(m) {
-                        let mrk = key_pref(b'r', m);
-                        kv_del(mrk.as_slice());
-                    }
-                    kv_del(dk.as_slice());
-                }
+            if !require_open(caller) { return; }
+            let (cat, title, body, media) = (p_u32(0), p_trim(1), p_trim(2), p_opt_trim(3));
+            if !ok() || !enforce_policy(u, ep, 0, !media.is_empty()) { return; }
+            if cat >= cat_count() { return err(130); }
+            let (mt, mb) = if m.privacy_mode == 1 { (512, 6144) } else { (140, 4096) };
+            if title.is_empty() || title.len() > mt || body.is_empty() || body.len() > mb { return err(131); }
+            if !is_valid_media(media) { return err(132); }
+            m.thread_count = m.thread_count.saturating_add(1);
+            let tid = m.thread_count;
+            *thr_mut() = Thread { tid, cat: cat as u16, created: ep, edited: 0, flags: 0, score: 0, tips: 0, replies: 0, author: caller, title: dup(title), body: dup(body), media: dup(media) };
+            u.posts = u.posts.saturating_add(1); u.last_post = ep;
+            if save_thread() && save_user(u, caller, ep) && save_meta() {
+                w_reset(16); w_dec(tid as u64); emit_event(b"ThreadCreated", w_sl()); write_u64(tid as u64);
             }
-            emit_event(b"PosterUnlinked", caller);
-            write_bool(true);
-            Ok(())
         }
 
         4 => {
-            let mut u = require_open(&meta, actor)?;
-            let name = trim_ws(param_bytes(req, 0)?);
-            let bio = trim_ws(param_opt_bytes(req, 1));
-            if name.len() > 48 || bio.len() > 200 { return Err(120); }
-            u.name = dup(name);
-            u.bio = dup(bio);
-            u.save(&mut meta, actor, ep)?;
-            meta.save()?;
-            emit_event(b"ProfileUpdated", actor);
-            write_bool(true);
-            Ok(())
+            if !require_open(caller) { return; }
+            let (tid, parent, body, media) = (p_u32(0), p_u32(1), p_trim(2), p_opt_trim(3));
+            if !ok() || !enforce_policy(u, ep, 1, !media.is_empty()) { return; }
+            let mb = if m.privacy_mode == 1 { 3200 } else { 2048 };
+            if body.is_empty() || body.len() > mb || !is_valid_media(media) { return err(140); }
+            if !load_thread(tid) { return err(141); }
+            let t = thr_mut();
+            if (t.flags & 5) != 0 { return err(142); }
+            if parent > t.replies { return err(143); }
+            t.replies = t.replies.saturating_add(1);
+            let seq = t.replies;
+            m.post_count = m.post_count.saturating_add(1);
+            k_pair(b'p', tid, (seq - 1) / REPLY_BUCKET);
+            w_bucket_start(128 + body.len());
+            w_u32(seq); w_u32(parent); w_u64(ep); w_u64(0); w_u8(0); w_i32(0); w_u64(0);
+            w_bstr(caller); w_bstr(body); w_bstr(media);
+            u.posts = u.posts.saturating_add(1); u.last_post = ep;
+            if k_put_w() && save_thread() && save_user(u, caller, ep) && save_meta() {
+                w_reset(24); w_dec(tid as u64); w_u8(b':'); w_dec(seq as u64);
+                emit_event(b"ReplyCreated", w_sl()); write_u64(seq as u64);
+            }
         }
 
         5 => {
-            let mut u = require_open(&meta, actor)?;
-            let cat = param_u32(req, 0)?;
-            let title = trim_ws(param_bytes(req, 1)?);
-            let body = trim_ws(param_bytes(req, 2)?);
-            let media = trim_ws(param_opt_bytes(req, 3));
-            if cat >= meta.cat_count() { return Err(130); }
-            let max_title = if meta.privacy_mode == 1 { 512 } else { 140 };
-            let max_body = if meta.privacy_mode == 1 { 6144 } else { 4096 };
-            if title.is_empty() || title.len() > max_title || body.is_empty() || body.len() > max_body { return Err(131); }
-            if !is_valid_media(media) { return Err(132); }
-            meta.thread_count = meta.thread_count.saturating_add(1);
-            let tid = meta.thread_count;
-            let th = Thread {
-                tid, cat: cat as u16, created: ep, edited: 0, flags: 0,
-                score: 0, tips: 0, replies: 0,
-                author: actor, title: dup(title), body: dup(body), media: dup(media),
-            };
-            th.save(&mut meta)?;
-            u.posts = u.posts.saturating_add(1);
-            u.save(&mut meta, actor, ep)?;
-            meta.save()?;
-            let mut ev = Buf::with_cap(16);
-            ev.dec_u64(tid as u64);
-            emit_event(b"ThreadCreated", ev.as_slice());
-            write_u64(tid as u64);
-            Ok(())
-        }
-
-        6 => {
-            let mut u = require_open(&meta, actor)?;
-            let tid = param_u32(req, 0)?;
-            let parent = param_u32(req, 1)?;
-            let body = trim_ws(param_bytes(req, 2)?);
-            let media = trim_ws(param_opt_bytes(req, 3));
-            let max_body = if meta.privacy_mode == 1 { 3200 } else { 2048 };
-            if body.is_empty() || body.len() > max_body || !is_valid_media(media) { return Err(140); }
-            let mut th = Thread::load(tid).ok_or(141)?;
-            if th.locked() || th.hidden() { return Err(142); }
-            if parent > th.replies { return Err(143); }
-            th.replies = th.replies.saturating_add(1);
-            let seq = th.replies;
-            meta.post_count = meta.post_count.saturating_add(1);
-            let bucket = (seq - 1) / REPLY_BUCKET;
-            let k = key_pair(b'p', tid, bucket);
-            let mut w = bucket_start(k.as_slice(), 128 + body.len());
-            w.u32(seq); w.u32(parent); w.u64(ep); w.u64(0);
-            w.u8(0); w.i32(0); w.u64(0);
-            w.bstr(actor); w.bstr(body); w.bstr(media);
-            kv_put_tracked(&mut meta, k.as_slice(), w.as_slice())?;
-            th.save(&mut meta)?;
-            u.posts = u.posts.saturating_add(1);
-            u.save(&mut meta, actor, ep)?;
-            meta.save()?;
-            let mut ev = Buf::with_cap(24);
-            ev.dec_u64(tid as u64); ev.push(b':'); ev.dec_u64(seq as u64);
-            emit_event(b"ReplyCreated", ev.as_slice());
-            write_u64(seq as u64);
-            Ok(())
-        }
-
-        7 => {
-            let u = require_open(&meta, actor)?;
-            let tt = param_u32(req, 0)?;
-            let tid = param_u32(req, 1)?;
-            let seq = param_u32(req, 2)?;
-            let title = trim_ws(param_opt_bytes(req, 3));
-            let body = trim_ws(param_bytes(req, 4)?);
-            let media = trim_ws(param_opt_bytes(req, 5));
-            if !is_valid_media(media) { return Err(150); }
-            let is_mod = caller == actor && u.role >= 1;
+            if !require_open(caller) { return; }
+            let (tt, tid, seq) = (p_u32(0), p_u32(1), p_u32(2));
+            let (title, body, media) = (p_opt_trim(3), p_trim(4), p_opt_trim(5));
+            if !ok() || !enforce_policy(u, ep, 5, !media.is_empty()) { return; }
+            if !is_valid_media(media) { return err(150); }
+            let is_mod = u.role >= 1;
             if tt == 0 {
-                let mut th = Thread::load(tid).ok_or(151)?;
-                if th.author != actor && !is_mod { return Err(152); }
-                if (th.locked() || th.hidden()) && !is_mod { return Err(153); }
-                let max_title = if meta.privacy_mode == 1 { 512 } else { 140 };
-                let max_body = if meta.privacy_mode == 1 { 6144 } else { 4096 };
-                if body.is_empty() || body.len() > max_body || (!title.is_empty() && title.len() > max_title) { return Err(154); }
-                if !title.is_empty() { th.title = dup(title); }
-                th.body = dup(body);
-                th.media = dup(media);
-                th.edited = ep;
-                th.save(&mut meta)?;
-            } else if tt == 1 {
-                let max_body = if meta.privacy_mode == 1 { 3200 } else { 2048 };
-                if seq == 0 || body.is_empty() || body.len() > max_body { return Err(155); }
-                let th = Thread::load(tid).ok_or(151)?;
-                if (th.locked() || th.hidden()) && !is_mod { return Err(153); }
+                if !load_thread(tid) { return err(151); }
+                let t = thr_mut();
+                if t.author != caller && !is_mod { return err(152); }
+                if (t.flags & 5) != 0 && !is_mod { return err(153); }
+                let (mt, mb) = if m.privacy_mode == 1 { (512, 6144) } else { (140, 4096) };
+                if body.is_empty() || body.len() > mb || (!title.is_empty() && title.len() > mt) { return err(154); }
+                if !title.is_empty() { t.title = dup(title); }
+                t.body = dup(body); t.media = dup(media); t.edited = ep;
+                if !save_thread() { return; }
+            } else if tt == 1 && seq > 0 {
+                let mb = if m.privacy_mode == 1 { 3200 } else { 2048 };
+                if body.is_empty() || body.len() > mb { return err(155); }
+                if !load_thread(tid) { return err(151); }
+                if (thr_mut().flags & 5) != 0 && !is_mod { return err(153); }
                 let bucket = (seq - 1) / REPLY_BUCKET;
-                let mut items = [empty_reply(); 16];
-                let cnt = load_replies_bucket(tid, bucket, &mut items);
+                let cnt = load_replies_bucket(tid, bucket);
                 let mut found = false;
-                for i in 0..cnt {
-                    if items[i].seq == seq {
-                        if items[i].author != actor && !is_mod { return Err(152); }
-                        if items[i].hidden && !is_mod { return Err(153); }
-                        items[i].body = dup(body);
-                        items[i].media = dup(media);
-                        items[i].edited = ep;
-                        found = true;
-                        break;
+                for it in replies_mut(cnt).iter_mut() {
+                    if it.seq == seq {
+                        if it.author != caller && !is_mod { return err(152); }
+                        if it.hidden && !is_mod { return err(153); }
+                        it.body = dup(body); it.media = dup(media); it.edited = ep; found = true; break;
                     }
                 }
-                if !found { return Err(156); }
-                save_replies_bucket(&mut meta, tid, bucket, &items[..cnt])?;
-            } else {
-                return Err(157);
-            }
-            meta.save()?;
-            emit_event(b"PostEdited", actor);
-            write_bool(true);
-            Ok(())
+                if !found { return err(156); }
+                if !save_replies_bucket(tid, bucket, cnt) { return; }
+            } else { return err(157); }
+            emit_event(b"PostEdited", caller); finish_bool();
         }
 
-        8 => do_vote(req, &mut meta, actor, ep),
+        6 => do_vote(caller, ep),
+        7 => do_tip(caller, ep),
 
-        9 => do_tip(req, &mut meta, actor, ep),
+        8 => {
+            if !require_open(caller) || !enforce_policy(u, ep, 5, false) { return; }
+            let (tt, tid, seq, reason) = (p_u32(0), p_u32(1), p_u32(2), p_trim(3));
+            if !ok() { return; }
+            if reason.is_empty() || reason.len() > 200 { return err(180); }
+            if target_author_sl(tt, tid, seq) == 0 { return; }
+            m.flag_count = m.flag_count.saturating_add(1);
+            let fid = m.flag_count;
+            k_num(b'f', (fid - 1) / FLAG_BUCKET);
+            w_bucket_start(160 + reason.len());
+            w_u32(fid); w_u8(0); w_u8(tt as u8); w_u32(tid);
+            w_u32(if tt == 0 { 0 } else { seq }); w_u64(ep);
+            w_bstr(caller); w_bstr(reason); w_bstr(&[]);
+            if k_put_w() && save_meta() {
+                w_reset(16); w_dec(fid as u64); emit_event(b"Flagged", w_sl()); write_u64(fid as u64);
+            }
+        }
+
+        9 => do_mod_action(caller, ep),
 
         10 => {
-            let _u = require_open(&meta, actor)?;
-            let tt = param_u32(req, 0)?;
-            let tid = param_u32(req, 1)?;
-            let seq = param_u32(req, 2)?;
-            let reason = trim_ws(param_bytes(req, 3)?);
-            if reason.is_empty() || reason.len() > 200 { return Err(180); }
-            let _ = target_author(tt, tid, seq)?;
-            meta.flag_count = meta.flag_count.saturating_add(1);
-            let fid = meta.flag_count;
-            let bucket = (fid - 1) / FLAG_BUCKET;
-            let k = key_num(b'f', bucket);
-            let mut w = bucket_start(k.as_slice(), 160 + reason.len());
-            w.u32(fid); w.u8(0); w.u8(tt as u8); w.u32(tid);
-            w.u32(if tt == 0 { 0 } else { seq }); w.u64(ep);
-            w.bstr(actor); w.bstr(reason); w.bstr(&[]);
-            kv_put_tracked(&mut meta, k.as_slice(), w.as_slice())?;
-            meta.save()?;
-            let mut ev = Buf::with_cap(16);
-            ev.dec_u64(fid as u64);
-            emit_event(b"Flagged", ev.as_slice());
-            write_u64(fid as u64);
-            Ok(())
+            if !require_role(caller, 2) { return; }
+            let (target, role) = (p_bytes(0), p_u32(1));
+            if !ok() { return; }
+            if !is_valid_addr(target) || role > 2 || target == m.owner { return err(201); }
+            let tu = unsafe { &mut *ptr::addr_of_mut!(USR2) };
+            load_user_into(target, tu); tu.role = role as u8;
+            let rb = [b'0' + role as u8];
+            if save_user(tu, target, ep) && append_mod_log(ep, b"set_role", target, caller, &rb) { finish_bool(); }
         }
 
-        11 => do_mod_action(req, &mut meta, caller, ep),
+        11 => {
+            if !require_role(caller, 1) { return; }
+            let (target, ban, note) = (p_bytes(0), p_u32(1) != 0, p_opt_trim(2));
+            if !ok() { return; }
+            if !is_valid_addr(target) || target == m.owner || note.len() > 200 { return err(211); }
+            let tu = unsafe { &mut *ptr::addr_of_mut!(USR2) };
+            load_user_into(target, tu);
+            if tu.role >= 2 && caller != m.owner { return err(212); }
+            tu.banned = ban;
+            if save_user(tu, target, ep) && append_mod_log(ep, if ban { b"ban" } else { b"unban" }, target, caller, note) { finish_bool(); }
+        }
 
         12 => {
-            let _u = require_role(&meta, caller, 2)?;
-            let target = param_bytes(req, 0)?;
-            let role = param_u32(req, 1)?;
-            if !is_valid_addr(target) || role > 2 || target == meta.owner { return Err(201); }
-            let mut tu = User::load(target);
-            tu.role = role as u8;
-            tu.save(&mut meta, target, ep)?;
-            let mut rs = Buf::with_cap(4);
-            rs.dec_u64(role as u64);
-            append_mod_log(&mut meta, ep, b"set_role", target, caller, rs.as_slice())?;
-            meta.save()?;
-            write_bool(true);
-            Ok(())
+            if !require_role(caller, 2) { return; }
+            let (title, desc, cats_raw) = (p_trim(0), p_opt_trim(1), p_opt(2));
+            if !ok() { return; }
+            if title.is_empty() || title.len() > 80 || desc.len() > 280 { return err(221); }
+            m.title = dup(title); m.desc = dup(desc);
+            if !trim_ws(cats_raw).is_empty() {
+                let s = clean_cats_sl(cats_raw); if !ok() { return; } m.cats = sl_as(s);
+            }
+            emit_event(b"ConfigUpdated", title); finish_bool();
         }
 
         13 => {
-            let _u = require_role(&meta, caller, 1)?;
-            let target = param_bytes(req, 0)?;
-            let ban = param_u32(req, 1)? != 0;
-            let note = trim_ws(param_opt_bytes(req, 2));
-            if !is_valid_addr(target) || target == meta.owner || note.len() > 200 { return Err(211); }
-            let mut tu = User::load(target);
-            if tu.role >= 2 && caller != meta.owner { return Err(212); }
-            tu.banned = ban;
-            tu.save(&mut meta, target, ep)?;
-            append_mod_log(&mut meta, ep, if ban { b"ban" } else { b"unban" }, target, caller, note)?;
-            meta.save()?;
-            write_bool(true);
-            Ok(())
+            if !require_role(caller, 2) { return; }
+            let (target, allow) = (p_bytes(0), p_u32(1) != 0);
+            if !ok() { return; }
+            if !is_valid_addr(target) { return err(226); }
+            k_pref(b'a', target);
+            if allow { if !k_put_bytes(&[1u8], true) { return; } } else { k_del(); }
+            if append_mod_log(ep, if allow { b"member_add" } else { b"member_del" }, target, caller, &[]) { finish_bool(); }
         }
 
         14 => {
-            let _u = require_role(&meta, caller, 2)?;
-            let title = trim_ws(param_bytes(req, 0)?);
-            let desc = trim_ws(param_opt_bytes(req, 1));
-            let cats_raw = param_opt_bytes(req, 2);
-            if title.is_empty() || title.len() > 80 || desc.len() > 280 { return Err(221); }
-            meta.title = dup(title);
-            meta.desc = dup(desc);
-            if !trim_ws(cats_raw).is_empty() { meta.cats = clean_cats(cats_raw)?.as_slice_static(); }
-            meta.save()?;
-            emit_event(b"ConfigUpdated", title);
-            write_bool(true);
-            Ok(())
+            if !require_role(caller, 2) { return; }
+            let (gated, pmode, salt) = (p_u32(0) != 0, p_opt_u32(1, m.privacy_mode as u32), p_opt_trim(2));
+            if !ok() { return; }
+            if pmode > 2 || salt.len() > 64 { return err(228); }
+            m.gated = gated; m.privacy_mode = pmode as u8;
+            if !salt.is_empty() { m.salt = dup(salt); }
+            emit_event(b"GateUpdated", caller); finish_bool();
         }
 
         15 => {
-            let _u = require_role(&meta, caller, 2)?;
-            let target = param_bytes(req, 0)?;
-            let allow = param_u32(req, 1)? != 0;
-            if !is_valid_addr(target) { return Err(226); }
-            let k = key_pref(b'a', target);
-            if allow { kv_put_tracked(&mut meta, k.as_slice(), &[1u8])?; } else { kv_del(k.as_slice()); }
-            append_mod_log(&mut meta, ep, if allow { b"member_add" } else { b"member_del" }, target, caller, &[])?;
-            meta.save()?;
-            write_bool(true);
-            Ok(())
+            if !require_role(caller, 2) { return; }
+            let next = p_trim(0);
+            if !ok() { return; }
+            if !is_valid_addr(next) { return err(231); }
+            m.next = dup(next); m.archived = true;
+            if save_meta() { emit_event(b"ShardSealed", next); write_str(next); }
         }
 
         16 => {
-            let _u = require_role(&meta, caller, 2)?;
-            let gated = param_u32(req, 0)? != 0;
-            let pmode = param_opt_u32(req, 1, meta.privacy_mode as u32);
-            let salt = trim_ws(param_opt_bytes(req, 2));
-            if pmode > 2 || salt.len() > 64 { return Err(228); }
-            meta.gated = gated;
-            meta.privacy_mode = pmode as u8;
-            if !salt.is_empty() { meta.salt = dup(salt); }
-            meta.save()?;
-            emit_event(b"GateUpdated", caller);
-            write_bool(true);
-            Ok(())
-        }
-
-        17 => {
-            let _u = require_role(&meta, caller, 2)?;
-            let next = trim_ws(param_bytes(req, 0)?);
-            if !is_valid_addr(next) { return Err(231); }
-            meta.next = dup(next);
-            meta.archived = true;
-            meta.save()?;
-            emit_event(b"ShardSealed", next);
-            write_str(next);
-            Ok(())
-        }
-
-        18 => {
-            let _u = require_role(&meta, caller, 2)?;
-            let code_b64 = trim_ws(param_bytes(req, 0)?);
-            if code_b64.len() < 16 { return Err(241); }
-            let mut payload = Buf::with_cap(code_b64.len() + 340);
-            payload.ext(br#"{"runtime":"wasm_v1","privacy_class":""#);
-            payload.ext(if meta.privacy_mode == 2 {
+            if !require_role(caller, 2) { return; }
+            let code_b64 = p_trim(0);
+            if !ok() { return; }
+            if code_b64.len() < 16 { return err(241); }
+            let p = bump_alloc(code_b64.len() + 360);
+            let mut n = 0usize;
+            let mut app = |s: &[u8]| unsafe { ptr::copy_nonoverlapping(s.as_ptr(), p.add(n), s.len()); n += s.len(); };
+            app(br#"{"runtime":"wasm_v1","privacy_class":""#);
+            app(if m.privacy_mode == 2 {
                 br#"sealed","browser_mode":"native_sealed","resource_mode":"sealed_read"#
             } else {
                 br#"public","browser_mode":"gateway_allowed","resource_mode":"public_resources"#
             });
-            payload.ext(br#"","code_b64":""#);
-            payload.ext(code_b64);
-            payload.ext(br#"","policy_hash":null,"members_root":null,"export_policy":null,"limits":{"max_stable_bytes":"33554432","max_assets_bytes":"33554432","max_inline_value":"65536","max_wasm_bytes":"33554432"}}"#);
-            let (stag, sbody, slen) = circle_invoke_small(b"circle_spawn", &[(4, payload.as_slice()), (4, b"caller")])?;
-            if stag != 4 || !is_valid_addr(&sbody[..slen]) { return Err(242); }
-            let next_id = &sbody[..slen];
-            meta.next = dup(next_id);
-            meta.archived = true;
-            meta.save()?;
-            emit_event(b"ShardSpawned", next_id);
-            write_str(next_id);
-            Ok(())
+            app(br#"","code_b64":""#); app(code_b64);
+            app(br#"","policy_hash":null,"members_root":null,"export_policy":null,"limits":{"max_stable_bytes":"33554432","max_assets_bytes":"33554432","max_inline_value":"65536","max_wasm_bytes":"33554432"}}"#);
+            let s = circle_invoke_sl(b"circle_spawn", 4, unsafe { slice::from_raw_parts(p, n) }, 4, b"caller", 2);
+            if !ok() { return; }
+            let next_id = sl_as(s);
+            if unsafe { REQ_PTAG[7] } != 4 || !is_valid_addr(next_id) { return err(242); }
+            m.next = dup(next_id); m.archived = true;
+            if save_meta() { emit_event(b"ShardSpawned", next_id); write_str(next_id); }
+        }
+
+        17 => {
+            if !require_open(caller) || !enforce_policy(u, ep, 2, true) { return; }
+            let (ct, data) = (p_trim(0), p_bytes(1));
+            if !ok() { return; }
+            let ok_ct = matches!(ct, b"image/webp" | b"image/jpeg" | b"image/png" | b"image/gif")
+                || (m.privacy_mode == 1 && ct == b"application/octet-stream");
+            if !ok_ct || data.is_empty() { return err(245); }
+            if data.len() > (eff_media_kb() as usize) * 1000 { return err(258); }
+            m.media_count = m.media_count.saturating_add(1);
+            let mid = m.media_count;
+            w_reset(ct.len() + data.len() + 8); w_bstr(ct); w_bstr(data);
+            k_num(b'x', mid);
+            if k_put_w() && save_meta() {
+                w_reset(20); w_ext(b"/kv/"); w_dec(mid as u64);
+                emit_event(b"MediaAdded", w_sl()); write_w();
+            }
+        }
+
+        18 => {
+            if !require_role(caller, 2) { return; }
+            let p = pol_mut();
+            p.reg_cd = p_opt_u32(0, 0).min(1_000_000);
+            p.post_cd = p_opt_u32(1, 0).min(1_000_000);
+            p.min_rep_topic = p_opt_i64(2, 0).clamp(-1000, 100_000) as i32;
+            p.min_rep_media = p_opt_i64(3, 0).clamp(-1000, 100_000) as i32;
+            p.min_rep_vote = p_opt_i64(4, 0).clamp(-1000, 100_000) as i32;
+            p.flags = (p_opt_u32(5, 0) & 7) as u8;
+            p.max_media_kb = p_opt_u32(6, 60).clamp(8, 60) as u16;
+            if save_policy() && append_mod_log(ep, b"set_policy", caller, caller, &[]) { finish_bool(); }
         }
 
         19 => {
-            let _u = require_open(&meta, actor)?;
-            let ct = trim_ws(param_bytes(req, 0)?);
-            let data = param_bytes(req, 1)?;
-            let ok_ct = matches!(ct, b"image/webp" | b"image/jpeg" | b"image/png" | b"image/gif")
-                || (meta.privacy_mode == 1 && ct == b"application/octet-stream");
-            if !ok_ct || data.is_empty() || data.len() > 60000 { return Err(245); }
-            meta.media_count = meta.media_count.saturating_add(1);
-            let mid = meta.media_count;
-            let mut w = Buf::with_cap(ct.len() + data.len() + 8);
-            w.bstr(ct);
-            w.bstr(data);
-            let k = key_num(b'x', mid);
-            kv_put_tracked(&mut meta, k.as_slice(), w.as_slice())?;
-            meta.save()?;
-            let mut path = Buf::with_cap(20);
-            path.ext(b"/kv/");
-            path.dec_u64(mid as u64);
-            emit_event(b"MediaAdded", path.as_slice());
-            write_str(path.as_slice());
-            Ok(())
+            if !require_role(caller, 2) { return; }
+            let list = p_bytes(0);
+            if !ok() { return; }
+            let tu = unsafe { &mut *ptr::addr_of_mut!(USR2) };
+            let mut added = 0u64;
+            for part in list.split(|&b| b == b',' || b == b'\n') {
+                let a = trim_ws(part);
+                if !is_valid_addr(a) { continue; }
+                load_user_into(a, tu);
+                if tu.exists && !tu.indexed { if !save_user(tu, a, ep) { return; } added += 1; }
+            }
+            if save_meta() { write_u64(added); }
         }
 
-        _ => Err(99),
-    }
-}
-
-impl Buf {
-    fn as_slice_static(&self) -> &'static [u8] {
-        if self.len == 0 { &[] } else { unsafe { slice::from_raw_parts(self.ptr, self.len) } }
+        _ => err(99),
     }
 }
 
 #[inline(never)]
-fn do_vote(req: &Request, meta: &mut Meta, actor: &'static [u8], ep: u64) -> Result<(), i32> {
-    let _u = require_open(meta, actor)?;
-    let tt = param_u32(req, 0)?;
-    let tid = param_u32(req, 1)?;
-    let seq = param_u32(req, 2)?;
-    let delta = param_i64(req, 3)?;
-    if delta != -1 && delta != 0 && delta != 1 { return Err(160); }
-    let new_val = delta as i8;
-    let author = target_author(tt, tid, seq)?;
-    let ttype = tt as u8;
-    if author == actor { return Err(165); }
+fn do_vote(actor: &'static [u8], ep: u64) {
+    let u = unsafe { &mut *ptr::addr_of_mut!(USR) };
+    if !require_open(actor) || !enforce_policy(u, ep, 3, false) { return; }
+    let (tt, tid, seq, delta) = (p_u32(0), p_u32(1), p_u32(2), p_i64(3));
+    if !ok() { return; }
+    if delta < -1 || delta > 1 { return err(160); }
+    let author_sl = target_author_sl(tt, tid, seq);
+    if author_sl == 0 { return; }
+    let author = sl_as(author_sl);
+    if author == actor { return err(165); }
 
-    let vseq = if ttype == 0 { 0 } else { seq };
-    let vk = key_vote(ttype, tid, vseq);
+    let new_val = delta as i8;
+    let ttype = tt as u8;
+    k_vote(ttype, tid, if ttype == 0 { 0 } else { seq });
     let mut prev: i8 = 0;
-    let mut out = Buf::with_cap(128);
     let mut new_cnt: u16 = 0;
     let mut updated = false;
-    out.u16(0);
-    if let Some(raw) = kv_get(vk.as_slice()) {
-        let mut r = BinR::new(raw);
-        let cnt = r.u16() as usize;
-        if r.ok {
+    w_reset(128); w_u16(0);
+    if r_kv() {
+        let cnt = r_u16() as usize;
+        if r_ok() {
             for _ in 0..cnt {
-                let a = r.bstr();
-                let v = r.u8();
-                if !r.ok { break; }
+                let (a, v) = (r_bstr(), r_u8());
+                if !r_ok() { break; }
                 if a == actor {
-                    prev = v as i8;
-                    updated = true;
-                    if new_val != 0 { out.bstr(a); out.u8(new_val as u8); new_cnt += 1; }
-                } else {
-                    out.bstr(a); out.u8(v); new_cnt += 1;
-                }
+                    prev = v as i8; updated = true;
+                    if new_val != 0 { w_bstr(a); w_u8(new_val as u8); new_cnt += 1; }
+                } else { w_bstr(a); w_u8(v); new_cnt += 1; }
             }
         }
     }
     if !updated && new_val != 0 {
-        if (new_cnt as usize) >= MAX_VOTERS { return Err(166); }
-        out.bstr(actor); out.u8(new_val as u8); new_cnt += 1;
+        if (new_cnt as usize) >= MAX_VOTERS { return err(166); }
+        w_bstr(actor); w_u8(new_val as u8); new_cnt += 1;
     }
     let diff = (new_val as i32) - (prev as i32);
     if diff != 0 {
         let cb = new_cnt.to_le_bytes();
-        unsafe { *out.ptr = cb[0]; *out.ptr.add(1) = cb[1]; }
-        kv_put_tracked(meta, vk.as_slice(), out.as_slice())?;
+        unsafe { *W_PTR = cb[0]; *W_PTR.add(1) = cb[1]; }
+        if !k_put_w() { return; }
         if ttype == 0 {
-            let mut th = Thread::load(tid).ok_or(161)?;
-            th.score = th.score.saturating_add(diff);
-            th.save(meta)?;
+            if !load_thread(tid) { return err(161); }
+            let t = thr_mut(); t.score = t.score.saturating_add(diff);
+            if !save_thread() { return; }
         } else {
             let bucket = (seq - 1) / REPLY_BUCKET;
-            let mut items = [empty_reply(); 16];
-            let cnt = load_replies_bucket(tid, bucket, &mut items);
-            for i in 0..cnt {
-                if items[i].seq == seq { items[i].score = items[i].score.saturating_add(diff); break; }
-            }
-            save_replies_bucket(meta, tid, bucket, &items[..cnt])?;
+            let cnt = load_replies_bucket(tid, bucket);
+            for it in replies_mut(cnt).iter_mut() { if it.seq == seq { it.score = it.score.saturating_add(diff); break; } }
+            if !save_replies_bucket(tid, bucket, cnt) { return; }
         }
-        let mut au = User::load(author);
-        au.rep = au.rep.saturating_add(diff);
-        au.save(meta, author, ep)?;
-        meta.save()?;
+        let au = unsafe { &mut *ptr::addr_of_mut!(USR2) };
+        load_user_into(author, au); au.rep = au.rep.saturating_add(diff);
+        if !save_user(au, author, ep) || !save_meta() { return; }
         emit_event(b"Voted", author);
     }
     write_i64(diff as i64);
-    Ok(())
 }
 
 #[inline(never)]
-fn do_tip(req: &Request, meta: &mut Meta, actor: &'static [u8], ep: u64) -> Result<(), i32> {
-    let mut sender = require_open(meta, actor)?;
-    let tt = param_u32(req, 0)?;
-    let tid = param_u32(req, 1)?;
-    let seq = param_u32(req, 2)?;
-    let (vtag, vbody, vlen) = circle_invoke_small(b"call_value", &[])?;
-    if vtag != 3 { return Err(170); }
-    let amount = parse_u64(&vbody[..vlen]).ok_or(170)?;
-    if amount == 0 { return Err(171); }
+fn do_tip(actor: &'static [u8], ep: u64) {
+    let sender = unsafe { &mut *ptr::addr_of_mut!(USR) };
+    if !require_open(actor) || !enforce_policy(sender, ep, 5, false) { return; }
+    let (tt, tid, seq) = (p_u32(0), p_u32(1), p_u32(2));
+    if !ok() { return; }
+    let v_sl = circle_invoke_sl(b"call_value", 0, &[], 0, &[], 0);
+    if !ok() { return; }
+    if unsafe { REQ_PTAG[7] } != 3 { return err(170); }
+    let v_i64 = parse_i64_err(sl_as(v_sl));
+    if !ok() || v_i64 <= 0 { return err(171); }
+    let amount = v_i64 as u64;
     let recipient: &'static [u8] = if tt == 0 {
-        let mut th = Thread::load(tid).ok_or(172)?;
-        if th.author == actor { return Err(173); }
-        th.tips = th.tips.saturating_add(amount);
-        let rec = th.author;
-        th.save(meta)?;
-        rec
-    } else if tt == 1 {
-        if seq == 0 { return Err(174); }
+        if !load_thread(tid) { return err(172); }
+        let t = thr_mut();
+        if t.author == actor { return err(173); }
+        t.tips = t.tips.saturating_add(amount);
+        if !save_thread() { return; }
+        t.author
+    } else if tt == 1 && seq > 0 {
         let bucket = (seq - 1) / REPLY_BUCKET;
-        let mut items = [empty_reply(); 16];
-        let cnt = load_replies_bucket(tid, bucket, &mut items);
-        let mut rec: Option<&'static [u8]> = None;
-        for i in 0..cnt {
-            if items[i].seq == seq {
-                if items[i].author == actor { return Err(173); }
-                items[i].tips = items[i].tips.saturating_add(amount);
-                rec = Some(items[i].author);
-                break;
+        let cnt = load_replies_bucket(tid, bucket);
+        let mut rec: &'static [u8] = &[];
+        for it in replies_mut(cnt).iter_mut() {
+            if it.seq == seq {
+                if it.author == actor { return err(173); }
+                it.tips = it.tips.saturating_add(amount); rec = it.author; break;
             }
         }
-        let rec = rec.ok_or(175)?;
-        save_replies_bucket(meta, tid, bucket, &items[..cnt])?;
+        if rec.is_empty() { return err(175); }
+        if !save_replies_bucket(tid, bucket, cnt) { return; }
         rec
-    } else { return Err(176); };
+    } else { return err(176); };
 
-    let mut amt_s = Buf::with_cap(24);
-    amt_s.dec_u64(amount);
-    let (ttag, _, _) = circle_invoke_small(b"oct_transfer", &[(4, recipient), (3, amt_s.as_slice())])?;
-    if ttag != 2 { return Err(177); }
-    let mut rec_u = User::load(recipient);
-    rec_u.tips_in = rec_u.tips_in.saturating_add(amount);
-    rec_u.save(meta, recipient, ep)?;
+    w_reset(24); w_dec(amount);
+    let amt_s = dup(w_sl());
+    let _ = circle_invoke_sl(b"oct_transfer", 4, recipient, 3, amt_s, 2);
+    if !ok() { return; }
+    if unsafe { REQ_PTAG[7] } != 2 { return err(177); }
+    let ru = unsafe { &mut *ptr::addr_of_mut!(USR2) };
+    load_user_into(recipient, ru); ru.tips_in = ru.tips_in.saturating_add(amount);
     sender.tips_out = sender.tips_out.saturating_add(amount);
-    sender.save(meta, actor, ep)?;
-    meta.save()?;
-    let mut ev = Buf::with_cap(72);
-    ev.ext(recipient); ev.push(b':'); ev.ext(amt_s.as_slice());
-    emit_event(b"Tipped", ev.as_slice());
-    write_u64(amount);
-    Ok(())
+    if save_user(ru, recipient, ep) && save_user(sender, actor, ep) && save_meta() {
+        w_reset(72); w_ext(recipient); w_u8(b':'); w_ext(amt_s);
+        emit_event(b"Tipped", w_sl()); write_u64(amount);
+    }
 }
 
 #[inline(never)]
-fn do_mod_action(req: &Request, meta: &mut Meta, caller: &'static [u8], ep: u64) -> Result<(), i32> {
-    let _u = require_role(meta, caller, 1)?;
-    let action = param_bytes(req, 0)?;
-    let a1 = param_u32(req, 1)?;
-    let a2 = param_opt_u32(req, 2, 0);
-    let note = trim_ws(param_opt_bytes(req, 3));
-    if note.len() > 200 { return Err(191); }
-    let mut target = Buf::with_cap(24);
-    target.dec_u64(a1 as u64);
-    if a2 > 0 { target.push(b':'); target.dec_u64(a2 as u64); }
+fn do_mod_action(caller: &'static [u8], ep: u64) {
+    if !require_role(caller, 1) { return; }
+    let (action, a1, a2, note) = (p_bytes(0), p_u32(1), p_opt_u32(2, 0), p_opt_trim(3));
+    if !ok() { return; }
+    if note.len() > 200 { return err(191); }
+    w_reset(24); w_dec(a1 as u64);
+    if a2 > 0 { w_u8(b':'); w_dec(a2 as u64); }
+    let target = dup(w_sl());
 
     match action {
         b"lock" | b"unlock" => {
-            let mut th = Thread::load(a1).ok_or(192)?;
-            if action == b"lock" { th.flags |= 1; } else { th.flags &= !1; }
-            th.save(meta)?;
+            if !load_thread(a1) { return err(192); }
+            let t = thr_mut();
+            if action == b"lock" { t.flags |= 1; } else { t.flags &= !1; }
+            if !save_thread() { return; }
         }
         b"pin" | b"unpin" => {
-            let mut th = Thread::load(a1).ok_or(192)?;
+            if !load_thread(a1) { return err(192); }
             let mut pins = [0u32; 16];
             let mut cnt = load_pins(&mut pins);
+            let t = thr_mut();
             if action == b"pin" {
-                th.flags |= 2;
+                t.flags |= 2;
                 let mut has = false;
                 for i in 0..cnt { if pins[i] == a1 { has = true; break; } }
-                if !has {
-                    if cnt >= 16 { return Err(193); }
-                    pins[cnt] = a1;
-                    cnt += 1;
-                }
+                if !has { if cnt >= 16 { return err(193); } pins[cnt] = a1; cnt += 1; }
             } else {
-                th.flags &= !2;
+                t.flags &= !2;
                 let mut w = 0;
                 for i in 0..cnt { if pins[i] != a1 { pins[w] = pins[i]; w += 1; } }
                 cnt = w;
             }
-            save_pins(meta, &pins[..cnt])?;
-            th.save(meta)?;
+            w_reset(2 + cnt * 4); w_u16(cnt as u16);
+            for i in 0..cnt { w_u32(pins[i]); }
+            k_set(b"pins");
+            if !k_put_w() || !save_thread() { return; }
         }
         b"hide" | b"unhide" => {
             let hide = action == b"hide";
             if a2 == 0 {
-                let mut th = Thread::load(a1).ok_or(192)?;
-                if hide { th.flags |= 4; } else { th.flags &= !4; }
-                th.save(meta)?;
+                if !load_thread(a1) { return err(192); }
+                let t = thr_mut();
+                if hide { t.flags |= 4; } else { t.flags &= !4; }
+                if !save_thread() { return; }
             } else {
                 let bucket = (a2 - 1) / REPLY_BUCKET;
-                let mut items = [empty_reply(); 16];
-                let cnt = load_replies_bucket(a1, bucket, &mut items);
+                let cnt = load_replies_bucket(a1, bucket);
                 let mut found = false;
-                for i in 0..cnt { if items[i].seq == a2 { items[i].hidden = hide; found = true; break; } }
-                if !found { return Err(194); }
-                save_replies_bucket(meta, a1, bucket, &items[..cnt])?;
+                for it in replies_mut(cnt).iter_mut() { if it.seq == a2 { it.hidden = hide; found = true; break; } }
+                if !found { return err(194); }
+                if !save_replies_bucket(a1, bucket, cnt) { return; }
             }
         }
         b"resolve" | b"dismiss" => {
-            if a1 == 0 || a1 > meta.flag_count { return Err(195); }
-            let bucket = (a1 - 1) / FLAG_BUCKET;
-            let k = key_num(b'f', bucket);
-            let raw = kv_get(k.as_slice()).ok_or(195)?;
-            let mut r = BinR::new(raw);
-            let cnt = r.u16();
-            if !r.ok { return Err(195); }
-            let mut w = Buf::with_cap(raw.len() + 64);
-            w.u16(cnt);
+            if a1 == 0 || a1 > meta_mut().flag_count { return err(195); }
+            k_num(b'f', (a1 - 1) / FLAG_BUCKET);
+            if !r_kv() { return err(195); }
+            let cnt = r_u16();
+            if !r_ok() { return err(195); }
+            w_reset(unsafe { R_LEN } + 64); w_u16(cnt);
             let mut found = false;
             for _ in 0..cnt {
-                let fid = r.u32();
-                let mut st = r.u8();
-                let tt = r.u8();
-                let tid = r.u32();
-                let seq = r.u32();
-                let fep = r.u64();
-                let rep = r.bstr();
-                let reas = r.bstr();
-                let mut resv = r.bstr();
-                if !r.ok { return Err(195); }
-                if fid == a1 {
-                    st = if action == b"resolve" { 1 } else { 2 };
-                    resv = caller;
-                    found = true;
-                }
-                w.u32(fid); w.u8(st); w.u8(tt); w.u32(tid); w.u32(seq);
-                w.u64(fep); w.bstr(rep); w.bstr(reas); w.bstr(resv);
+                let (fid, mut st, tt, tid, seq, fep, rep, reas, mut resv) =
+                    (r_u32(), r_u8(), r_u8(), r_u32(), r_u32(), r_u64(), r_bstr(), r_bstr(), r_bstr());
+                if !r_ok() { return err(195); }
+                if fid == a1 { st = if action == b"resolve" { 1 } else { 2 }; resv = caller; found = true; }
+                w_u32(fid); w_u8(st); w_u8(tt); w_u32(tid); w_u32(seq);
+                w_u64(fep); w_bstr(rep); w_bstr(reas); w_bstr(resv);
             }
-            if !found { return Err(195); }
-            kv_put_tracked(meta, k.as_slice(), w.as_slice())?;
+            if !found { return err(195); }
+            if !k_put_w() { return; }
         }
-        _ => return Err(196),
+        _ => return err(196),
     }
-    append_mod_log(meta, ep, action, target.as_slice(), caller, note)?;
-    meta.save()?;
-    write_bool(true);
-    Ok(())
+    if append_mod_log(ep, action, target, caller, note) { finish_bool(); }
 }
 
 #[inline(never)]
-fn push_thread_json(out: &mut Buf, th: &Thread) {
-    let au = User::load(th.author);
-    out.ju(br#"{"tid":"#, th.tid as u64);
-    out.ju(br#","cat":"#, th.cat as u64);
-    out.js(br#","author":"#, th.author);
-    out.js(br#","author_name":"#, au.name);
-    out.ju(br#","author_role":"#, au.role as u64);
-    out.ju(br#","created":"#, th.created);
-    out.ju(br#","edited":"#, th.edited);
-    out.jb(br#","locked":"#, th.locked());
-    out.jb(br#","pinned":"#, th.pinned());
-    out.jb(br#","hidden":"#, th.hidden());
-    out.ji(br#","score":"#, th.score as i64);
-    out.ju(br#","tips":"#, th.tips);
-    out.ju(br#","replies":"#, th.replies as u64);
-    out.js(br#","title":"#, th.title);
-    out.js(br#","body":"#, th.body);
-    out.js(br#","media":"#, th.media);
-    out.push(b'}');
-}
-
-#[inline(never)]
-fn push_reply_json(out: &mut Buf, rp: &Reply) {
-    let au = User::load(rp.author);
-    out.ju(br#"{"seq":"#, rp.seq as u64);
-    out.ju(br#","parent":"#, rp.parent as u64);
-    out.js(br#","author":"#, rp.author);
-    out.js(br#","author_name":"#, au.name);
-    out.ju(br#","author_role":"#, au.role as u64);
-    out.ju(br#","created":"#, rp.created);
-    out.ju(br#","edited":"#, rp.edited);
-    out.jb(br#","hidden":"#, rp.hidden);
-    out.ji(br#","score":"#, rp.score as i64);
-    out.ju(br#","tips":"#, rp.tips);
-    out.js(br#","body":"#, rp.body);
-    out.js(br#","media":"#, rp.media);
-    out.push(b'}');
-}
-
-#[inline(never)]
-fn handle_query(req: &Request) -> Result<(), i32> {
-    let meta = Meta::load();
-    match find_method(Q_METHODS, req.method).ok_or(98)? {
+fn handle_query() {
+    let m = meta_mut();
+    match find_method(Q_METHODS, sl_as(unsafe { REQ_METH })) {
         0 => {
-            let mut out = Buf::with_cap(512);
-            out.jb(br#"{"version":"forum-wasm/1","initialized":"#, meta.initialized);
-            out.jb(br#","archived":"#, meta.archived);
-            out.ju(br#","shard_index":"#, meta.shard_index as u64);
-            out.js(br#","owner":"#, meta.owner);
-            out.js(br#","title":"#, meta.title);
-            out.js(br#","description":"#, meta.desc);
-            out.ext(br#","categories":["#);
+            load_policy();
+            let p = pol_mut();
+            w_reset(640); w_u8(b'{');
+            w_js(b"version", b"forum-wasm/2");
+            w_jb(b"initialized", m.initialized); w_jb(b"archived", m.archived);
+            w_ju(b"shard_index", m.shard_index as u64);
+            w_js(b"owner", m.owner); w_js(b"title", m.title); w_js(b"description", m.desc);
+            w_jkey(b"categories"); w_u8(b'[');
             let mut first = true;
-            for c in meta.cats.split(|&b| b == b'\n') {
+            for c in m.cats.split(|&b| b == b'\n') {
                 if c.is_empty() { continue; }
-                if !first { out.push(b','); }
-                first = false;
-                out.jstr(c);
+                if !first { w_u8(b','); } first = false; w_jstr(c);
             }
-            out.js(br#"],"prev_circle":"#, meta.prev);
-            out.js(br#","next_circle":"#, meta.next);
-            out.ju(br#","thread_count":"#, meta.thread_count as u64);
-            out.ju(br#","post_count":"#, meta.post_count as u64);
-            out.ju(br#","flag_count":"#, meta.flag_count as u64);
-            out.ju(br#","mod_count":"#, meta.mod_count as u64);
-            out.ju(br#","user_count":"#, meta.user_count as u64);
-            out.ju(br#","kv_entries":"#, meta.kv_entries as u64);
-            out.ju(br#","kv_bytes":"#, meta.kv_bytes);
-            out.ju(br#","privacy_mode":"#, meta.privacy_mode as u64);
-            out.jb(br#","gated":"#, meta.gated);
-            out.js(br#","salt":"#, meta.salt);
-            out.ju(br#","media_count":"#, meta.media_count as u64);
-            out.ju(br#","epoch":"#, current_epoch());
-            out.push(b'}');
-            write_str(out.as_slice());
-            Ok(())
+            w_u8(b']');
+            w_js(b"prev_circle", m.prev); w_js(b"next_circle", m.next);
+            w_ju(b"thread_count", m.thread_count as u64); w_ju(b"post_count", m.post_count as u64);
+            w_ju(b"flag_count", m.flag_count as u64); w_ju(b"mod_count", m.mod_count as u64);
+            w_ju(b"user_count", m.user_count as u64); w_ju(b"indexed_users", user_index_count() as u64);
+            w_ju(b"kv_entries", m.kv_entries as u64); w_ju(b"kv_bytes", m.kv_bytes);
+            w_ju(b"privacy_mode", m.privacy_mode as u64); w_jb(b"gated", m.gated);
+            w_js(b"salt", m.salt); w_ju(b"media_count", m.media_count as u64);
+            w_ju(b"reg_cooldown", p.reg_cd as u64); w_ju(b"post_cooldown", p.post_cd as u64);
+            w_ji(b"min_rep_topic", p.min_rep_topic as i64); w_ji(b"min_rep_media", p.min_rep_media as i64);
+            w_ji(b"min_rep_vote", p.min_rep_vote as i64);
+            w_jb(b"media_enabled", (p.flags & 1) == 0); w_jb(b"reg_paused", (p.flags & 2) != 0);
+            w_jb(b"read_only", (p.flags & 4) != 0); w_ju(b"max_media_kb", eff_media_kb() as u64);
+            w_ju(b"epoch", current_epoch()); w_u8(b'}');
+            write_w();
         }
 
         1 => {
-            let addr = param_bytes(req, 0)?;
-            let dk = key_pref(b'd', addr);
-            let rk = key_pref(b'r', addr);
-            let main = kv_get(dk.as_slice()).unwrap_or(&[]);
-            let poster = kv_get(rk.as_slice()).unwrap_or(&[]);
-            let mut out = Buf::with_cap(160);
-            out.js(br#"{"addr":"#, addr);
-            out.js(br#","main":"#, main);
-            out.js(br#","poster":"#, poster);
-            out.push(b'}');
-            write_str(out.as_slice());
-            Ok(())
+            let addr = p_bytes(0); if !ok() { return; }
+            let u = unsafe { &mut *ptr::addr_of_mut!(USR) };
+            load_user_into(addr, u);
+            write_bool(is_member_allowed(addr, u.role));
         }
 
         2 => {
-            let addr = param_bytes(req, 0)?;
-            let u = User::load(addr);
-            write_bool(is_member_allowed(&meta, addr, u.role));
-            Ok(())
-        }
-
-        3 => {
-            let q = trim_ws(param_bytes(req, 0)?);
-            let poster: Option<&[u8]> = if is_valid_addr(q) {
-                Some(q)
-            } else if let Some(lh) = norm_handle(q) {
-                let hk = key_pref(b'h', lh.as_slice());
-                kv_get(hk.as_slice())
-            } else {
-                None
+            let q = p_trim(0); if !ok() { return; }
+            let poster: Option<&[u8]> = if is_valid_addr(q) { Some(q) } else {
+                let lh = norm_handle_sl(q);
+                if lh != 0 { k_pref(b'h', sl_as(lh)); k_get_opt() } else { None }
             };
             if let Some(p) = poster {
-                let kk = key_pref(b'k', p);
-                if let Some(raw) = kv_get(kk.as_slice()) {
-                    let mut r = BinR::new(raw);
-                    let handle = r.bstr();
-                    let main_addr = r.bstr();
-                    let proof_tx = r.bstr();
-                    let vault = r.bstr();
-                    let mut out = Buf::with_cap(160 + vault.len());
-                    out.jb(br#"{"exists":"#, true);
-                    out.js(br#","poster":"#, p);
-                    out.js(br#","handle":"#, handle);
-                    out.js(br#","main_addr":"#, main_addr);
-                    out.js(br#","proof_tx":"#, proof_tx);
-                    out.js(br#","vault":"#, vault);
-                    out.push(b'}');
-                    write_str(out.as_slice());
-                    return Ok(());
+                k_pref(b'k', p);
+                if r_kv() {
+                    let (handle, main_addr, proof_tx, vault) = (r_bstr(), r_bstr(), r_bstr(), r_bstr());
+                    w_reset(160 + vault.len()); w_u8(b'{');
+                    w_jb(b"exists", true); w_js(b"poster", p); w_js(b"handle", handle);
+                    w_js(b"main_addr", main_addr); w_js(b"proof_tx", proof_tx); w_js(b"vault", vault);
+                    w_u8(b'}'); write_w(); return;
                 }
             }
             write_str(br#"{"exists":false}"#);
-            Ok(())
+        }
+
+        3 => {
+            let tid = p_u32(0); if !ok() { return; }
+            if !load_thread(tid) { write_str(b"null"); return; }
+            w_reset(512); w_thread_json(); write_w();
         }
 
         4 => {
-            let tid = param_u32(req, 0)?;
-            let Some(th) = Thread::load(tid) else { write_str(b"null"); return Ok(()); };
-            let mut out = Buf::with_cap(512);
-            push_thread_json(&mut out, &th);
-            write_str(out.as_slice());
-            Ok(())
-        }
-
-        5 => {
-            let cat = param_opt_i64(req, 0, -1);
-            let page = param_opt_u32(req, 1, 1).max(1);
-            let limit = param_opt_u32(req, 2, 20).clamp(1, 25) as usize;
+            let (cat, page, limit) = (p_opt_i64(0, -1), p_opt_u32(1, 1).max(1), p_opt_u32(2, 20).clamp(1, 25) as usize);
             let start = ((page - 1) as usize) * limit;
             let mut pins = [0u32; 16];
             let pcnt = load_pins(&mut pins);
@@ -1802,254 +1539,176 @@ fn handle_query(req: &Request) -> Result<(), i32> {
             let mut total = 0usize;
 
             let mut consider = |tid: u32| -> bool {
-                if cat >= 0 {
-                    let Some(th) = Thread::load(tid) else { return false; };
-                    if th.cat != cat as u16 { return false; }
-                }
-                if total >= start && id_cnt < limit {
-                    ids[id_cnt] = tid;
-                    id_cnt += 1;
-                }
-                total += 1;
-                id_cnt >= limit
+                if cat >= 0 { if !load_thread(tid) || thr_mut().cat != cat as u16 { return false; } }
+                if total >= start && id_cnt < limit { ids[id_cnt] = tid; id_cnt += 1; }
+                total += 1; id_cnt >= limit
             };
-
-            for i in (0..pcnt).rev() {
-                let pid = pins[i];
-                if pid >= 1 && pid <= meta.thread_count { let _ = consider(pid); }
-            }
-            let mut tid = meta.thread_count;
-            let mut scanned = 0u32;
+            for i in (0..pcnt).rev() { let pid = pins[i]; if pid >= 1 && pid <= m.thread_count { let _ = consider(pid); } }
+            let mut tid = m.thread_count; let mut scanned = 0u32;
             while tid >= 1 {
                 let mut is_pin = false;
                 for i in 0..pcnt { if pins[i] == tid { is_pin = true; break; } }
                 if !is_pin {
-                    let full = consider(tid);
-                    scanned += 1;
-                    if cat < 0 && full { break; }
-                    if cat >= 0 && scanned >= 400 { break; }
+                    let full = consider(tid); scanned += 1;
+                    if (cat < 0 && full) || (cat >= 0 && scanned >= 400) { break; }
                 }
                 tid -= 1;
             }
-            if cat < 0 { total = meta.thread_count as usize; }
-
-            let mut out = Buf::with_cap(2048);
-            out.ju(br#"{"shard_index":"#, meta.shard_index as u64);
-            out.ju(br#","total":"#, total as u64);
-            out.ju(br#","page":"#, page as u64);
-            out.ju(br#","limit":"#, limit as u64);
-            out.ext(br#","threads":["#);
+            if cat < 0 { total = m.thread_count as usize; }
+            w_reset(2048); w_u8(b'{');
+            w_ju(b"shard_index", m.shard_index as u64); w_ju(b"total", total as u64);
+            w_ju(b"page", page as u64); w_ju(b"limit", limit as u64);
+            w_jkey(b"threads"); w_u8(b'[');
             let mut first = true;
             for i in 0..id_cnt {
-                if let Some(th) = Thread::load(ids[i]) {
-                    if !first { out.push(b','); }
-                    first = false;
-                    push_thread_json(&mut out, &th);
+                if load_thread(ids[i]) {
+                    if !first { w_u8(b','); } first = false; w_thread_json();
                 }
             }
-            out.ext(b"]}");
-            write_str(out.as_slice());
-            Ok(())
+            w_ext(b"]}"); write_w();
         }
 
-        6 => {
-            let tid = param_u32(req, 0)?;
-            let offset = param_opt_u32(req, 1, 0);
-            let limit = param_opt_u32(req, 2, 50).clamp(1, 50);
-            let total = Thread::load(tid).map(|t| t.replies).unwrap_or(0);
-            let mut out = Buf::with_cap(2048);
-            out.ju(br#"{"tid":"#, tid as u64);
-            out.ju(br#","total":"#, total as u64);
-            out.ju(br#","offset":"#, offset as u64);
-            out.ju(br#","limit":"#, limit as u64);
-            out.ext(br#","replies":["#);
+        5 => {
+            let tid = p_u32(0); if !ok() { return; }
+            let (offset, limit) = (p_opt_u32(1, 0), p_opt_u32(2, 50).clamp(1, 50));
+            let total = if load_thread(tid) { thr_mut().replies } else { 0 };
+            w_reset(2048); w_u8(b'{');
+            w_ju(b"tid", tid as u64); w_ju(b"total", total as u64);
+            w_ju(b"offset", offset as u64); w_ju(b"limit", limit as u64);
+            w_jkey(b"replies"); w_u8(b'[');
             if total > 0 && offset < total {
                 let first_seq = offset + 1;
                 let last_seq = offset.saturating_add(limit).min(total);
-                let b_start = (first_seq - 1) / REPLY_BUCKET;
-                let b_end = (last_seq - 1) / REPLY_BUCKET;
                 let mut first = true;
-                for b in b_start..=b_end {
-                    let mut items = [empty_reply(); 16];
-                    let cnt = load_replies_bucket(tid, b, &mut items);
-                    for i in 0..cnt {
-                        if items[i].seq >= first_seq && items[i].seq <= last_seq {
-                            if !first { out.push(b','); }
-                            first = false;
-                            push_reply_json(&mut out, &items[i]);
+                for b in (first_seq - 1) / REPLY_BUCKET..=(last_seq - 1) / REPLY_BUCKET {
+                    let cnt = load_replies_bucket(tid, b);
+                    for it in replies_slice(cnt) {
+                        if it.seq >= first_seq && it.seq <= last_seq {
+                            if !first { w_u8(b','); } first = false; w_reply_json(it);
                         }
                     }
                 }
             }
-            out.ext(b"]}");
-            write_str(out.as_slice());
-            Ok(())
+            w_ext(b"]}"); write_w();
+        }
+
+        6 => {
+            let addr = p_bytes(0); if !ok() { return; }
+            let u = unsafe { &mut *ptr::addr_of_mut!(USR) };
+            load_user_into(addr, u);
+            w_reset(256); w_user_json(addr, u); write_w();
         }
 
         7 => {
-            let addr = param_bytes(req, 0)?;
-            let u = User::load(addr);
-            let mut out = Buf::with_cap(256);
-            out.js(br#"{"addr":"#, addr);
-            out.jb(br#","exists":"#, u.exists);
-            out.ju(br#","role":"#, u.role as u64);
-            out.jb(br#","banned":"#, u.banned);
-            out.ju(br#","joined":"#, u.joined);
-            out.ji(br#","rep":"#, u.rep as i64);
-            out.ju(br#","posts":"#, u.posts as u64);
-            out.ju(br#","tips_in":"#, u.tips_in);
-            out.ju(br#","tips_out":"#, u.tips_out);
-            out.js(br#","name":"#, u.name);
-            out.js(br#","bio":"#, u.bio);
-            out.push(b'}');
-            write_str(out.as_slice());
-            Ok(())
-        }
-
-        8 => {
-            let tt = param_u32(req, 0)?;
-            let tid = param_u32(req, 1)?;
-            let seq = param_u32(req, 2)?;
-            let addr = param_bytes(req, 3)?;
-            let ttype = if tt == 0 { 0u8 } else { 1u8 };
-            let vseq = if ttype == 0 { 0 } else { seq };
-            let vk = key_vote(ttype, tid, vseq);
+            let (tt, tid, seq, addr) = (p_u32(0), p_u32(1), p_u32(2), p_bytes(3));
+            if !ok() { return; }
             let mut val: i64 = 0;
-            if let Some(raw) = kv_get(vk.as_slice()) {
-                let mut r = BinR::new(raw);
-                let cnt = r.u16();
-                if r.ok {
+            k_vote(if tt == 0 { 0 } else { 1 }, tid, if tt == 0 { 0 } else { seq });
+            if r_kv() {
+                let cnt = r_u16();
+                if r_ok() {
                     for _ in 0..cnt {
-                        let a = r.bstr();
-                        let v = r.u8();
-                        if !r.ok { break; }
+                        let (a, v) = (r_bstr(), r_u8());
+                        if !r_ok() { break; }
                         if a == addr { val = (v as i8) as i64; break; }
                     }
                 }
             }
             write_i64(val);
-            Ok(())
         }
 
-        9 => {
-            let offset = param_opt_u32(req, 0, 0);
-            let limit = param_opt_u32(req, 1, 30).clamp(1, 50);
-            let total = meta.flag_count;
-            let mut out = Buf::with_cap(1024);
-            out.ju(br#"{"total":"#, total as u64);
-            out.ext(br#","flags":["#);
-            if total > 0 && offset < total {
-                let high = total - offset;
-                let low = high.saturating_sub(limit - 1).max(1);
-                let mut first = true;
-                for b in ((low - 1) / FLAG_BUCKET..=(high - 1) / FLAG_BUCKET).rev() {
-                    let k = key_num(b'f', b);
-                    let Some(raw) = kv_get(k.as_slice()) else { continue; };
-                    let mut r = BinR::new(raw);
-                    let cnt = (r.u16() as usize).min(32);
-                    if !r.ok { continue; }
-                    let mut tmp = Buf::with_cap(512);
-                    let mut spans = [(0usize, 0usize); 32];
-                    let mut got = 0;
-                    for _ in 0..cnt {
-                        let (fid, st, tt, tid, seq, fep, rep, reas, resv) =
-                            (r.u32(), r.u8(), r.u8(), r.u32(), r.u32(), r.u64(), r.bstr(), r.bstr(), r.bstr());
-                        if !r.ok { break; }
-                        if fid >= low && fid <= high {
-                            let s0 = tmp.len;
-                            tmp.ju(br#"{"fid":"#, fid as u64);
-                            tmp.ju(br#","status":"#, st as u64);
-                            tmp.ju(br#","tt":"#, tt as u64);
-                            tmp.ju(br#","tid":"#, tid as u64);
-                            tmp.ju(br#","seq":"#, seq as u64);
-                            tmp.ju(br#","epoch":"#, fep);
-                            tmp.js(br#","reporter":"#, rep);
-                            tmp.js(br#","reason":"#, reas);
-                            tmp.js(br#","resolver":"#, resv);
-                            tmp.push(b'}');
-                            spans[got] = (s0, tmp.len);
-                            got += 1;
-                        }
-                    }
-                    let ts = tmp.as_slice();
-                    for i in (0..got).rev() {
-                        if !first { out.push(b','); }
-                        first = false;
-                        out.ext(&ts[spans[i].0..spans[i].1]);
-                    }
-                }
-            }
-            out.ext(b"]}");
-            write_str(out.as_slice());
-            Ok(())
-        }
+        8 => query_bucket_log(m.flag_count, FLAG_BUCKET, b'f', b"flags", true),
+        9 => query_bucket_log(m.mod_count, MOD_BUCKET, b'l', b"logs", false),
 
         10 => {
-            let offset = param_opt_u32(req, 0, 0);
-            let limit = param_opt_u32(req, 1, 30).clamp(1, 50);
-            let total = meta.mod_count;
-            let mut out = Buf::with_cap(1024);
-            out.ju(br#"{"total":"#, total as u64);
-            out.ext(br#","logs":["#);
-            if total > 0 && offset < total {
-                let high = total - offset;
-                let low = high.saturating_sub(limit - 1).max(1);
-                let mut first = true;
-                for b in ((low - 1) / MOD_BUCKET..=(high - 1) / MOD_BUCKET).rev() {
-                    let k = key_num(b'l', b);
-                    let Some(raw) = kv_get(k.as_slice()) else { continue; };
-                    let mut r = BinR::new(raw);
-                    let cnt = (r.u16() as usize).min(32);
-                    if !r.ok { continue; }
-                    let mut tmp = Buf::with_cap(512);
-                    let mut spans = [(0usize, 0usize); 32];
-                    let mut got = 0;
-                    for _ in 0..cnt {
-                        let (mid, mep, act, tgt, actor, note) =
-                            (r.u32(), r.u64(), r.bstr(), r.bstr(), r.bstr(), r.bstr());
-                        if !r.ok { break; }
-                        if mid >= low && mid <= high {
-                            let s0 = tmp.len;
-                            tmp.ju(br#"{"mid":"#, mid as u64);
-                            tmp.ju(br#","epoch":"#, mep);
-                            tmp.js(br#","action":"#, act);
-                            tmp.js(br#","target":"#, tgt);
-                            tmp.js(br#","actor":"#, actor);
-                            tmp.js(br#","note":"#, note);
-                            tmp.push(b'}');
-                            spans[got] = (s0, tmp.len);
-                            got += 1;
-                        }
-                    }
-                    let ts = tmp.as_slice();
-                    for i in (0..got).rev() {
-                        if !first { out.push(b','); }
-                        first = false;
-                        out.ext(&ts[spans[i].0..spans[i].1]);
-                    }
-                }
-            }
-            out.ext(b"]}");
-            write_str(out.as_slice());
-            Ok(())
+            let mid = p_u32(0); if !ok() { return; }
+            k_num(b'x', mid);
+            if !r_kv() { write_str(b""); return; }
+            let (ct, data) = (r_bstr(), r_bstr());
+            if !r_ok() { write_str(b""); return; }
+            w_reset(ct.len() + data.len() + 2); w_ext(ct); w_u8(b'\n'); w_ext(data); write_w();
         }
 
         11 => {
-            let mid = param_u32(req, 0)?;
-            let k = key_num(b'x', mid);
-            let Some(raw) = kv_get(k.as_slice()) else { write_str(b""); return Ok(()); };
-            let mut r = BinR::new(raw);
-            let ct = r.bstr();
-            let data = r.bstr();
-            if !r.ok { write_str(b""); return Ok(()); }
-            let mut out = Buf::with_cap(ct.len() + data.len() + 2);
-            out.ext(ct);
-            out.push(b'\n');
-            out.ext(data);
-            write_str(out.as_slice());
-            Ok(())
+            let (page, limit) = (p_opt_u32(0, 1).max(1), p_opt_u32(1, 50).clamp(1, 50));
+            let total = user_index_count();
+            let offset = (page - 1).saturating_mul(limit);
+            w_reset(2048); w_u8(b'{');
+            w_ju(b"total", total as u64); w_ju(b"page", page as u64); w_ju(b"limit", limit as u64);
+            w_jkey(b"users"); w_u8(b'[');
+            if total > 0 && offset < total {
+                let high = total - 1 - offset;
+                let low = high.saturating_sub(limit - 1);
+                let mut first = true;
+                let mut cur_b = u32::MAX;
+                let mut cur_raw: &'static [u8] = &[];
+                let u = unsafe { &mut *ptr::addr_of_mut!(USR) };
+                let mut idx = high;
+                loop {
+                    let b = idx / USER_BUCKET;
+                    if b != cur_b { cur_b = b; k_num(b'U', b); cur_raw = k_get_opt().unwrap_or(&[]); }
+                    let slot = (idx % USER_BUCKET) as usize * 47;
+                    if slot + 47 <= cur_raw.len() {
+                        let addr = &cur_raw[slot..slot + 47];
+                        load_user_into(addr, u);
+                        if !first { w_u8(b','); } first = false; w_user_json(addr, u);
+                    }
+                    if idx == low { break; }
+                    idx -= 1;
+                }
+            }
+            w_ext(b"]}"); write_w();
         }
 
-        _ => Err(98),
+        _ => err(98),
     }
+}
+
+#[inline(never)]
+fn query_bucket_log(total: u32, bsz: u32, pref: u8, field: &[u8], is_flag: bool) {
+    let (offset, limit) = (p_opt_u32(0, 0), p_opt_u32(1, 30).clamp(1, 50));
+    w_reset(1024); w_u8(b'{'); w_ju(b"total", total as u64); w_jkey(field); w_u8(b'[');
+    if total > 0 && offset < total {
+        let high = total - offset;
+        let low = high.saturating_sub(limit - 1).max(1);
+        let mut first = true;
+        for b in ((low - 1) / bsz..=(high - 1) / bsz).rev() {
+            k_num(pref, b);
+            if !r_kv() { continue; }
+            let cnt = (r_u16() as usize).min(32);
+            if !r_ok() { continue; }
+            let mut offs = [0usize; 32];
+            let mut got = 0;
+            for _ in 0..cnt {
+                let start_i = unsafe { R_I };
+                let id = r_u32();
+                if is_flag {
+                    let _ = (r_u8(), r_u8(), r_u32(), r_u32(), r_u64(), r_bstr_sl(), r_bstr_sl(), r_bstr_sl());
+                } else {
+                    let _ = (r_u64(), r_bstr_sl(), r_bstr_sl(), r_bstr_sl(), r_bstr_sl());
+                }
+                if !r_ok() { break; }
+                if id >= low && id <= high { offs[got] = start_i; got += 1; }
+            }
+            for i in (0..got).rev() {
+                unsafe { R_I = offs[i]; R_OK = true; }
+                let id = r_u32();
+                if !first { w_u8(b','); } first = false;
+                w_u8(b'{');
+                if is_flag {
+                    let (st, tt, tid, seq, fep, rep, reas, resv) =
+                        (r_u8(), r_u8(), r_u32(), r_u32(), r_u64(), r_bstr(), r_bstr(), r_bstr());
+                    w_ju(b"fid", id as u64); w_ju(b"status", st as u64); w_ju(b"tt", tt as u64);
+                    w_ju(b"tid", tid as u64); w_ju(b"seq", seq as u64); w_ju(b"epoch", fep);
+                    w_js(b"reporter", rep); w_js(b"reason", reas); w_js(b"resolver", resv);
+                } else {
+                    let (mep, act, tgt, actor, note) = (r_u64(), r_bstr(), r_bstr(), r_bstr(), r_bstr());
+                    w_ju(b"mid", id as u64); w_ju(b"epoch", mep); w_js(b"action", act);
+                    w_js(b"target", tgt); w_js(b"actor", actor); w_js(b"note", note);
+                }
+                w_u8(b'}');
+            }
+        }
+    }
+    w_ext(b"]}"); write_w();
 }

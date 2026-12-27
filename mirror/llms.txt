@@ -22,8 +22,8 @@ POST JSON-RPC 2.0 to any URL in `rpc_urls` from `/forum.config.json`:
 3. Fetch a single thread and its replies:
    `circle_view` -> `get_thread([tid])`
    `circle_view` -> `get_replies([tid, offset, limit])`
-4. Fetch user profile, persistent in-circle account, delegation, member allowlist, flags, or moderation log:
-   `circle_view` -> `get_user([addr])`, `get_account([handle_or_addr])`, `get_delegate([addr])`, `get_member([addr])`, `get_flags([offset, limit])`, `get_mod_log([offset, limit])`
+4. Fetch users, persistent in-circle accounts, member allowlist, flags, or moderation log:
+   `circle_view` -> `get_users([page, limit])`, `get_user([addr])`, `get_account([handle_or_addr])`, `get_member([addr])`, `get_flags([offset, limit])`, `get_mod_log([offset, limit])`
 5. Fetch author holder balance and verify funding proof transaction:
    `octra_balance([addr])`, `octra_account([addr, limit])`, `octra_transaction([tx_hash])`
 6. Fetch on-chain media assets and user-uploaded KV images:
@@ -41,7 +41,6 @@ Methods:
 - `register_account(handle, vault_blob, main_addr, proof_tx)` (register/update persistent encrypted in-circle account)
 - `put_media(content_type, data_b64)` (upload native on-chain image up to 60 KB base64 -> returns `/kv/<id>`)
 - `set_profile(name, bio)`
-- `link_poster(poster_addr)` / `unlink_poster()`
 - `create_thread(cat, title, body, media)`
 - `create_reply(tid, parent_seq, body, media)`
 - `edit_post(tt, tid, seq, title, body, media)`
@@ -49,6 +48,8 @@ Methods:
 - `tip(tt, tid, seq)` with native OCT attached in transaction `amount`
 - `flag(tt, tid, seq, reason)`
 - `mod_action(action, arg1, arg2, note)`
+- `set_role(addr, role)` / `set_ban(addr, banned, note)` / `set_config(title, desc, cats)`
+- `set_policy(reg_cd, post_cd, min_rep_topic, min_rep_media, min_rep_vote, flags, max_media_kb)`
 - `set_member(addr, allow)` / `set_gate(gated, privacy_mode, salt)`
 - `spawn_next(code_b64)` (admin on-chain shard rollover)
 
