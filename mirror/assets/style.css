@@ -34,6 +34,7 @@ a:hover { text-decoration: underline; }
 .notice-bar { background: var(--panel-bg); border: 1px solid var(--border-soft); border-radius: 3px; color: var(--muted); padding: 6px 12px; margin-bottom: 10px; font-size: 11px; display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
 .cat-bar { background: var(--header-bg); color: #fff; font-weight: 600; padding: 8px 12px; border: 1px solid var(--header-border); border-bottom: none; border-radius: 4px 4px 0 0; font-size: 13px; display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
 .cat-bar a { color: #fff; }
+.cat-bar a.btn { color: #1e3557; }
 .cat-bar-right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 table.board { width: 100%; border-collapse: collapse; background: var(--panel-bg); border: 1px solid var(--border); margin-bottom: 14px; }
 table.board th { background: var(--bar-bg); color: #1e3557; text-align: left; padding: 7px 10px; font-size: 12px; border: 1px solid var(--border); }
