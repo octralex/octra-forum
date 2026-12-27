@@ -68,7 +68,8 @@
     let raw = location.protocol === "file:" ? (location.hash.slice(1) || "/") : (location.pathname + location.search);
     if (!raw.startsWith("/")) raw = "/" + raw;
     const u = new URL(raw, "https://local.invalid");
-    return { path: u.pathname, query: (u.searchParams.get("q") || "").slice(0, 128) };
+    const page = Math.max(1, parseIntSafe(u.searchParams.get("page"), 1));
+    return { path: u.pathname, query: (u.searchParams.get("q") || "").slice(0, 128), page };
   }
 
   function shardPrefixFor(shard) {
@@ -97,11 +98,19 @@
     return out;
   }
 
-  async function loadThreads(shard, catFilter, query, limit) {
-    const maxN = Math.min(limit || 30, shard.meta.threads);
+  async function loadThreads(shard, catFilter, query, page, pageSize) {
+    const perPage = pageSize || 20;
+    const pg = Math.max(1, page || 1);
+    const total = shard.meta.threads;
+    const needsScan = Boolean(catFilter || (query && query.trim()));
     const ids = [];
-    for (let tid = shard.meta.threads; tid > Math.max(0, shard.meta.threads - maxN); tid--) {
-      ids.push(tid);
+    if (needsScan) {
+      const scanMax = Math.min(200, total);
+      for (let tid = total; tid > Math.max(0, total - scanMax); tid--) ids.push(tid);
+    } else {
+      const startTid = total - (pg - 1) * perPage;
+      const endTid = Math.max(0, startTid - perPage);
+      for (let tid = startTid; tid > endTid; tid--) ids.push(tid);
     }
     const raws = await Promise.all(ids.map((id) => RPC.view(shard.program, "get_thread", [id])));
     const q = (query || "").trim().toLowerCase();
@@ -114,7 +123,27 @@
       if (q && !item.title.toLowerCase().includes(q) && !item.body.toLowerCase().includes(q) && !item.author.toLowerCase().includes(q)) continue;
       items.push(item);
     }
-    return items;
+    if (needsScan) {
+      const totalPages = Math.max(1, Math.ceil(items.length / perPage));
+      const sliceStart = (pg - 1) * perPage;
+      return { items: items.slice(sliceStart, sliceStart + perPage), page: pg, totalPages, totalItems: items.length };
+    }
+    const totalPages = Math.max(1, Math.ceil(total / perPage));
+    return { items, page: pg, totalPages, totalItems: total };
+  }
+
+  function renderPager(basePath, page, totalPages, query) {
+    if (totalPages <= 1) return "";
+    const qs = (p) => {
+      const sp = new URLSearchParams();
+      if (query) sp.set("q", query);
+      if (p > 1) sp.set("page", String(p));
+      const s = sp.toString();
+      return basePath + (s ? ("?" + s) : "");
+    };
+    const prev = page > 1 ? '<a class="btn" data-nav="1" href="' + esc(qs(page - 1)) + '">&laquo; Prev</a>' : '<span class="muted">&laquo; Prev</span>';
+    const next = page < totalPages ? '<a class="btn" data-nav="1" href="' + esc(qs(page + 1)) + '">Next &raquo;</a>' : '<span class="muted">Next &raquo;</span>';
+    return '<div class="pager">' + prev + '<span>Page <strong>' + page + '</strong> of <strong>' + totalPages + '</strong></span>' + next + '</div>';
   }
 
   async function loadProfile(shard, addr) {
@@ -204,7 +233,7 @@
     const seqId = ++RENDER_SEQ;
     revokeMediaUrls();
     copyBannerEl.classList.add("hidden");
-    const { path: rawPath, query } = currentRoute();
+    const { path: rawPath, query, page } = currentRoute();
 
     let shard = ACTIVE_SHARD;
     let subPath = rawPath;
@@ -324,8 +353,13 @@
         const tips = item.tips;
         document.title = item.title + " · " + CFG.title;
 
+        const perPage = 30;
+        const totalPages = Math.max(1, Math.ceil(repliesN / perPage));
+        const curPage = Math.min(page, totalPages);
+        const startSeq = (curPage - 1) * perPage + 1;
+        const endSeq = Math.min(repliesN, startSeq + perPage - 1);
         const seqs = [];
-        for (let s = 1; s <= Math.min(60, repliesN); s++) seqs.push(s);
+        for (let s = startSeq; s <= endSeq; s++) seqs.push(s);
         const replyRaws = await Promise.all(seqs.map((s) => RPC.view(shard.program, "get_post", [tid, s])));
         if (seqId !== RENDER_SEQ) return;
         const parsedReplies = [];
@@ -376,6 +410,7 @@
         if (parsedReplies.length === 0) {
           parts.push('<div class="box muted">No replies yet. Open this circle in the client to post a reply.</div>');
         }
+        parts.push(renderPager(pref + "/t/" + tid, curPage, totalPages, ""));
         appEl.innerHTML = parts.join("\n");
         await hydrateMediaImages(appEl, RPC, shard.circle);
         return;
@@ -390,13 +425,16 @@
         }
         const activeKey = catFilter ? ("cat-" + catFilter) : "home";
         renderChrome(shard, cats, activeKey, query);
-        const threads = await loadThreads(shard, catFilter, query, 30);
+        const pageRes = await loadThreads(shard, catFilter, query, page, 20);
+        if (seqId !== RENDER_SEQ) return;
+        const threads = pageRes.items;
         const uniqueAuthors = Array.from(new Set(threads.map((t) => t.author)));
         const profs = await Promise.all(uniqueAuthors.map((a) => loadProfile(shard, a)));
+        if (seqId !== RENDER_SEQ) return;
         const profMap = Object.fromEntries(uniqueAuthors.map((a, i) => [a, profs[i]]));
 
         const parts = [];
-        if (!catFilter && !query && cats.length > 0) {
+        if (!catFilter && !query && pageRes.page === 1 && cats.length > 0) {
           parts.push('<div class="cat-bar"><span>Categories</span><span>Shard #' + shard.index + '</span></div>');
           parts.push('<table class="board"><thead><tr><th>Board</th><th>Description</th></tr></thead><tbody>');
           for (const c of cats) {
@@ -407,7 +445,7 @@
         let heading = catFilter ? ("Board: " + catMap[catFilter]) : "Latest Topics";
         if (query) heading += ' — Search "' + query + '"';
         document.title = heading + " · " + CFG.title;
-        parts.push('<div class="cat-bar"><span>' + esc(heading) + '</span><span>' + threads.length + ' shown</span></div>');
+        parts.push('<div class="cat-bar"><span>' + esc(heading) + '</span><span>' + pageRes.totalItems + ' total</span></div>');
         parts.push('<table class="board"><thead><tr><th>Topic</th><th>Author</th><th class="num">Replies</th><th class="num">Votes</th><th class="num">Tips</th><th class="num">Epoch</th></tr></thead><tbody>');
         if (threads.length === 0) {
           parts.push('<tr><td colspan="6" class="muted">No matching topics yet.</td></tr>');
@@ -432,6 +470,8 @@
           );
         }
         parts.push('</tbody></table>');
+        const pagerBase = catFilter ? (pref + "/c/" + catFilter) : (pref || "/");
+        parts.push(renderPager(pagerBase, pageRes.page, pageRes.totalPages, query));
         appEl.innerHTML = parts.join("\n");
         return;
       }

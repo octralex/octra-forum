@@ -21,6 +21,7 @@ td.post-author { width: 185px; background: #eef3f9; border-right: 1px solid #cad
 td.post-body-cell { padding: 10px 12px; vertical-align: top; }
 .post-text { white-space: pre-wrap; word-break: break-word; min-height: 40px; }
 .post-media { display: block; max-width: 100%; max-height: 320px; margin-top: 8px; border: 1px solid #cad6e4; }
+.post-sig { margin-top: 8px; padding-top: 4px; border-top: 1px dashed #9db0c7; color: #5b6b82; font-size: 11px; }
 .post-actions { margin-top: 8px; padding-top: 6px; border-top: 1px solid #e2e8f0; display: flex; flex-wrap: wrap; gap: 6px; }
 .btn { background: #eef3f9; border: 1px solid #9db0c7; color: #1e3557; font: 11px Verdana, Arial, sans-serif; padding: 4px 8px; cursor: pointer; }
 .btn.primary { background: #2b4f81; color: #fff; border-color: #1b365d; }

@@ -66,6 +66,7 @@ td.post-body-cell { padding: 10px 12px; vertical-align: top; }
 .banner.hidden { display: none; }
 .th-label { width: 180px; }
 progress.meter { width: 120px; height: 10px; vertical-align: middle; margin-right: 6px; accent-color: var(--header-bg); }
+.pager { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin: 8px 0 12px; font-size: 11px; }
 .forum-footer { text-align: center; color: var(--muted); font-size: 11px; padding: 10px 0 18px; }
 @media (max-width: 680px) {
   table.post-table, table.post-table tbody, table.post-table tr, table.post-table td { display: block; width: 100%; }

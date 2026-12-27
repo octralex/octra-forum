@@ -3,8 +3,12 @@
   const metaBadge = document.getElementById("meta-badge");
   const shardBanner = document.getElementById("shard-banner");
   const bridge = window.OctraCircle || null;
+  const UTF8_ENC = new TextEncoder();
+  const UTF8_DEC = new TextDecoder();
   let MANIFEST = null;
   let CFG = { title: "Forum", subtitle: "", unit: "OCT", unit_decimals: 6, rules: "" };
+  let CURRENT_SPEC = "forum/1.1";
+  let CURRENT_EST_OU = 3000;
   const profiles = {};
 
   function esc(s) {
@@ -29,6 +33,72 @@
     if (!p || !/^\/media\/[A-Za-z0-9._-]{1,80}$/.test(p) || p.includes("..")) return "";
     return p;
   }
+  function hasBlockedHtml(s) {
+    return /<\s*\/?\s*[a-zA-Z]/.test(String(s || ""));
+  }
+  function splitByteLen(rest, byteLen) {
+    const bytes = UTF8_ENC.encode(rest);
+    if (byteLen < 0 || byteLen > bytes.length) return [rest, ""];
+    const head = UTF8_DEC.decode(bytes.slice(0, byteLen));
+    let tail = bytes.slice(byteLen);
+    if (tail.length > 0 && tail[0] === 124) tail = tail.slice(1);
+    return [head, UTF8_DEC.decode(tail)];
+  }
+  function parseThread(raw) {
+    const p = String(raw || "").split("|");
+    if (p.length < 12) return null;
+    const core = p.slice(0, p.length - 4);
+    let title = core[6] || "";
+    let body = core.slice(7).join("|");
+    if (CURRENT_SPEC.startsWith("forum/1.1") && core.length >= 8 && /^\d+$/.test(core[6])) {
+      const pair = splitByteLen(core.slice(7).join("|"), Number(core[6]));
+      title = pair[0];
+      body = pair[1];
+    }
+    return {
+      id: core[0],
+      catId: core[1],
+      author: core[2],
+      epoch: core[3],
+      media: core[4],
+      tags: core[5],
+      title,
+      body,
+      replies: Number(p[p.length - 4] || 0),
+      flags: Number(p[p.length - 3] || 0),
+      votes: p[p.length - 2],
+      tips: p[p.length - 1]
+    };
+  }
+  function parseProfile(addr, raw) {
+    const p = String(raw || "").split("|");
+    let name = shortAddr(addr), bio = "", payKey = "", role = "1", posts = "0", rep = "0", tips = "0";
+    if (p.length >= 6) {
+      role = p[p.length - 5];
+      posts = p[p.length - 4];
+      rep = p[p.length - 3];
+      tips = p[p.length - 2];
+      const prefix = p.slice(0, p.length - 5).join("|");
+      if (prefix && prefix !== "0") {
+        if (CURRENT_SPEC.startsWith("forum/1.1")) {
+          const i1 = prefix.indexOf("|");
+          const i2 = i1 >= 0 ? prefix.indexOf("|", i1 + 1) : -1;
+          const i3 = i2 >= 0 ? prefix.indexOf("|", i2 + 1) : -1;
+          if (i1 >= 0 && i2 > i1 && i3 > i2) {
+            payKey = prefix.slice(0, i1);
+            const pair = splitByteLen(prefix.slice(i3 + 1), Number(prefix.slice(i2 + 1, i3)));
+            name = pair[0] || shortAddr(addr);
+            bio = pair[1];
+          }
+        } else if (p.length >= 9) {
+          name = p[0] || shortAddr(addr);
+          payKey = p[p.length - 7] || "";
+          bio = p.slice(1, p.length - 7).join("|");
+        }
+      }
+    }
+    return { name, bio, payKey, role, posts, rep, tips };
+  }
 
   async function rpc(method, params) {
     if (bridge && typeof bridge.request === "function") {
@@ -51,10 +121,6 @@
     return (r && typeof r === "object" && "result" in r) ? String(r.result || "") : String(r || "");
   }
 
-  function hasBlockedHtml(s) {
-    return /<\s*\/?\s*[a-zA-Z]/.test(String(s || ""));
-  }
-
   async function exec(fn, args, amountRaw) {
     if (!bridge || typeof bridge.request !== "function") {
       alert("Open this Circle inside the client to sign transactions.");
@@ -70,8 +136,10 @@
       to: MANIFEST.program_address,
       method: fn,
       params: args,
-      amount: String(amountRaw || 0)
+      amount: String(amountRaw || 0),
+      ou: String(CURRENT_EST_OU)
     }]);
+    Object.keys(profiles).forEach((k) => delete profiles[k]);
     render();
   }
 
@@ -88,15 +156,7 @@
   async function getProfile(addr) {
     if (profiles[addr]) return profiles[addr];
     const raw = await view("get_profile", [addr]);
-    const p = (raw || "").split("|");
-    let obj;
-    if (p.length >= 9) {
-      obj = { name: p[0] || shortAddr(addr), bio: p[1], payKey: p[2], role: p[p.length - 5], posts: p[p.length - 4], rep: p[p.length - 3], tips: p[p.length - 2] };
-    } else if (p.length >= 6) {
-      obj = { name: shortAddr(addr), bio: "", payKey: "", role: p[p.length - 5], posts: p[p.length - 4], rep: p[p.length - 3], tips: p[p.length - 2] };
-    } else {
-      obj = { name: shortAddr(addr), bio: "", payKey: "", role: "1", posts: "0", rep: "0", tips: "0" };
-    }
+    const obj = parseProfile(addr, raw);
     profiles[addr] = obj;
     return obj;
   }
@@ -117,6 +177,7 @@
 
   function renderPostRow(ttype, tid, seq, author, prof, epoch, body, media, votes, tips, archived) {
     const mediaHtml = media ? '<img class="post-media" src="' + esc(media) + '" alt="attachment">' : "";
+    const sigHtml = prof.bio ? '<div class="post-sig">' + esc(prof.bio) + '</div>' : "";
     const actions = archived ? "" : (
       '<div class="post-actions">' +
       '<button class="btn act-vote" data-t="' + ttype + '" data-tid="' + tid + '" data-seq="' + seq + '" data-d="1">+1 Upvote</button>' +
@@ -132,7 +193,7 @@
       '<div>Posts: <strong>' + esc(prof.posts) + '</strong></div>' +
       '<div>Rep: <strong>' + esc(prof.rep) + '</strong></div>' +
       '<div>Tips: <strong>' + esc(fmtAmt(prof.tips)) + '</strong></div></td>' +
-      '<td class="post-body-cell"><div class="post-text">' + esc(body) + '</div>' + mediaHtml + actions + '</td></tr></table>';
+      '<td class="post-body-cell"><div class="post-text">' + esc(body) + '</div>' + mediaHtml + sigHtml + actions + '</td></tr></table>';
   }
 
   async function render() {
@@ -143,6 +204,9 @@
     ]);
     const m = (metaRaw || "").split("|");
     const sh = (shardRaw || "").split("|");
+    CURRENT_SPEC = m[0] || "forum/1.1";
+    const estWork = Number(m[3] || 0);
+    CURRENT_EST_OU = Math.max(2000, Math.ceil((estWork + 600000) / 1000));
     const threadsN = Number(m[6] || 0);
     const postsN = Number(m[7] || 0);
     const catsN = Number(m[5] || 0);
@@ -151,7 +215,7 @@
     const prevCircle = sh[1] || (MANIFEST && MANIFEST.prev_circle) || "";
     const nextCircle = sh[3] || "";
 
-    metaBadge.textContent = "Shard #" + shardIdx + " · " + threadsN + " topics · " + postsN + " replies";
+    metaBadge.textContent = "Shard #" + shardIdx + " · " + threadsN + " topics · " + postsN + " replies · ~" + CURRENT_EST_OU + " OU";
     if (archived && nextCircle) {
       shardBanner.innerHTML = '<span>This shard (#' + shardIdx + ') is archived (read-only).</span>' +
         '<button class="btn primary" id="jump-next">Open Active Shard #' + (shardIdx + 1) + '</button>';
@@ -176,7 +240,7 @@
       document.getElementById("p-save").onclick = () => exec("set_profile", [
         document.getElementById("p-name").value.trim(),
         document.getElementById("p-bio").value.trim(),
-        document.getElementById("p-key").value.trim()
+        document.getElementById("p-key").value.trim().replace(/\|/g, "")
       ], 0);
       return;
     }
@@ -198,7 +262,7 @@
         '<input id="n-title" maxlength="140" placeholder="Topic title">' +
         '<input id="n-tags" maxlength="64" placeholder="Tags (comma-separated, optional)">' +
         '<textarea id="n-body" rows="5" placeholder="Write your post..."></textarea>' +
-        '<input id="n-media" maxlength="128" placeholder="Optional media path (e.g. /media/banner.svg)">' +
+        '<input id="n-media" maxlength="128" placeholder="Optional media path (e.g. /media/welcome-banner.svg)">' +
         '<button class="btn primary" id="n-post">Publish Topic</button></div>';
       document.getElementById("n-post").onclick = () => exec("create_thread", [
         Number(document.getElementById("n-cat").value || 1),
@@ -224,14 +288,12 @@
 
     if (hash.startsWith("#/t/")) {
       const tid = Number(hash.slice(4));
-      const tRaw = await view("get_thread", [tid]);
-      const p = (tRaw || "").split("|");
-      if (p.length < 12) { app.innerHTML = '<div class="box">Topic not found.</div>'; return; }
-      const replies = Number(p[p.length - 4] || 0);
-      const prof = await getProfile(p[2]);
-      let html = '<div class="cat-bar">Topic #' + tid + ': ' + esc(p[6]) + '</div>';
-      html += renderPostRow(0, tid, 0, p[2], prof, p[3], p.slice(7, -4).join("|"), safeMedia(p[4]), p[p.length - 2], p[p.length - 1], archived);
-      for (let seq = 1; seq <= Math.min(50, replies); seq++) {
+      const t = parseThread(await view("get_thread", [tid]));
+      if (!t) { app.innerHTML = '<div class="box">Topic not found.</div>'; return; }
+      const prof = await getProfile(t.author);
+      let html = '<div class="cat-bar">Topic #' + tid + ': ' + esc(t.title) + '</div>';
+      html += renderPostRow(0, tid, 0, t.author, prof, t.epoch, t.body, safeMedia(t.media), t.votes, t.tips, archived);
+      for (let seq = 1; seq <= Math.min(50, t.replies); seq++) {
         const pr = await view("get_post", [tid, seq]);
         const pp = (pr || "").split("|");
         if (pp.length < 8) continue;
@@ -247,7 +309,7 @@
       app.innerHTML = html;
       const sendBtn = document.getElementById("r-send");
       if (sendBtn) {
-        sendBtn.onclick = () => exec("create_reply", [tid, 0, document.getElementById("r-body").value, document.getElementById("r-media").value.trim()], 0);
+        sendBtn.onclick = () => exec("create_reply", [tid, 0, document.getElementById("r-body").value, document.getElementById("r-media").value.trim().replace(/\|/g, "")], 0);
       }
       document.querySelectorAll(".act-vote").forEach((b) => {
         b.onclick = () => exec("vote", [Number(b.dataset.t), Number(b.dataset.tid), Number(b.dataset.seq), Number(b.dataset.d)], 0);
@@ -260,13 +322,13 @@
 
     let html = '<div class="cat-bar">Board Topics</div><table class="board"><thead><tr><th>Topic</th><th>Author</th><th>Replies</th><th>Votes</th><th>Tips</th><th>Epoch</th></tr></thead><tbody>';
     for (let tid = threadsN; tid >= Math.max(1, threadsN - 25); tid--) {
-      const tr = await view("get_thread", [tid]);
-      const p = (tr || "").split("|");
-      if (p.length < 12) continue;
-      const mediaTag = safeMedia(p[4]) ? " [IMG]" : "";
-      html += '<tr><td><a href="#/t/' + tid + '"><strong>' + esc(p[6]) + '</strong></a>' + mediaTag + '</td>' +
-        '<td class="mono">' + esc(shortAddr(p[2])) + '</td><td>' + esc(p[p.length - 4]) + '</td>' +
-        '<td>' + esc(p[p.length - 2]) + '</td><td>' + esc(fmtAmt(p[p.length - 1])) + '</td><td>' + esc(p[3]) + '</td></tr>';
+      const t = parseThread(await view("get_thread", [tid]));
+      if (!t) continue;
+      const prof = await getProfile(t.author);
+      const mediaTag = safeMedia(t.media) ? " [IMG]" : "";
+      html += '<tr><td><a href="#/t/' + tid + '"><strong>' + esc(t.title) + '</strong></a>' + mediaTag + '</td>' +
+        '<td>' + esc(prof.name) + '</td><td>' + esc(t.replies) + '</td>' +
+        '<td>' + esc(t.votes) + '</td><td>' + esc(fmtAmt(t.tips)) + '</td><td>' + esc(t.epoch) + '</td></tr>';
     }
     html += '</tbody></table>';
     app.innerHTML = html;
