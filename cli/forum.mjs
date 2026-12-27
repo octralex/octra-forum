@@ -508,15 +508,49 @@ function loadConfig(opts) {
   return { rpcUrls, circle, cfg };
 }
 
-function parseOctRaw(val, isRaw = false) {
+export function parseOctRaw(val, isRaw = false) {
   const s = String(val ?? '').trim();
   if (isRaw) {
     if (!/^\d+$/.test(s)) throw new Error(`invalid raw integer amount: ${s}`);
     return s;
   }
-  if (!/^\d+(\.\d+)?$/.test(s)) throw new Error(`invalid OCT amount: ${s}`);
+  if (!/^\d+(\.\d{1,6})?$/.test(s)) throw new Error(`invalid OCT amount (up to 6 decimal places): ${s}`);
   const [w, f = ''] = s.split('.');
-  return (BigInt(w || '0') * 1000000n + BigInt(f.padEnd(6, '0').slice(0, 6))).toString();
+  return (BigInt(w || '0') * 1000000n + BigInt(f.padEnd(6, '0'))).toString();
+}
+
+export function classifyRolloverTarget(tipCircle, tipMeta, prevMeta, optsNext = '', allowLegacyResume = false) {
+  const sealedToTip = Boolean(
+    prevMeta &&
+    prevMeta.archived &&
+    prevMeta.next_circle === tipCircle &&
+    CIRCLE_RE.test(tipMeta?.prev_circle || '')
+  );
+  const untouchedChild = Boolean(
+    tipMeta?.read_only &&
+    Number(tipMeta?.mod_count || 0) === 0 &&
+    Number(tipMeta?.thread_count || 0) === 0
+  );
+  if (sealedToTip) {
+    if (optsNext === tipCircle) {
+      if (!tipMeta.read_only) {
+        return { mode: 'already_complete', parentCircle: tipMeta.prev_circle, nextId: tipCircle };
+      }
+      if (untouchedChild || allowLegacyResume) {
+        return { mode: 'resume_sealed', parentCircle: tipMeta.prev_circle, nextId: tipCircle };
+      }
+      return {
+        mode: 'refuse_completed',
+        parentCircle: tipMeta.prev_circle,
+        nextId: tipCircle,
+        error: 'child circle already completed rollover (mod_count > 0 or thread_count > 0); refusing to overwrite live state from archived parent (pass --allow-legacy-resume only for pre-v2.7 children)'
+      };
+    }
+    if (!optsNext && untouchedChild) {
+      return { mode: 'resume_sealed', parentCircle: tipMeta.prev_circle, nextId: tipCircle };
+    }
+  }
+  return { mode: 'normal_tip', parentCircle: tipCircle, nextId: optsNext || '' };
 }
 
 async function resolveTip(rpc, rootCircle, opts, signer = null) {
@@ -892,20 +926,34 @@ global flags: --rpc <url> --circle <oct...> --config <path> --wallet <path> --ac
     if (!pass) throw new Error('passphrase required (OCTRA_FORUM_PASSPHRASE or --passphrase)');
     runAndExit(await signer.uploadSealedAsset(target, pos[1], pos[2], pass, opts['key-id'] || 'k1', opts.padding || '4k'));
   } else if (cmd === 'rollover') {
-    let parentCircle = target;
-    let nextId = opts.next || '';
-    let meta = await rpc.viewJson(parentCircle, 'get_meta', [], signer);
+    const tipMeta = await rpc.viewJson(target, 'get_meta', [], signer);
+    const prevMeta = CIRCLE_RE.test(tipMeta.prev_circle || '')
+      ? await rpc.viewJson(tipMeta.prev_circle, 'get_meta', [], signer)
+      : null;
+    const plan = classifyRolloverTarget(target, tipMeta, prevMeta, opts.next || '', Boolean(opts['allow-legacy-resume']));
+    if (plan.mode === 'already_complete') {
+      print({ ok: true, action: 'already_complete', prev_circle: plan.parentCircle, next_circle: plan.nextId });
+      return;
+    }
+    if (plan.mode === 'refuse_completed') {
+      print({ ok: false, action: 'refuse_completed', prev_circle: plan.parentCircle, next_circle: plan.nextId, error: plan.error });
+      process.exit(1);
+    }
 
-    // Handle resuming after parent was already sealed (tip resolved to child!) or auto-recovering a child left locked read_only
-    if (nextId && nextId === parentCircle && CIRCLE_RE.test(meta.prev_circle || '')) {
-      parentCircle = meta.prev_circle;
-      meta = await rpc.viewJson(parentCircle, 'get_meta', [], signer);
-    } else if (!nextId && meta.read_only && CIRCLE_RE.test(meta.prev_circle || '')) {
-      const prevMeta = await rpc.viewJson(meta.prev_circle, 'get_meta', [], signer);
-      if (prevMeta?.archived && prevMeta.next_circle === parentCircle && !prevMeta.read_only) {
-        nextId = parentCircle;
-        parentCircle = meta.prev_circle;
-        meta = prevMeta;
+    let parentCircle = plan.parentCircle;
+    let nextId = plan.nextId;
+    let meta = parentCircle === target ? tipMeta : prevMeta;
+
+    // Also guard explicit --exact --circle <archived_parent> --next <finished_child>
+    if (nextId && meta.archived && meta.next_circle === nextId) {
+      const cm = await rpc.viewJson(nextId, 'get_meta', [], signer);
+      if (!cm.read_only) {
+        print({ ok: true, action: 'already_complete', prev_circle: parentCircle, next_circle: nextId });
+        return;
+      }
+      if ((Number(cm.mod_count || 0) > 0 || Number(cm.thread_count || 0) > 0) && !opts['allow-legacy-resume']) {
+        print({ ok: false, action: 'refuse_completed', prev_circle: parentCircle, next_circle: nextId, error: 'child circle already completed rollover (mod_count > 0 or thread_count > 0); refusing to overwrite live state from archived parent' });
+        process.exit(1);
       }
     }
 
@@ -913,7 +961,7 @@ global flags: --rpc <url> --circle <oct...> --config <path> --wallet <path> --ac
     const maxCost = Number(opts['max-storage-cost'] || 11000);
     const maxBytes = Number(opts['max-bytes'] || 150000);
     const maxEntries = Number(opts['max-entries'] || 350);
-    if (!opts.force && !nextId && storageCost < maxCost && meta.kv_bytes < maxBytes && meta.kv_entries < maxEntries) {
+    if (!opts.force && !nextId && plan.mode !== 'resume_sealed' && storageCost < maxCost && meta.kv_bytes < maxBytes && meta.kv_entries < maxEntries) {
       print({ ok: true, action: 'noop', circle: parentCircle, storage_cost: storageCost, kv_entries: meta.kv_entries, kv_bytes: meta.kv_bytes });
       return;
     }

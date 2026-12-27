@@ -31,15 +31,29 @@ async function requireCallReceipt(res, label) {
 }
 
 async function validateE2eKey(circleId) {
-  state.e2eWarn = '';
-  if (!state.e2eKey) return '';
-  const sample = await viewCircle(circleId, 'get_threads', [-1, 1, 1]).catch(() => null);
-  const first = sample?.threads?.[0];
-  if (first && typeof first.title === 'string' && (first.title.startsWith('E2E1:') || first.title.startsWith('E2E2:'))) {
-    const check = await e2eDecrypt(first.title, circleId, first.author, 'title');
-    if (!check.ok) {
-      state.e2eWarn = 'passphrase did not decrypt existing topic #1 — enter the correct passphrase before posting';
+  if (!state.e2eKey) {
+    state.e2eWarn = '';
+    return '';
+  }
+  state.e2eWarn = 'verifying passphrase against existing topics...';
+  try {
+    const sample = await viewCircle(circleId, 'get_threads', [-1, 1, 5]);
+    const list = Array.isArray(sample?.threads) ? sample.threads : [];
+    const e2eTopics = list.filter((t) => typeof t?.title === 'string' && (t.title.startsWith('E2E1:') || t.title.startsWith('E2E2:')));
+    if (!e2eTopics.length) {
+      state.e2eWarn = '';
+      return '';
     }
+    for (const t of e2eTopics) {
+      const check = await e2eDecrypt(t.title, circleId, t.author, 'title');
+      if (check.ok) {
+        state.e2eWarn = '';
+        return '';
+      }
+    }
+    state.e2eWarn = 'passphrase did not decrypt existing topics — enter the correct passphrase before posting';
+  } catch (_) {
+    state.e2eWarn = 'could not verify passphrase against existing topics (RPC error) — retry unlock before posting';
   }
   return state.e2eWarn;
 }
@@ -791,16 +805,37 @@ async function spawnSuccessor() {
     let m = await viewCircle(parentCircle, 'get_meta', []);
     let nextId = ($('rollover-next')?.value || '').trim();
     if (nextId && !CIRCLE_RE.test(nextId)) throw new Error('invalid resume child circle id');
-    // Support resuming after parent was already sealed to child
-    if (nextId && nextId === parentCircle && CIRCLE_RE.test(m.prev_circle || '')) {
-      parentCircle = m.prev_circle;
-      m = await viewCircle(parentCircle, 'get_meta', []);
-    } else if (!nextId && m.read_only && CIRCLE_RE.test(m.prev_circle || '')) {
-      const prevMeta = await viewCircle(m.prev_circle, 'get_meta', []);
-      if (prevMeta?.archived && prevMeta.next_circle === parentCircle && !prevMeta.read_only) {
+
+    // Distinguish unfinished post-seal child (read_only && mod_count === 0 && thread_count === 0)
+    // from an already-completed live circle later put into emergency read-only mode.
+    const prevMeta = CIRCLE_RE.test(m.prev_circle || '') ? await viewCircle(m.prev_circle, 'get_meta', []) : null;
+    const sealedToTip = Boolean(prevMeta?.archived && prevMeta.next_circle === parentCircle);
+    const untouchedChild = Boolean(m.read_only && Number(m.mod_count || 0) === 0 && Number(m.thread_count || 0) === 0);
+    if (sealedToTip) {
+      if (nextId === parentCircle) {
+        if (!m.read_only) {
+          if ($('rollover-next')) $('rollover-next').value = '';
+          return setStatus(`rollover to ${parentCircle} is already complete`);
+        }
+        if (!untouchedChild) {
+          throw new Error('child circle already completed rollover (mod_count > 0 or threads > 0); refusing to overwrite live state from archived parent');
+        }
+        parentCircle = m.prev_circle;
+        m = prevMeta;
+      } else if (!nextId && untouchedChild) {
         nextId = parentCircle;
         parentCircle = m.prev_circle;
         m = prevMeta;
+      }
+    }
+    if (nextId && m.archived && m.next_circle === nextId) {
+      const cm = await viewCircle(nextId, 'get_meta', []);
+      if (!cm.read_only) {
+        if ($('rollover-next')) $('rollover-next').value = '';
+        return setStatus(`rollover to ${nextId} is already complete`);
+      }
+      if (Number(cm.mod_count || 0) > 0 || Number(cm.thread_count || 0) > 0) {
+        throw new Error('child circle already completed rollover (mod_count > 0 or threads > 0); refusing to overwrite live state from archived parent');
       }
     }
     if (m.owner !== walletAddr) {

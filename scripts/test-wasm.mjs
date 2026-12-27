@@ -634,6 +634,38 @@ test('R3-M1: chunked index_boards blocks concurrent create_thread (259) and prev
   assert.deepEqual(metaThreads.map((t) => t.tid), [4, 3, 2]);
 });
 
+test('CLI rollover completion guard & strict OCT amount parsing', async () => {
+  const { classifyRolloverTarget, parseOctRaw } = await import('../cli/forum.mjs');
+  const P = mkAddr(601);
+  const C = mkAddr(602);
+
+  // 1. Live completed circle later placed in emergency read_only (mod_count >= 1)
+  const prevNormal = { archived: true, next_circle: C, read_only: false };
+  const childEmergRo = { prev_circle: P, read_only: true, mod_count: 1, thread_count: 0 };
+  assert.equal(classifyRolloverTarget(C, childEmergRo, prevNormal, '').mode, 'normal_tip');
+  assert.equal(classifyRolloverTarget(C, childEmergRo, prevNormal, C).mode, 'refuse_completed');
+  assert.equal(classifyRolloverTarget(C, childEmergRo, prevNormal, C, true).mode, 'resume_sealed');
+
+  // 2. Completed unlocked child: re-running --next returns already_complete (never re-imports!)
+  const childLive = { prev_circle: P, read_only: false, mod_count: 1, thread_count: 5 };
+  assert.equal(classifyRolloverTarget(C, childLive, prevNormal, C).mode, 'already_complete');
+  assert.equal(classifyRolloverTarget(C, childLive, prevNormal, '').mode, 'normal_tip');
+
+  // 3. Unfinished post-seal child (read_only && mod_count===0 && thread_count===0) resumes EVEN if parent was read_only!
+  const prevRo = { archived: true, next_circle: C, read_only: true };
+  const childUnfinished = { prev_circle: P, read_only: true, mod_count: 0, thread_count: 0 };
+  assert.deepEqual(classifyRolloverTarget(C, childUnfinished, prevRo, ''), { mode: 'resume_sealed', parentCircle: P, nextId: C });
+  assert.deepEqual(classifyRolloverTarget(C, childUnfinished, prevRo, C), { mode: 'resume_sealed', parentCircle: P, nextId: C });
+
+  // 4. Strict parseOctRaw: unambiguous OCT vs raw, rejects >6 decimal places
+  assert.equal(parseOctRaw('1', false), '1000000');
+  assert.equal(parseOctRaw('500', false), '500000000');
+  assert.equal(parseOctRaw('1000', false), '1000000000');
+  assert.equal(parseOctRaw('0.05', false), '50000');
+  assert.equal(parseOctRaw('50000', true), '50000');
+  assert.throws(() => parseOctRaw('0.0000001', false));
+});
+
 test('CSP origins in mirror/_headers and mirror/index.html match mirror/forum.config.json', () => {
   const cfg = JSON.parse(fs.readFileSync(path.join(ROOT, 'mirror', 'forum.config.json'), 'utf8'));
   const hdr = fs.readFileSync(path.join(ROOT, 'mirror', '_headers'), 'utf8');

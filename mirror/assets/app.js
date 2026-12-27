@@ -830,8 +830,11 @@
     try {
       const r = await rpcCall('octra_balance', [addr]);
       if (!r || typeof r !== 'object') return null;
+      const rawStr = typeof r.balance_raw === 'string' || typeof r.balance_raw === 'number'
+        ? String(r.balance_raw).trim() : '';
+      if (!/^\d+$/.test(rawStr)) return null;
       const val = {
-        raw: BigInt(bigStr(r.balance_raw)),
+        raw: BigInt(rawStr),
         nonce: Math.max(num(r.nonce), num(r.pending_nonce))
       };
       st.balCache.set(addr, { ts: now, val });
@@ -1309,12 +1312,23 @@
         const pw = $('e2e-pass-in').value;
         if (!pw || !m.salt) return;
         st.e2eKey = await deriveE2eKey(pw, m.salt);
-        st.e2eWarn = '';
-        const sample = await view(route.active.circle, 'get_threads', [-1, 1, 1]).catch(() => null);
-        const first = normThread(sample?.threads?.[0]);
-        if (first && (first.title.startsWith('E2E1:') || first.title.startsWith('E2E2:'))) {
-          const chk = await e2eDecrypt(first.title, route.active.circle, first.author, 'title');
-          if (!chk.ok) st.e2eWarn = 'Warning: passphrase did not decrypt existing topics — verify before posting.';
+        st.e2eWarn = 'Verifying passphrase against existing topics...';
+        try {
+          const sample = await view(route.active.circle, 'get_threads', [-1, 1, 5], true);
+          const list = Array.isArray(sample?.threads) ? sample.threads.map(normThread).filter(Boolean) : [];
+          const e2eTopics = list.filter((t) => t.title.startsWith('E2E1:') || t.title.startsWith('E2E2:'));
+          if (!e2eTopics.length) {
+            st.e2eWarn = '';
+          } else {
+            let anyOk = false;
+            for (const t of e2eTopics) {
+              const chk = await e2eDecrypt(t.title, route.active.circle, t.author, 'title');
+              if (chk.ok) { anyOk = true; break; }
+            }
+            st.e2eWarn = anyOk ? '' : 'Warning: passphrase did not decrypt existing topics — verify before posting.';
+          }
+        } catch (_) {
+          st.e2eWarn = 'Warning: could not verify passphrase against existing topics (RPC error) — retry unlock before posting.';
         }
         render();
       };
@@ -1934,6 +1948,7 @@
       Promise.all(st.shards.map((s) => view(s.circle, 'get_user', [addr]).then(normUser).catch(() => null))),
       resolveHolderInfo(addr, false, true)
     ]);
+    const newestOk = Boolean(results.length && results[results.length - 1] !== null);
     let name = '';
     let bio = '';
     let role = 0;
@@ -1955,8 +1970,9 @@
       tipsIn += BigInt(u.tips_in);
       tipsOut += BigInt(u.tips_out);
     }
-    const isSelf = effectiveAddr() === addr && !st.active.meta.archived;
+    const isSelf = newestOk && effectiveAddr() === addr && !st.active.meta.archived;
     app.innerHTML = `
+      ${!newestOk ? '<div class="banner err">Unable to read profile from the active circle (RPC error); profile editing is disabled to prevent overwriting newer data.</div>' : ''}
       <div class="cat-bar"><span>Profile${holder.handle ? ` (@${esc(holder.handle)})` : ''}</span><span>${esc(ROLE[role] || 'Member')}${banned ? ' [BANNED]' : ''}</span></div>
       <table class="board">
         <tr><th class="th-label">Display Name</th><td>${esc(name || '(unset)')}</td></tr>
@@ -3224,13 +3240,15 @@ Combined Balance: <strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.hasF
             busy = true;
             try {
               const acctInfo = await rpcCall('octra_account', [pending.address, 10]).catch(() => null);
-              if (!acctInfo || typeof acctInfo !== 'object' || acctInfo.balance_raw === undefined) {
+              const rawBalStr = typeof acctInfo?.balance_raw === 'string' || typeof acctInfo?.balance_raw === 'number'
+                ? String(acctInfo.balance_raw).trim() : '';
+              if (!acctInfo || typeof acctInfo !== 'object' || !/^\d+$/.test(rawBalStr)) {
                 const sEl = $('rg-status');
                 if (sEl) sEl.textContent = 'Checking balance (RPC temporarily unavailable, retrying)...';
                 busy = false;
                 return;
               }
-              const balRaw = BigInt(bigStr(acctInfo.balance_raw));
+              const balRaw = BigInt(rawBalStr);
               lastBalKnown = true;
               lastBalRaw = balRaw;
               const reqRaw = 10n ** BigInt(Math.max(0, num(st.cfg?.unit_decimals, 6)));
