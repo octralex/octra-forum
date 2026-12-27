@@ -329,6 +329,18 @@
     return `${path}${qs(extra)}`;
   }
 
+  function formatRpcError(e, fallback = 'request failed') {
+    if (!e) return fallback;
+    if (typeof e === 'string') return e;
+    if (typeof e === 'object') {
+      if (typeof e.reason === 'string' && e.reason) return e.reason;
+      if (typeof e.message === 'string' && e.message) return e.message;
+      if (e.error) return formatRpcError(e.error, fallback);
+      try { return JSON.stringify(e); } catch (_) {}
+    }
+    return String(e);
+  }
+
   async function rpcCall(method, params = []) {
     const urls = st.cfg.rpc_urls?.length ? st.cfg.rpc_urls : [st.cfg.rpc_url];
     let lastErr;
@@ -341,7 +353,7 @@
           body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params })
         });
         const data = await res.json();
-        if (data.error) throw new Error(data.error.message || JSON.stringify(data.error));
+        if (data.error) throw new Error(formatRpcError(data.error, 'rpc error'));
         st.rpcIdx = idx;
         return data.result;
       } catch (err) {
@@ -349,6 +361,18 @@
       }
     }
     throw lastErr || new Error('rpc unavailable');
+  }
+
+  async function viewRaw(circle, method, params = [], fresh = false) {
+    const key = `raw:${circle}:${method}:${JSON.stringify(params)}`;
+    const now = Date.now();
+    const hit = st.viewCache.get(key);
+    const ttl = Number(st.cfg?.cache_ttl_ms || 15000);
+    if (!fresh && hit && now - hit.ts < ttl) return hit.val;
+    const r = await rpcCall('circle_view', [circle, method, params]);
+    const raw = r && typeof r === 'object' && 'result' in r ? r.result : r;
+    st.viewCache.set(key, { ts: now, val: raw });
+    return raw;
   }
 
   async function view(circle, method, params = [], fresh = false) {
@@ -531,12 +555,14 @@
     if (!st.account.signedIn) {
       btn.textContent = 'Sign In / Register';
       btn.classList.remove('connected');
+      btn.removeAttribute('title');
       return;
     }
     btn.classList.add('connected');
-    const info = await resolveHolderInfo(st.account.address);
+    const bal = await fetchBalance(st.account.address);
     const label = st.account.handle ? `@${st.account.handle}` : shortAddr(st.account.address);
-    btn.textContent = `${label} | ${fmtUnit(info.totalRaw, true)}`;
+    btn.textContent = `${label} | ${fmtUnit(bal ? bal.raw : 0n, true)}`;
+    btn.title = 'Forum wallet balance (open account for holder weight, top-up, and withdrawals)';
   }
 
   function flashBanner(id, text, kind = '') {
@@ -560,17 +586,17 @@
       await wait(2800);
       const tx = await rpcCall('octra_transaction', [txHash]).catch(() => null);
       if (tx && tx.status && tx.status !== 'pending') {
-        if (tx.status !== 'confirmed') throw new Error(tx.error || `tx ${tx.status}`);
+        if (tx.status !== 'confirmed') throw new Error(formatRpcError(tx.error, `tx ${tx.status}`));
         if (opType === 'circle_call') {
           const rcpt = await rpcCall('contract_receipt', [txHash]).catch(() => null);
-          if (rcpt && rcpt.success === false) throw new Error(rcpt.error || 'program execution failed');
+          if (rcpt && rcpt.success === false) throw new Error(formatRpcError(rcpt.error, 'program execution failed'));
         }
         return tx;
       }
       if (opType === 'circle_call' && i >= 2) {
         const rcpt = await rpcCall('contract_receipt', [txHash]).catch(() => null);
         if (rcpt && typeof rcpt === 'object' && 'success' in rcpt) {
-          if (rcpt.success === false) throw new Error(rcpt.error || 'program execution failed');
+          if (rcpt.success === false) throw new Error(formatRpcError(rcpt.error, 'program execution failed'));
           return { status: 'confirmed', epoch: rcpt.epoch };
         }
       }
@@ -678,7 +704,7 @@
       b64 = bytesToB64(merged);
     }
     flashBanner('tx-banner', `Uploading image on-chain (${Math.round(item.bytes.length / 1024)} KB)...`);
-    const txHash = await submitSignedTx(st.account, circle, '0', 10000, 'circle_call', 'put_media', JSON.stringify([ct, b64]));
+    const txHash = await submitSignedTx(st.account, circle, '0', 15000, 'circle_call', 'put_media', JSON.stringify([ct, b64]));
     flashBanner('tx-banner', `Confirming on-chain image (${txHash.slice(0, 12)}...)...`);
     await waitTxConfirmed(txHash, 'circle_call');
     const rcpt = await rpcCall('contract_receipt', [txHash]).catch(() => null);
@@ -758,7 +784,7 @@
       const key = `${cid}${p}:${st.e2eKey ? 'u' : 'l'}`;
       if (st.assetCache.has(key)) return st.assetCache.get(key);
       try {
-        const raw = await view(cid, 'get_media', [Number(kvMatch[1])]);
+        const raw = await viewRaw(cid, 'get_media', [Number(kvMatch[1])]);
         if (typeof raw !== 'string') return '';
         const nl = raw.indexOf('\n');
         if (nl < 1) return '';
@@ -890,10 +916,7 @@
     const nav = $('forum-nav');
     let navHtml = '<div class="nav-links">';
     navHtml += `<a href="${esc(routeHref(`${route.prefix}/`))}" class="${route.p === '/' ? 'active' : ''}">Board Index</a>`;
-    (m.categories || []).forEach((c, idx) => {
-      const act = route.p === `/c/${idx}`;
-      navHtml += `<a href="${esc(routeHref(`${route.prefix}/c/${idx}`))}" class="${act ? 'active' : ''}">${esc(c)}</a>`;
-    });
+    navHtml += `<a href="${esc(routeHref(`${route.prefix}/recent`))}" class="${route.p === '/recent' ? 'active' : ''}">Recent Topics</a>`;
     navHtml += `<a href="${esc(routeHref('/shards'))}" class="${route.p === '/shards' ? 'active' : ''}">Shards</a>`;
     navHtml += `<a href="${esc(routeHref(`${route.prefix}/mod`))}" class="${route.p === '/mod' ? 'active' : ''}">Moderation</a>`;
     navHtml += `<a href="${esc(routeHref('/docs'))}" class="${route.p === '/docs' ? 'active' : ''}">Docs</a>`;
@@ -974,19 +997,124 @@
     return rows.join('');
   }
 
+  async function renderBoardIndex(route) {
+    const app = $('app');
+    const cats = route.active.meta.categories || ['General'];
+    const eff = effectiveAddr();
+    const canPost = !route.active.meta.archived;
+    const previews = await Promise.all(cats.map((_, i) =>
+      view(route.active.circle, 'get_threads', [i, 1, 1]).catch(() => ({ total: 0, threads: [] }))
+    ));
+    const rows = [];
+    for (let i = 0; i < cats.length; i++) {
+      const p = previews[i] || { total: 0, threads: [] };
+      const latest = p.threads?.[0] || null;
+      let lastHtml = '<span class="muted">No topics yet</span>';
+      if (latest) {
+        const decTitle = latest.hidden ? '[hidden]' : await e2eDecrypt(latest.title);
+        const author = latest.author_name ? esc(latest.author_name) : `<span class="mono">${esc(shortAddr(latest.author))}</span>`;
+        lastHtml = `<div class="topic-title"><a href="${esc(routeHref(`${route.prefix}/t/${latest.tid}`))}">${esc(decTitle)}</a></div>
+          <div class="topic-sub">by <a href="${esc(routeHref(`/u/${latest.author}`))}">${author}</a> <span class="badge bal hidden" data-bal="${esc(latest.author)}"></span> | epoch ${latest.created}</div>`;
+      }
+      rows.push(`<tr>
+        <td>
+          <div class="board-name"><a href="${esc(routeHref(`${route.prefix}/c/${i}`))}">${esc(cats[i])}</a></div>
+          <div class="board-desc">Browse and discuss topics in ${esc(cats[i])}.</div>
+        </td>
+        <td class="num">${p.total || 0}</td>
+        <td>${lastHtml}</td>
+      </tr>`);
+    }
+
+    const catOpts = cats.map((c, i) => `<option value="${i}">${esc(c)}</option>`).join('');
+    app.innerHTML = `
+      <div class="cat-bar">
+        <span>Boards</span>
+        <div class="cat-bar-right">
+          ${eff ? `<a class="btn btn-sm" href="${esc(routeHref(`/u/${eff}`))}">My Profile</a>` : ''}
+          ${canPost ? `<button type="button" id="toggle-compose" class="btn btn-accent btn-sm">+ New Topic</button>` : ''}
+        </div>
+      </div>
+      <div id="compose-panel" class="box form-grid" hidden>
+        <div class="form-row">
+          <select id="nt-cat" class="input input-inline">${catOpts}</select>
+          <input id="nt-title" class="input flex-1" type="text" maxlength="140" placeholder="Topic title">
+        </div>
+        <textarea id="nt-body" class="input" rows="5" maxlength="4096" placeholder="Write your post (plain text or markdown, paste an image directly)..."></textarea>
+        <div class="attach-bar">
+          <input id="nt-file" type="file" accept="image/*" hidden>
+          <button type="button" id="nt-attach" class="btn btn-sm">Attach Image</button>
+          <button type="button" id="nt-attach-clr" class="btn btn-sm btn-danger" hidden>Remove</button>
+          <span id="nt-attach-info" class="muted">Attach or paste image (metadata stripped, stored on-chain)</span>
+        </div>
+        <img id="nt-attach-img" class="attach-preview" alt="attachment preview" hidden>
+        <div class="form-row">
+          <button type="button" id="nt-submit" class="btn btn-primary">Publish Topic</button>
+          <button type="button" id="nt-cancel" class="btn">Cancel</button>
+          <span class="muted">${eff ? `Posting as ${st.account.handle ? '@' + st.account.handle : shortAddr(eff)}` : 'Sign in or register to publish'}</span>
+        </div>
+      </div>
+      <table class="board">
+        <thead><tr><th>Board</th><th class="num">Topics</th><th>Latest Topic</th></tr></thead>
+        <tbody>${rows.join('')}</tbody>
+      </table>`;
+
+    wireFeedComposer(route);
+    await hydrateBalances(app);
+  }
+
+  function wireFeedComposer(route) {
+    const ntPicker = wireImagePicker(
+      { file: 'nt-file', btn: 'nt-attach', clr: 'nt-attach-clr', info: 'nt-attach-info', img: 'nt-attach-img' },
+      'nt-body'
+    );
+    const tBtn = $('toggle-compose');
+    if (tBtn) {
+      tBtn.onclick = () => {
+        if (!effectiveAddr()) return openAccountModal('register');
+        $('compose-panel').hidden = !$('compose-panel').hidden;
+        if (!$('compose-panel').hidden) $('nt-title').focus();
+      };
+    }
+    const cBtn = $('nt-cancel');
+    if (cBtn) cBtn.onclick = () => { $('compose-panel').hidden = true; };
+    const sBtn = $('nt-submit');
+    if (sBtn) {
+      sBtn.onclick = async () => {
+        const rawTitle = $('nt-title').value.trim();
+        const rawBody = $('nt-body').value.trim();
+        if (!rawTitle || !rawBody) return flashBanner('tx-banner', 'Title and body are required.', 'err');
+        if (route.active.meta.privacy_mode === 1 && !st.e2eKey) return flashBanner('tx-banner', 'Unlock the forum passphrase first.', 'err');
+        try {
+          sBtn.disabled = true;
+          let media = '';
+          const att = ntPicker.get();
+          if (att) media = await uploadNativeMedia(att, route.active.circle, route.active.meta.privacy_mode);
+          const title = route.active.meta.privacy_mode === 1 ? await e2eEncrypt(rawTitle) : rawTitle;
+          const body = route.active.meta.privacy_mode === 1 ? await e2eEncrypt(rawBody) : rawBody;
+          await executeCircleCall('create_thread', [Number($('nt-cat').value), title, body, media]);
+        } catch (err) {
+          flashBanner('tx-banner', err.message || String(err), 'err');
+          sBtn.disabled = false;
+        }
+      };
+    }
+  }
+
   async function renderFeed(route, cat = -1) {
     const app = $('app');
     const data = await view(route.active.circle, 'get_threads', [cat, route.page, 20]);
     const cats = route.active.meta.categories || [];
-    const heading = cat < 0 ? 'Latest Topics' : (cats[cat] || `Category #${cat}`);
+    const heading = cat < 0 ? 'Recent Topics' : (cats[cat] || `Board #${cat}`);
     const totalPages = Math.max(1, Math.ceil((data.total || 0) / 20));
-    const base = cat < 0 ? `${route.prefix}/` : `${route.prefix}/c/${cat}`;
+    const base = cat < 0 ? `${route.prefix}/recent` : `${route.prefix}/c/${cat}`;
     const eff = effectiveAddr();
     const canPost = !route.active.meta.archived;
     const rowsHtml = await renderThreadRows(data.threads, cats, route.prefix);
     const catOpts = cats.map((c, i) => `<option value="${i}"${cat === i ? ' selected' : ''}>${esc(c)}</option>`).join('');
 
     app.innerHTML = `
+      <div class="crumbs"><a href="${esc(routeHref(`${route.prefix}/`))}">Board Index</a> <span>&rsaquo;</span> <span>${esc(heading)}</span></div>
       <div class="cat-bar">
         <span>${esc(heading)} (${data.total})</span>
         <div class="cat-bar-right">
@@ -1025,41 +1153,7 @@
         </div>
       </div>`;
 
-    const ntPicker = wireImagePicker(
-      { file: 'nt-file', btn: 'nt-attach', clr: 'nt-attach-clr', info: 'nt-attach-info', img: 'nt-attach-img' },
-      'nt-body'
-    );
-    const tBtn = $('toggle-compose');
-    if (tBtn) {
-      tBtn.onclick = () => {
-        if (!effectiveAddr()) return openAccountModal('register');
-        $('compose-panel').hidden = !$('compose-panel').hidden;
-        if (!$('compose-panel').hidden) $('nt-title').focus();
-      };
-    }
-    const cBtn = $('nt-cancel');
-    if (cBtn) cBtn.onclick = () => { $('compose-panel').hidden = true; };
-    const sBtn = $('nt-submit');
-    if (sBtn) {
-      sBtn.onclick = async () => {
-        const rawTitle = $('nt-title').value.trim();
-        const rawBody = $('nt-body').value.trim();
-        if (!rawTitle || !rawBody) return flashBanner('tx-banner', 'Title and body are required.', 'err');
-        if (route.active.meta.privacy_mode === 1 && !st.e2eKey) return flashBanner('tx-banner', 'Unlock the forum passphrase first.', 'err');
-        try {
-          sBtn.disabled = true;
-          let media = '';
-          const att = ntPicker.get();
-          if (att) media = await uploadNativeMedia(att, route.active.circle, route.active.meta.privacy_mode);
-          const title = route.active.meta.privacy_mode === 1 ? await e2eEncrypt(rawTitle) : rawTitle;
-          const body = route.active.meta.privacy_mode === 1 ? await e2eEncrypt(rawBody) : rawBody;
-          await executeCircleCall('create_thread', [Number($('nt-cat').value), title, body, media]);
-        } catch (err) {
-          flashBanner('tx-banner', err.message || String(err), 'err');
-          sBtn.disabled = false;
-        }
-      };
-    }
+    wireFeedComposer(route);
     await hydrateBalances(app);
   }
 
@@ -1095,19 +1189,20 @@
           <td class="post-body-cell">
             <div class="post-text">${esc(opts.body)}</div>
             ${!opts.hidden && opts.media ? `<div data-media="${esc(opts.media)}" class="muted">Loading on-chain media...</div>` : ''}
-            ${writable ? `
             <div class="post-actions">
-              ${!isOwn ? `<button type="button" class="btn btn-sm" data-act="vote" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}" data-delta="1">Upvote</button>` : ''}
-              ${!isOwn ? `<button type="button" class="btn btn-sm" data-act="vote" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}" data-delta="-1">Downvote</button>` : ''}
-              ${!isOwn ? `<button type="button" class="btn btn-sm" data-act="tip-toggle" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}">Tip OCT</button>` : ''}
-              ${opts.tt === 1 && !th.locked ? `<button type="button" class="btn btn-sm" data-act="reply-to" data-seq="${opts.seq}">Reply</button>` : ''}
-              ${canEdit ? `<button type="button" class="btn btn-sm" data-act="edit-toggle" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}">Edit</button>` : ''}
-              <button type="button" class="btn btn-sm" data-act="flag" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}">Flag</button>
-              ${isMod && opts.tt === 0 ? `<button type="button" class="btn btn-sm" data-act="mod" data-mact="${th.pinned ? 'unpin' : 'pin'}" data-a1="${th.tid}" data-a2="0">${th.pinned ? 'Unpin' : 'Pin'}</button>` : ''}
-              ${isMod && opts.tt === 0 ? `<button type="button" class="btn btn-sm" data-act="mod" data-mact="${th.locked ? 'unlock' : 'lock'}" data-a1="${th.tid}" data-a2="0">${th.locked ? 'Unlock' : 'Lock'}</button>` : ''}
-              ${isMod ? `<button type="button" class="btn btn-sm btn-danger" data-act="mod" data-mact="${opts.hidden ? 'unhide' : 'hide'}" data-a1="${opts.tid}" data-a2="${opts.seq}">${opts.hidden ? 'Unhide' : 'Hide'}</button>` : ''}
+              <span class="vote-pill${opts.score > 0 ? ' pos' : opts.score < 0 ? ' neg' : ''}" title="Net upvotes">${opts.score >= 0 ? '▲' : '▼'} ${opts.score}</span>
+              ${writable && !isOwn ? `<button type="button" class="btn btn-sm" data-act="vote" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}" data-delta="1">Upvote</button>` : ''}
+              ${writable && !isOwn ? `<button type="button" class="btn btn-sm" data-act="vote" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}" data-delta="-1">Downvote</button>` : ''}
+              ${opts.tips > 0 ? `<span class="badge tip" title="Total tips received">Tipped ${esc(fmtUnit(opts.tips, true))}</span>` : ''}
+              ${writable && !isOwn ? `<button type="button" class="btn btn-sm" data-act="tip-toggle" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}">Tip OCT</button>` : ''}
+              ${writable && opts.tt === 1 && !th.locked ? `<button type="button" class="btn btn-sm" data-act="reply-to" data-seq="${opts.seq}">Reply</button>` : ''}
+              ${writable && canEdit ? `<button type="button" class="btn btn-sm" data-act="edit-toggle" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}">Edit</button>` : ''}
+              ${writable ? `<button type="button" class="btn btn-sm" data-act="flag" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}">Flag</button>` : ''}
+              ${writable && isMod && opts.tt === 0 ? `<button type="button" class="btn btn-sm" data-act="mod" data-mact="${th.pinned ? 'unpin' : 'pin'}" data-a1="${th.tid}" data-a2="0">${th.pinned ? 'Unpin' : 'Pin'}</button>` : ''}
+              ${writable && isMod && opts.tt === 0 ? `<button type="button" class="btn btn-sm" data-act="mod" data-mact="${th.locked ? 'unlock' : 'lock'}" data-a1="${th.tid}" data-a2="0">${th.locked ? 'Unlock' : 'Lock'}</button>` : ''}
+              ${writable && isMod ? `<button type="button" class="btn btn-sm btn-danger" data-act="mod" data-mact="${opts.hidden ? 'unhide' : 'hide'}" data-a1="${opts.tid}" data-a2="${opts.seq}">${opts.hidden ? 'Unhide' : 'Hide'}</button>` : ''}
             </div>
-            ${!isOwn ? `
+            ${writable && !isOwn ? `
             <div class="inline-edit" data-tip-box="${pKey}" hidden>
               <div class="form-row">
                 <button type="button" class="btn btn-sm" data-tip-send="0.05" data-tip-key="${pKey}" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}">0.05 OCT</button>
@@ -1118,7 +1213,7 @@
               </div>
               <div class="tip-msg muted" data-tip-msg="${pKey}"></div>
             </div>` : ''}
-            ${canEdit ? `
+            ${writable && canEdit ? `
             <div class="inline-edit form-grid" data-edit-box="${pKey}" hidden>
               ${opts.tt === 0 ? `<input type="text" class="input" data-edit-title value="${esc(opts.rawTitle || '')}">` : ''}
               <textarea class="input" rows="4" data-edit-body>${esc(opts.rawBody || '')}</textarea>
@@ -1127,13 +1222,14 @@
                 <button type="button" class="btn btn-primary btn-sm" data-edit-save="${pKey}" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}">Save Edit</button>
               </div>
             </div>` : ''}
-            ` : ''}
           </td>
         </tr>
       </table>`;
     };
 
-    let html = `<div class="cat-bar"><span>#${th.tid} ${esc(decThTitle)}</span><span>${esc(cats[th.cat] || 'General')}</span></div>`;
+    const catLabel = cats[th.cat] || 'General';
+    let html = `<div class="crumbs"><a href="${esc(routeHref(`${route.prefix}/`))}">Board Index</a> <span>&rsaquo;</span> <a href="${esc(routeHref(`${route.prefix}/c/${th.cat}`))}">${esc(catLabel)}</a> <span>&rsaquo;</span> <span>#${th.tid} ${esc(decThTitle)}</span></div>`;
+    html += `<div class="cat-bar"><span>#${th.tid} ${esc(decThTitle)}</span><span>${esc(catLabel)}</span></div>`;
     html += buildPost({
       tt: 0, tid: th.tid, seq: 0, nested: false,
       headLeft: `OP #${th.tid} | epoch ${th.created}${th.edited ? ` (edited ${th.edited})` : ''}`,
@@ -1230,7 +1326,7 @@
             return flashBanner('tx-banner', 'Enter a valid OCT tip amount.', 'err');
           }
           const bal = await fetchBalance(st.account.address, true);
-          if (!bal || bal.raw < BigInt(micro) + 10000n) {
+          if (!bal || bal.raw < BigInt(micro) + 20000n) {
             const errTxt = `Insufficient forum account balance (${fmtUnit(bal?.raw || 0n)}). Open your Account menu to Add OCT.`;
             if (msgEl) msgEl.textContent = errTxt;
             return flashBanner('tx-banner', errTxt, 'err');
@@ -1242,7 +1338,7 @@
               Number(btn.getAttribute('data-tt')),
               Number(btn.getAttribute('data-tid')),
               Number(btn.getAttribute('data-seq'))
-            ], micro);
+            ], micro, '20000');
           } catch (err) {
             if (boxEl) boxEl.querySelectorAll('button').forEach((b) => { b.disabled = false; });
             if (msgEl) msgEl.textContent = err.message || String(err);
@@ -1269,7 +1365,7 @@
             Number(btn.getAttribute('data-tid')),
             Number(btn.getAttribute('data-seq')),
             title, body, media
-          ]);
+          ], '0', '15000');
         } else if (act === 'flag') {
           const reason = prompt('Reason for flagging this post:');
           if (!reason || !reason.trim()) return;
@@ -1311,7 +1407,7 @@
           const body = route.active.meta.privacy_mode === 1 ? await e2eEncrypt(rawBody) : rawBody;
           const parent = st.replyParent || 0;
           st.replyParent = 0;
-          await executeCircleCall('create_reply', [th.tid, parent, body, media]);
+          await executeCircleCall('create_reply', [th.tid, parent, body, media], '0', '15000');
         } catch (err) {
           flashBanner('tx-banner', err.message || String(err), 'err');
           rpSubmit.disabled = false;
@@ -2063,12 +2159,13 @@ Total Holder Weight: <strong>${esc(fmtUnit(holder.totalRaw))}${holder.verified ?
       if (route.p === '/shards') renderShards();
       else if (route.p === '/docs') renderDocs();
       else if (route.p === '/launch') renderLaunch();
+      else if (route.p === '/recent') await renderFeed(route, -1);
       else if (route.p === '/mod') await renderMod(route);
       else if (route.p === '/search') await renderSearch(route, route.sp.get('q') || '');
       else if (mCat) await renderFeed(route, Number(mCat[1]));
       else if (mThr) await renderThread(route, Number(mThr[1]));
       else if (mUsr) await renderUser(mUsr[1]);
-      else await renderFeed(route, -1);
+      else await renderBoardIndex(route);
     } catch (err) {
       $('app').innerHTML = `<div class="box">Error loading state: ${esc(err.message || err)}</div>`;
     }

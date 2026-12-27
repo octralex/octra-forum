@@ -715,17 +715,17 @@ global flags:
   } else if (cmd === 'reply') {
     const key = await getE2eKey();
     const body = key ? e2eEncrypt(opts.body || '', key) : (opts.body || '');
-    print(await signer.circleCall(target, 'create_reply', [Number(pos[1]), Number(opts.parent || 0), body, opts.media || ''], ou));
+    print(await signer.circleCall(target, 'create_reply', [Number(pos[1]), Number(opts.parent || 0), body, opts.media || ''], Number(opts.ou || 15000)));
   } else if (cmd === 'edit') {
     const key = await getE2eKey();
     const title = opts.title ? (key ? e2eEncrypt(opts.title, key) : opts.title) : '';
     const body = key ? e2eEncrypt(opts.body || '', key) : (opts.body || '');
-    print(await signer.circleCall(target, 'edit_post', [Number(pos[1]), Number(pos[2]), Number(pos[3] || 0), title, body, opts.media || ''], ou));
+    print(await signer.circleCall(target, 'edit_post', [Number(pos[1]), Number(pos[2]), Number(pos[3] || 0), title, body, opts.media || ''], Number(opts.ou || 15000)));
   } else if (cmd === 'vote') {
     print(await signer.circleCall(target, 'vote', [Number(pos[1]), Number(pos[2]), Number(pos[3]), Number(pos[4])], ou));
   } else if (cmd === 'tip') {
     const raw = parseOctRaw(opts.amount || '0');
-    print(await signer.circleCall(target, 'tip', [Number(pos[1]), Number(pos[2]), Number(pos[3])], ou, raw));
+    print(await signer.circleCall(target, 'tip', [Number(pos[1]), Number(pos[2]), Number(pos[3])], Number(opts.ou || 20000), raw));
   } else if (cmd === 'flag') {
     print(await signer.circleCall(target, 'flag', [Number(pos[1]), Number(pos[2]), Number(pos[3]), opts.reason || ''], ou));
   } else if (cmd === 'profile') {
