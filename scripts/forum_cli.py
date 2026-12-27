@@ -293,34 +293,41 @@ def main():
             cur_tid = int(saved.get("last_tid", cur_tid))
             seen_replies = {str(k): int(v) for k, v in (saved.get("replies") or {}).items()}
         while True:
-            shards = rpc.walk_shards(root_prog, root_circle)
-            tip = shards[-1]
-            if tip["index"] != cur_shard:
-                cur_shard = tip["index"]
-                cur_tid = 0
-                seen_replies = {}
-                print(json.dumps({"event": "shard_rollover", "shard": cur_shard, "program": tip["program"], "circle": tip["circle"]}), flush=True)
-            hi = tip["meta"]["thread_count"]
-            for tid in range(cur_tid + 1, hi + 1):
-                t = parse_thread(rpc.view(tip["program"], "get_thread", [tid]), tip["meta"]["spec"])
-                if t:
-                    print(json.dumps({"event": "thread", "shard": tip["index"], "program": tip["program"], "topic": t}), flush=True)
-                    seen_replies[str(tid)] = 0
-            cur_tid = hi
-            watch_lo = max(1, hi - max(1, args.watch_threads) + 1)
-            for tid in range(watch_lo, hi + 1):
-                t = parse_thread(rpc.view(tip["program"], "get_thread", [tid]), tip["meta"]["spec"])
-                if not t:
-                    continue
-                prev_r = seen_replies.get(str(tid), t["replies"] if args.since_tid >= tid else 0)
-                if t["replies"] > prev_r:
-                    for sq in range(prev_r + 1, t["replies"] + 1):
-                        pr = parse_post(rpc.view(tip["program"], "get_post", [tid, sq]))
-                        if pr:
-                            print(json.dumps({"event": "reply", "shard": tip["index"], "program": tip["program"], "tid": tid, "reply": pr}), flush=True)
-                seen_replies[str(tid)] = t["replies"]
-            if cursor_path:
-                cursor_path.write_text(json.dumps({"shard": cur_shard, "last_tid": cur_tid, "replies": seen_replies}, indent=2) + "\n")
+            try:
+                shards = rpc.walk_shards(root_prog, root_circle)
+                tip = shards[-1]
+                if tip["index"] != cur_shard:
+                    cur_shard = tip["index"]
+                    cur_tid = 0
+                    seen_replies = {}
+                    print(json.dumps({"event": "shard_rollover", "shard": cur_shard, "program": tip["program"], "circle": tip["circle"]}), flush=True)
+                hi = tip["meta"]["thread_count"]
+                fetched: dict[int, dict] = {}
+                for tid in range(cur_tid + 1, hi + 1):
+                    t = parse_thread(rpc.view(tip["program"], "get_thread", [tid]), tip["meta"]["spec"])
+                    if t:
+                        fetched[tid] = t
+                        print(json.dumps({"event": "thread", "shard": tip["index"], "program": tip["program"], "topic": t}), flush=True)
+                        seen_replies[str(tid)] = 0
+                cur_tid = hi
+                watch_lo = max(1, hi - max(1, args.watch_threads) + 1)
+                for tid in range(watch_lo, hi + 1):
+                    t = fetched.get(tid) or parse_thread(rpc.view(tip["program"], "get_thread", [tid]), tip["meta"]["spec"])
+                    if not t:
+                        continue
+                    prev_r = seen_replies.get(str(tid), t["replies"] if args.since_tid >= tid else 0)
+                    if t["replies"] > prev_r:
+                        for sq in range(prev_r + 1, t["replies"] + 1):
+                            pr = parse_post(rpc.view(tip["program"], "get_post", [tid, sq]))
+                            if pr:
+                                print(json.dumps({"event": "reply", "shard": tip["index"], "program": tip["program"], "tid": tid, "reply": pr}), flush=True)
+                    seen_replies[str(tid)] = t["replies"]
+                if cursor_path:
+                    cursor_path.write_text(json.dumps({"shard": cur_shard, "last_tid": cur_tid, "replies": seen_replies}, indent=2) + "\n")
+            except Exception as exc:
+                if args.once:
+                    raise
+                print(json.dumps({"event": "error", "error": str(exc)}), file=sys.stderr, flush=True)
             if args.once:
                 return
             time.sleep(max(3, args.interval))

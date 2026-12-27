@@ -165,7 +165,7 @@ class RpcClient:
         self.rpc_url = self.rpc_urls[0]
         self.user_agent = user_agent
 
-    def call(self, method: str, params: list, timeout: int = 30, retries: int = 3) -> dict:
+    def call(self, method: str, params: list, timeout: int = 30, retries: int = 5) -> dict:
         payload = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode()
         last_exc: Exception | None = None
         last: dict = {}
@@ -181,14 +181,14 @@ class RpcClient:
                     last = json.loads(resp.read().decode())
                 err = last.get("error")
                 if isinstance(err, dict) and err.get("code") in (-32012, -32005) and attempt + 1 < retries:
-                    time.sleep(0.6 * (attempt + 1))
+                    time.sleep(0.35 * (attempt + 1))
                     continue
                 self.rpc_url = url
                 return last
             except Exception as exc:
                 last_exc = exc
                 if attempt + 1 < retries:
-                    time.sleep(0.5 * (attempt + 1))
+                    time.sleep(0.4 * (attempt + 1))
         if last:
             return last
         if last_exc:
