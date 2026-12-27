@@ -4,7 +4,31 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Octra Forum Circle</title>
-<link rel="stylesheet" href="/style.css">
+<style>
+*{box-sizing:border-box}
+body{margin:0;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;background:#f6f7f9;color:#1e293b;font-size:14px}
+.wrap{max-width:860px;margin:0 auto;padding:16px}
+.bar{display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap;margin-bottom:10px}
+h1{margin:0;font-size:20px}
+.muted{margin:4px 0 0;color:#64748b;font-size:12px}
+.acts,.cats,.row{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+.cats{margin:8px 0}
+button{padding:6px 10px;border:1px solid #cbd5e1;background:#fff;color:#1e293b;border-radius:4px;cursor:pointer;font-size:12px}
+button:hover{background:#f1f5f9}
+button.active{background:#1e3a5f;color:#fff;border-color:#1e3a5f}
+.status{font-family:monospace;font-size:12px;color:#475569;padding:6px 10px;background:#e2e8f0;border-radius:4px;margin-bottom:10px;word-break:break-word}
+.notice{padding:8px 10px;background:#fef3c7;border:1px solid #f59e0b;border-radius:4px;margin-bottom:10px;font-size:13px}
+.card{background:#fff;border:1px solid #e2e8f0;border-radius:6px;padding:12px;margin-bottom:10px;display:grid;gap:8px}
+input,textarea,select{width:100%;padding:7px 8px;border:1px solid #cbd5e1;border-radius:4px;font:inherit}
+.item{background:#fff;border:1px solid #e2e8f0;border-radius:6px;padding:12px;margin-bottom:8px;cursor:pointer}
+.item:hover{border-color:#94a3b8}
+.t-title{font-weight:600;margin-bottom:4px}
+.meta{font-family:monospace;font-size:11px;color:#64748b;word-break:break-all}
+.body{white-space:pre-wrap;word-break:break-word;line-height:1.5;margin:8px 0}
+.reply{border-top:1px solid #e2e8f0;padding-top:10px;margin-top:10px}
+.reply.nested{margin-left:20px;padding-left:10px;border-left:2px solid #cbd5e1}
+img.media{max-width:100%;max-height:360px;border-radius:4px;border:1px solid #e2e8f0;margin-top:6px;display:block}
+</style>
 </head>
 <body>
 <div class="wrap">
@@ -22,20 +46,261 @@
   <div id="banner" class="notice" hidden></div>
   <div id="cats" class="cats"></div>
   <div id="status" class="status">connecting to circle bridge...</div>
-  <form id="new-form" class="card" hidden>
+  <div id="new-form" class="card" hidden>
     <select id="f-cat"></select>
-    <input id="f-title" type="text" maxlength="140" placeholder="thread title" required>
-    <textarea id="f-body" rows="4" maxlength="4096" placeholder="write post..." required></textarea>
+    <input id="f-title" type="text" maxlength="140" placeholder="thread title">
+    <textarea id="f-body" rows="4" maxlength="4096" placeholder="write post..."></textarea>
     <input id="f-media" type="text" maxlength="256" placeholder="optional /media/... path">
-    <button type="submit">publish</button>
-  </form>
-  <form id="prof-form" class="card" hidden>
+    <div class="row">
+      <button id="btn-pub" type="button">publish</button>
+      <button id="btn-pub-cancel" type="button">cancel</button>
+    </div>
+  </div>
+  <div id="prof-form" class="card" hidden>
     <input id="p-name" type="text" maxlength="48" placeholder="display name">
     <input id="p-bio" type="text" maxlength="200" placeholder="bio">
-    <button type="submit">save profile</button>
-  </form>
+    <div class="row">
+      <button id="btn-psave" type="button">save profile</button>
+      <button id="btn-pcancel" type="button">cancel</button>
+    </div>
+  </div>
   <main id="main"></main>
 </div>
-<script src="/app.js"></script>
+<script>
+(() => {
+  'use strict';
+  const $ = (id) => document.getElementById(id);
+  const st = { meta: null, cat: -1, page: 1 };
+
+  const setStatus = (m) => { $('status').textContent = m; };
+  const shortAddr = (a) => a && a.length > 14 ? `${a.slice(0, 8)}..${a.slice(-4)}` : (a || '');
+  const fmtOct = (raw) => {
+    const s = BigInt(raw || 0).toString().padStart(7, '0');
+    return (s.slice(0, -6) + '.' + s.slice(-6)).replace(/\.?0+$/, '') + ' OCT';
+  };
+
+  async function view(method, params = []) {
+    const r = await window.OctraCircle.request('program.view', { method, params });
+    const v = r && typeof r === 'object' && 'result' in r ? r.result : r;
+    return typeof v === 'string' ? JSON.parse(v) : v;
+  }
+
+  async function call(method, params = [], ou = '10000') {
+    return window.OctraCircle.request('program.call', { method, params, ou });
+  }
+
+  async function mediaNode(path) {
+    if (!path || !path.startsWith('/media/')) return null;
+    try {
+      const a = await window.OctraCircle.request('circle.asset', { path });
+      if (a && a.body_b64) {
+        const ct = /^image\/(svg\+xml|png|jpeg|webp|gif)$/i.test(a.content_type || '') ? a.content_type : 'image/svg+xml';
+        const img = document.createElement('img');
+        img.className = 'media';
+        img.src = `data:${ct};base64,${a.body_b64}`;
+        img.alt = path;
+        return img;
+      }
+    } catch (_) {}
+    const tag = document.createElement('div');
+    tag.className = 'meta';
+    tag.textContent = `[attached media: ${path}]`;
+    return tag;
+  }
+
+  function renderCats() {
+    const bar = $('cats');
+    const sel = $('f-cat');
+    bar.replaceChildren();
+    sel.replaceChildren();
+    const mk = (label, idx) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = st.cat === idx ? 'active' : '';
+      b.textContent = label;
+      b.onclick = () => { st.cat = idx; st.page = 1; renderCats(); loadFeed().catch((e) => setStatus(e.message)); };
+      bar.append(b);
+    };
+    mk('all', -1);
+    (st.meta.categories || []).forEach((c, i) => {
+      mk(c, i);
+      const o = document.createElement('option');
+      o.value = String(i);
+      o.textContent = c;
+      sel.append(o);
+    });
+  }
+
+  async function loadFeed() {
+    setStatus('loading threads...');
+    const d = await view('get_threads', [st.cat, st.page, 20]);
+    const main = $('main');
+    main.replaceChildren();
+    if (!d.threads.length) {
+      main.textContent = 'no threads yet';
+      setStatus('ready');
+      return;
+    }
+    const cats = st.meta.categories || [];
+    for (const t of d.threads) {
+      const el = document.createElement('div');
+      el.className = 'item';
+      el.onclick = () => openThread(t.tid).catch((e) => setStatus(e.message));
+      const ti = document.createElement('div');
+      ti.className = 't-title';
+      ti.textContent = `${t.pinned ? '[pin] ' : ''}${t.locked ? '[locked] ' : ''}${t.hidden ? '[hidden] ' : ''}${t.title}`;
+      const me = document.createElement('div');
+      me.className = 'meta';
+      me.textContent = `#${t.tid} | ${cats[t.cat] || 'General'} | ${t.author_name || shortAddr(t.author)} | score ${t.score} | tips ${fmtOct(t.tips)} | ${t.replies} replies`;
+      el.append(ti, me);
+      main.append(el);
+    }
+    setStatus(`shard #${st.meta.shard_index} | ${st.meta.thread_count} threads | ${st.meta.post_count} replies`);
+  }
+
+  async function openThread(tid) {
+    setStatus(`loading #${tid}...`);
+    const th = await view('get_thread', [tid]);
+    const rp = await view('get_replies', [tid, 0, 50]);
+    const main = $('main');
+    main.replaceChildren();
+    const card = document.createElement('div');
+    card.className = 'card';
+    const back = document.createElement('button');
+    back.type = 'button';
+    back.textContent = 'back';
+    back.onclick = () => loadFeed().catch((e) => setStatus(e.message));
+    const h = document.createElement('div');
+    h.className = 't-title';
+    h.textContent = `#${th.tid} ${th.title}`;
+    const m = document.createElement('div');
+    m.className = 'meta';
+    m.textContent = `${th.author_name || shortAddr(th.author)} | epoch ${th.created} | score ${th.score} | tips ${fmtOct(th.tips)}`;
+    const b = document.createElement('div');
+    b.className = 'body';
+    b.textContent = th.hidden ? '[hidden]' : th.body;
+    card.append(back, h, m, b);
+    if (!th.hidden && th.media) {
+      const node = await mediaNode(th.media);
+      if (node) card.append(node);
+    }
+    if (!st.meta.archived) {
+      const row = document.createElement('div');
+      row.className = 'row';
+      const up = document.createElement('button');
+      up.type = 'button';
+      up.textContent = '+1 upvote';
+      up.onclick = () => call('vote', [0, th.tid, 0, 1]).then(() => setStatus('vote sent')).catch((e) => setStatus(e.message));
+      const tip = document.createElement('button');
+      tip.type = 'button';
+      tip.textContent = 'tip OCT';
+      tip.onclick = () => call('tip', [0, th.tid, 0]).then(() => setStatus('tip sent')).catch((e) => setStatus(e.message));
+      row.append(up, tip);
+      card.append(row);
+    }
+    for (const r of rp.replies) {
+      const d = document.createElement('div');
+      d.className = `reply${r.parent > 0 ? ' nested' : ''}`;
+      const rm = document.createElement('div');
+      rm.className = 'meta';
+      rm.textContent = `#${r.seq}${r.parent ? ` -> #${r.parent}` : ''} | ${r.author_name || shortAddr(r.author)} | score ${r.score} | tips ${fmtOct(r.tips)}`;
+      const rb = document.createElement('div');
+      rb.className = 'body';
+      rb.textContent = r.hidden ? '[hidden]' : r.body;
+      d.append(rm, rb);
+      if (!r.hidden && r.media) {
+        const node = await mediaNode(r.media);
+        if (node) d.append(node);
+      }
+      if (!st.meta.archived) {
+        const ra = document.createElement('div');
+        ra.className = 'row';
+        const ru = document.createElement('button');
+        ru.type = 'button';
+        ru.textContent = '+1';
+        ru.onclick = () => call('vote', [1, th.tid, r.seq, 1]).then(() => setStatus('reply vote sent')).catch((e) => setStatus(e.message));
+        const rt = document.createElement('button');
+        rt.type = 'button';
+        rt.textContent = 'tip OCT';
+        rt.onclick = () => call('tip', [1, th.tid, r.seq]).then(() => setStatus('reply tip sent')).catch((e) => setStatus(e.message));
+        ra.append(ru, rt);
+        d.append(ra);
+      }
+      card.append(d);
+    }
+    if (!st.meta.archived && !th.locked) {
+      const box = document.createElement('div');
+      box.className = 'card';
+      const ta = document.createElement('textarea');
+      ta.rows = 3;
+      ta.placeholder = 'reply...';
+      const sb = document.createElement('button');
+      sb.type = 'button';
+      sb.textContent = 'post reply';
+      sb.onclick = async () => {
+        if (!ta.value.trim()) return;
+        try {
+          await call('create_reply', [th.tid, 0, ta.value.trim(), '']);
+          ta.value = '';
+          setStatus('reply submitted');
+        } catch (e) { setStatus(e.message); }
+      };
+      box.append(ta, sb);
+      card.append(box);
+    }
+    main.append(card);
+    setStatus(`thread #${tid}`);
+  }
+
+  async function boot() {
+    if (!window.OctraCircle) {
+      setStatus('open this circle inside octra webcli circle browser');
+      return;
+    }
+    st.meta = await view('get_meta', []);
+    $('title').textContent = st.meta.title || 'Forum';
+    $('desc').textContent = st.meta.description || '';
+    if (st.meta.next_circle) {
+      const bn = $('banner');
+      bn.hidden = false;
+      const a = document.createElement('a');
+      a.href = `oct://${st.meta.next_circle}/index.html`;
+      a.textContent = `this shard is archived, open successor shard ${shortAddr(st.meta.next_circle)}`;
+      bn.replaceChildren(a);
+      $('btn-new').hidden = true;
+    }
+    renderCats();
+    await loadFeed();
+  }
+
+  $('btn-new').onclick = () => { $('new-form').hidden = !$('new-form').hidden; };
+  $('btn-pub-cancel').onclick = () => { $('new-form').hidden = true; };
+  $('btn-prof').onclick = () => { $('prof-form').hidden = !$('prof-form').hidden; };
+  $('btn-pcancel').onclick = () => { $('prof-form').hidden = true; };
+  $('btn-ref').onclick = () => boot().catch((e) => setStatus(e.message));
+  $('btn-pub').onclick = async () => {
+    const title = $('f-title').value.trim();
+    const body = $('f-body').value.trim();
+    if (!title || !body) return setStatus('title and body required');
+    try {
+      await call('create_thread', [Number($('f-cat').value), title, body, $('f-media').value.trim()]);
+      $('new-form').hidden = true;
+      $('f-title').value = '';
+      $('f-body').value = '';
+      $('f-media').value = '';
+      setStatus('thread submitted');
+    } catch (e) { setStatus(e.message); }
+  };
+  $('btn-psave').onclick = async () => {
+    try {
+      await call('set_profile', [$('p-name').value.trim(), $('p-bio').value.trim()]);
+      $('prof-form').hidden = true;
+      setStatus('profile updated');
+    } catch (e) { setStatus(e.message); }
+  };
+
+  boot().catch((e) => setStatus(e.message || String(e)));
+})();
+</script>
 </body>
 </html>

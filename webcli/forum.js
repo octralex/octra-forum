@@ -129,31 +129,24 @@ async function waitInitReady(circleId, tries = 20) {
 }
 
 async function uploadCircleUi(circleId, pin) {
-  const files = [
-    ['/index.html', 'text/html; charset=utf-8', './circle/index.html', '../circle/index.html'],
-    ['/style.css', 'text/css; charset=utf-8', './circle/style.css', '../circle/style.css'],
-    ['/app.js', 'application/javascript; charset=utf-8', './circle/app.js', '../circle/app.js']
-  ];
-  for (const [remote, ct, u1, u2] of files) {
-    let bytes = null;
-    for (const u of [u1, u2]) {
-      try {
-        const r = await fetch(u);
-        if (r.ok) { bytes = new Uint8Array(await r.arrayBuffer()); break; }
-      } catch (_) {}
-    }
-    if (!bytes) continue;
-    const b64 = bytesToB64(bytes);
-    await apiJson('/api/circle/asset_plain', {
-      circle_id: circleId,
-      path: remote,
-      content_type: ct,
-      body_b64: b64,
-      encoding: 'identity',
-      ou: assetOu(b64.length),
-      pin
-    });
+  let bytes = null;
+  for (const u of ['./circle/index.html', '../circle/index.html']) {
+    try {
+      const r = await fetch(u);
+      if (r.ok) { bytes = new Uint8Array(await r.arrayBuffer()); break; }
+    } catch (_) {}
   }
+  if (!bytes) return;
+  const b64 = bytesToB64(bytes);
+  await apiJson('/api/circle/asset_plain', {
+    circle_id: circleId,
+    path: '/index.html',
+    content_type: 'text/html',
+    body_b64: b64,
+    encoding: 'identity',
+    ou: assetOu(b64.length),
+    pin
+  });
 }
 
 function showTab(name) {
