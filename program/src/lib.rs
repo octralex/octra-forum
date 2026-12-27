@@ -884,6 +884,19 @@ fn clean_cats_sl(raw: &[u8]) -> Sl {
 }
 
 #[inline(never)]
+fn is_reserved_name(s: &[u8]) -> bool {
+    let mut buf = [0u8; 16];
+    let mut n = 0usize;
+    for &c in s {
+        if matches!(c, b' ' | b'_' | b'-' | b'.') { continue; }
+        if n >= 16 { return false; }
+        buf[n] = if (b'A'..=b'Z').contains(&c) { c + 32 } else { c };
+        n += 1;
+    }
+    matches!(&buf[..n], b"octra" | b"octralabs" | b"octralex" | b"lambda0xe")
+}
+
+#[inline(never)]
 fn norm_handle_sl(s: &[u8]) -> Sl {
     if s.len() < 3 || s.len() > 32 { return 0; }
     let p = bump_alloc(s.len());
@@ -1007,6 +1020,7 @@ fn handle_update() {
             if !ok() { return; }
             let lh_sl = norm_handle_sl(handle);
             if lh_sl == 0 || vault.len() < 16 || vault.len() > 320 || proof_tx.len() > 96 { return err(118); }
+            if is_reserved_name(handle) { return err(121); }
             if !main_addr.is_empty() && !is_valid_addr(main_addr) { return err(118); }
             let lh = sl_as(lh_sl);
             k_pref(b'k', caller);
@@ -1033,6 +1047,7 @@ fn handle_update() {
             let (name, bio) = (p_trim(0), p_opt_trim(1));
             if !ok() { return; }
             if name.len() > 48 || bio.len() > 200 { return err(120); }
+            if is_reserved_name(name) { return err(121); }
             u.name = dup(name); u.bio = dup(bio);
             if save_user(u, caller, ep) { emit_event(b"ProfileUpdated", caller); finish_bool(); }
         }

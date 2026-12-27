@@ -192,7 +192,7 @@
         if (!p.sealed) await waitInit(cid);
         let uiTx = '';
         if (p.ui_plain_b64) {
-          setStatus('step 3/3: uploading on-chain circle UI...');
+          setStatus('step 3/3: uploading onchain circle UI...');
           const u = await api('/api/circle/asset_plain', {
             circle_id: cid, path: '/index.html', content_type: 'text/html',
             body_b64: p.ui_plain_b64, encoding: 'identity', ou: String(p.ui_ou || '10000'), pin

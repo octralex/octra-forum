@@ -767,7 +767,7 @@ global flags:
     const file = pos[1];
     const ct = MIME[path.extname(file).toLowerCase()] || 'image/png';
     const b64 = fs.readFileSync(file).toString('base64');
-    if (b64.length > 60000) throw new Error(`base64 size ${b64.length} exceeds 60000 byte on-chain media limit`);
+    if (b64.length > 60000) throw new Error(`base64 size ${b64.length} exceeds 60000 byte onchain media limit`);
     const r = await signer.circleCall(target, 'put_media', [ct, b64], ou);
     const m = await rpc.viewJson(target, 'get_meta', [], signer);
     print({ ...r, path: `/kv/${m.media_count}` });

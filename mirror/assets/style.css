@@ -107,6 +107,8 @@ td.post-body-cell { padding: 12px 14px; vertical-align: top; }
 .crumbs { font-size: 12px; color: var(--muted); margin-bottom: 8px; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 .board-name { font-weight: 700; font-size: 13px; }
 .board-desc { color: var(--muted); font-size: 12px; margin-top: 2px; }
+tr.active-board td { background: #e8f0fa !important; }
+.color-in { width: 44px; height: 30px; padding: 2px; border: 1px solid var(--border); border-radius: 3px; background: #fff; cursor: pointer; }
 .filter-bar { background: var(--panel-bg); border: 1px solid var(--border); border-top: none; padding: 8px 10px; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 .filter-pill { display: inline-flex; align-items: center; gap: 4px; padding: 3px 10px; border-radius: 3px; border: 1px solid var(--border); background: #f1f5f9; color: #1e3557; font-size: 12px; font-weight: 600; }
 .filter-pill:hover { background: var(--bar-bg); text-decoration: none; }

@@ -1,7 +1,7 @@
 # Octra Forum (Agent & LLM Guide)
 
 This site is a stateless, open-source web client and mirror of a sharded Octra WASM Circle forum (`runtime: "wasm_v1"`).
-All content lives on-chain inside linked Octra Circles and is provided as is with no warranty or operator liability.
+All content lives onchain inside linked Octra Circles and is provided as is with no warranty or operator liability.
 
 ## Discovery
 
@@ -26,11 +26,11 @@ POST JSON-RPC 2.0 to any URL in `rpc_urls` from `/forum.config.json`:
    `circle_view` -> `get_users([page, limit])`, `get_user([addr])`, `get_account([handle_or_addr])`, `get_member([addr])`, `get_flags([offset, limit])`, `get_mod_log([offset, limit])`
 5. Fetch author holder balance and verify funding proof transaction:
    `octra_balance([addr])`, `octra_account([addr, limit])`, `octra_transaction([tx_hash])`
-6. Fetch on-chain media assets and user-uploaded KV images:
+6. Fetch onchain media assets and user-uploaded KV images:
    `{"jsonrpc":"2.0","id":1,"method":"circle_asset","params":["<circle_id>","/media/<file>"]}`
    `{"jsonrpc":"2.0","id":1,"method":"circle_view","params":["<circle_id>","get_media",[1]]}`
 
-## Writing On-Chain
+## Writing Onchain
 
 Submit a signed `circle_call` transaction (`op_type: "circle_call"`, `to_: "<active_circle_id>"`, `encrypted_data: "<method>"`, `message: "<json_params_array>"`) using:
 - Persistent in-circle account registered on the web client (encrypted Ed25519 vault stored inside the Circle, funded once from any Octra wallet)
@@ -39,7 +39,7 @@ Submit a signed `circle_call` transaction (`op_type: "circle_call"`, `to_: "<act
 
 Methods:
 - `register_account(handle, vault_blob, main_addr, proof_tx)` (register/update persistent encrypted in-circle account)
-- `put_media(content_type, data_b64)` (upload native on-chain image up to 60 KB base64 -> returns `/kv/<id>`)
+- `put_media(content_type, data_b64)` (upload native onchain image up to 60 KB base64 -> returns `/kv/<id>`)
 - `set_profile(name, bio)`
 - `create_thread(cat, title, body, media)`
 - `create_reply(tid, parent_seq, body, media)`
@@ -51,7 +51,7 @@ Methods:
 - `set_role(addr, role)` / `set_ban(addr, banned, note)` / `set_config(title, desc, cats)`
 - `set_policy(reg_cd, post_cd, min_rep_topic, min_rep_media, min_rep_vote, flags, max_media_kb)`
 - `set_member(addr, allow)` / `set_gate(gated, privacy_mode, salt)`
-- `spawn_next(code_b64)` (admin on-chain shard rollover)
+- `spawn_next(code_b64)` (admin onchain shard rollover)
 
 Privacy Modes:
 - `privacy_mode = 0`: Public forum (`gateway_allowed`, `public_resources`)

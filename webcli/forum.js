@@ -308,7 +308,7 @@ async function launchForum() {
     await waitInitReady(circleId);
 
     if (withUi) {
-      setStatus(isSealed ? 'step 3/3: encrypting & uploading sealed UI (OCRS1)...' : 'step 3/3: uploading on-chain circle ui...');
+      setStatus(isSealed ? 'step 3/3: encrypting & uploading sealed UI (OCRS1)...' : 'step 3/3: uploading onchain circle ui...');
       const sOpts = isSealed ? { passphrase: pass, keyId: $('l-keyid').value.trim() || 'k1', padding: $('l-pad').value || '4k' } : null;
       await uploadCircleUi(circleId, pin, sOpts);
     }
@@ -589,9 +589,9 @@ async function openThread(tid) {
 async function spawnSuccessor() {
   try {
     const codeB64 = await loadWasmB64();
-    const pin = await askPin('spawn successor shard', `archives shard #${state.meta.shard_index} and spawns shard #${state.meta.shard_index + 1} on-chain`);
+    const pin = await askPin('spawn successor shard', `archives shard #${state.meta.shard_index} and spawns shard #${state.meta.shard_index + 1} onchain`);
     if (!pin) return;
-    setStatus('spawning successor circle on-chain...');
+    setStatus('spawning successor circle onchain...');
     await callCircle(state.activeCircle, 'spawn_next', [codeB64], '0', '10000', pin);
     let nextId = '';
     for (let i = 0; i < 20; i++) {

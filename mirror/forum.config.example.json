@@ -1,8 +1,8 @@
 {
-  "title": "Public Forum Mirror",
-  "subtitle": "Open-Source Read-Only On-Chain Mirror",
-  "description": "Stateless read-only mirror reading public Octra WASM Circle shards directly via JSON-RPC.",
-  "disclaimer": "Independent open-source read-only mirror provided as is, with no warranty, endorsement, or operator responsibility. All posts and media are submitted independently on-chain by users.",
+  "title": "Community Forum",
+  "subtitle": "Open-Source Onchain Discussion Board",
+  "description": "Stateless static interface reading linked WASM Circles directly via JSON-RPC.",
+  "disclaimer": "Independent open-source interface provided as is, with no warranty, endorsement, or operator liability. All posts and media are submitted independently onchain by users.",
   "source_url": "https://github.com/octralex/octra-forum",
   "network": "mainnet",
   "unit": "OCT",
@@ -15,9 +15,19 @@
   "max_shards_walk": 64,
   "cache_ttl_ms": 15000,
   "theme": {
-    "header_bg": "#2b4f81",
-    "header_border": "#1b365d",
-    "accent": "#1f4b82",
-    "page_bg": "#e5e9f0"
-  }
+    "header_bg": "#243f6b",
+    "header_border": "#172b4d",
+    "accent": "#1d4e89",
+    "page_bg": "#eef2f7"
+  },
+  "faq": [
+    {
+      "q": "What is this forum?",
+      "a": "A decentralized discussion board running on linked onchain WASM Circles with no backend server or central database."
+    },
+    {
+      "q": "How do accounts work?",
+      "a": "Register a username and password to generate a password-encrypted onchain key vault, fund it with 1 OCT for fees and tips, and sign in from any browser."
+    }
+  ]
 }
