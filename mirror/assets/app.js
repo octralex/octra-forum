@@ -24,6 +24,7 @@
     balCache: new Map(),
     acctCache: new Map(),
     txProofCache: new Map(),
+    funderCache: new Map(),
     e2eKey: null,
     e2eCircle: '',
     userRole: 0,
@@ -382,8 +383,35 @@
     return null;
   }
 
+  async function findOriginalFunder(addr) {
+    if (!CIRCLE_RE.test(addr || '')) return null;
+    if (st.funderCache.has(addr)) return st.funderCache.get(addr);
+    try {
+      const acctInfo = await rpcCall('octra_account', [addr, 25]);
+      const txs = [...(acctInfo?.recent_txs || [])].sort((a, b) => (a.epoch || 0) - (b.epoch || 0));
+      let fallback = null;
+      for (const t of txs) {
+        const full = await rpcCall('octra_transaction', [t.hash]).catch(() => null);
+        if (!full || full.status !== 'confirmed' || full.to !== addr) continue;
+        if (!CIRCLE_RE.test(full.from || '') || full.from === addr) continue;
+        const amt = BigInt(full.amount_raw || 0);
+        if (amt >= 1000000n) {
+          const found = { mainAddr: full.from, proofTx: full.tx_hash || t.hash };
+          st.funderCache.set(addr, found);
+          return found;
+        }
+        if (!fallback && amt > 0n) fallback = { mainAddr: full.from, proofTx: full.tx_hash || t.hash };
+      }
+      st.funderCache.set(addr, fallback);
+      return fallback;
+    } catch (_) {
+      return null;
+    }
+  }
+
   async function verifyFundingProof(acc) {
-    if (!acc || !acc.exists || !CIRCLE_RE.test(acc.main_addr || '') || !acc.proof_tx || !acc.handle) return false;
+    if (!acc || !acc.exists || !CIRCLE_RE.test(acc.main_addr || '') || !acc.proof_tx) return false;
+    if (acc.main_addr === acc.poster) return false;
     const key = `${acc.poster}:${acc.main_addr}:${acc.proof_tx}`;
     if (st.txProofCache.has(key)) return st.txProofCache.get(key);
     try {
@@ -392,7 +420,6 @@
         tx && tx.status === 'confirmed' &&
         tx.from === acc.main_addr &&
         tx.to === acc.poster &&
-        tx.message === `octra-forum:${acc.handle}` &&
         BigInt(tx.amount_raw || 0) > 0n
       );
       st.txProofCache.set(key, ok);
@@ -425,10 +452,18 @@
     let totalRaw = bal ? bal.raw : 0n;
     let verified = false;
     let mainAddr = '';
-    if (acc && acc.exists && acc.main_addr && acc.proof_tx) {
-      verified = await verifyFundingProof(acc);
-      if (verified) {
+    if (acc && acc.exists) {
+      if (acc.main_addr && acc.proof_tx && await verifyFundingProof(acc)) {
+        verified = true;
         mainAddr = acc.main_addr;
+      } else {
+        const orig = await findOriginalFunder(addr);
+        if (orig && orig.mainAddr && orig.mainAddr !== addr) {
+          verified = true;
+          mainAddr = orig.mainAddr;
+        }
+      }
+      if (verified && mainAddr && mainAddr !== addr) {
         const mBal = await fetchBalance(mainAddr);
         if (mBal) totalRaw += mBal.raw;
       }
@@ -571,6 +606,134 @@
     await render();
   }
 
+  async function compressImageFile(file) {
+    if (!file || !file.type || !file.type.startsWith('image/')) throw new Error('select an image file');
+    const rawBuf = new Uint8Array(await file.arrayBuffer());
+    if (file.type === 'image/gif' && rawBuf.length <= 44000) {
+      const b64 = bytesToB64(rawBuf);
+      return { contentType: 'image/gif', bytes: rawBuf, b64, previewUrl: URL.createObjectURL(file) };
+    }
+    const imgUrl = URL.createObjectURL(file);
+    let img;
+    try {
+      img = await new Promise((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = () => reject(new Error('failed to decode image'));
+        el.src = imgUrl;
+      });
+    } finally {
+      URL.revokeObjectURL(imgUrl);
+    }
+    const canvas = document.createElement('canvas');
+    const ctx = canvas.getContext('2d');
+    const scales = [1024, 800, 640, 480, 360];
+    const mimes = ['image/webp', 'image/jpeg'];
+    const quals = [0.82, 0.7, 0.56, 0.42];
+    for (const maxDim of scales) {
+      let w = img.naturalWidth || img.width;
+      let h = img.naturalHeight || img.height;
+      if (w > maxDim || h > maxDim) {
+        const s = maxDim / Math.max(w, h);
+        w = Math.max(1, Math.round(w * s));
+        h = Math.max(1, Math.round(h * s));
+      }
+      canvas.width = w;
+      canvas.height = h;
+      ctx.clearRect(0, 0, w, h);
+      ctx.drawImage(img, 0, 0, w, h);
+      for (const mime of mimes) {
+        for (const q of quals) {
+          const blob = await new Promise((r) => canvas.toBlob(r, mime, q));
+          if (!blob || blob.type !== mime) continue;
+          const bytes = new Uint8Array(await blob.arrayBuffer());
+          if (bytes.length <= 44000) {
+            return { contentType: mime, bytes, b64: bytesToB64(bytes), previewUrl: URL.createObjectURL(blob) };
+          }
+        }
+      }
+    }
+    throw new Error('image too large to compress under 44 KB on-chain limit');
+  }
+
+  async function uploadNativeMedia(item, circle, privacyMode) {
+    let ct = item.contentType;
+    let b64 = item.b64;
+    if (privacyMode === 1 && st.e2eKey) {
+      const nonce = crypto.getRandomValues(new Uint8Array(12));
+      const encCt = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv: nonce }, st.e2eKey, item.bytes));
+      const merged = new Uint8Array(12 + encCt.length);
+      merged.set(nonce, 0); merged.set(encCt, 12);
+      ct = 'application/octet-stream';
+      b64 = bytesToB64(merged);
+    }
+    flashBanner('tx-banner', `Uploading image on-chain (${Math.round(item.bytes.length / 1024)} KB)...`);
+    const txHash = await submitSignedTx(st.account, circle, '0', 10000, 'circle_call', 'put_media', JSON.stringify([ct, b64]));
+    flashBanner('tx-banner', `Confirming on-chain image (${txHash.slice(0, 12)}...)...`);
+    await waitTxConfirmed(txHash, 'circle_call');
+    const rcpt = await rpcCall('contract_receipt', [txHash]).catch(() => null);
+    if (typeof rcpt?.return_value === 'string' && /^\/kv\/\d+$/.test(rcpt.return_value)) {
+      return rcpt.return_value;
+    }
+    const m = await view(circle, 'get_meta', [], true);
+    return `/kv/${m.media_count}`;
+  }
+
+  function wireImagePicker(ids, textareaId) {
+    let attached = null;
+    const fileIn = $(ids.file);
+    const btn = $(ids.btn);
+    const clr = $(ids.clr);
+    const info = $(ids.info);
+    const img = $(ids.img);
+    const ta = $(textareaId);
+
+    const setItem = (item) => {
+      if (attached?.previewUrl) URL.revokeObjectURL(attached.previewUrl);
+      attached = item;
+      if (item) {
+        img.src = item.previewUrl;
+        img.hidden = false;
+        clr.hidden = false;
+        info.textContent = `${(item.bytes.length / 1024).toFixed(1)} KB ${item.contentType.split('/')[1].toUpperCase()}`;
+      } else {
+        img.removeAttribute('src');
+        img.hidden = true;
+        clr.hidden = true;
+        info.textContent = 'Attach or paste image (stored on-chain)';
+        if (fileIn) fileIn.value = '';
+      }
+    };
+
+    const handleFile = async (f) => {
+      if (!f) return;
+      try {
+        info.textContent = 'Compressing image...';
+        const item = await compressImageFile(f);
+        setItem(item);
+      } catch (err) {
+        info.textContent = err.message || 'Image error';
+      }
+    };
+
+    if (btn && fileIn) btn.onclick = () => fileIn.click();
+    if (fileIn) fileIn.onchange = () => handleFile(fileIn.files?.[0]);
+    if (clr) clr.onclick = () => setItem(null);
+    if (ta) {
+      ta.addEventListener('paste', (e) => {
+        const items = e.clipboardData?.items || [];
+        for (const it of items) {
+          if (it.type && it.type.startsWith('image/')) {
+            e.preventDefault();
+            handleFile(it.getAsFile());
+            break;
+          }
+        }
+      });
+    }
+    return { get: () => attached, clear: () => setItem(null) };
+  }
+
   async function fetchAssetUrl(circle, mediaPath) {
     if (!mediaPath) return '';
     let cid = circle;
@@ -579,7 +742,33 @@
       cid = mediaPath.slice(6, 53);
       p = mediaPath.slice(53);
     }
-    if (!CIRCLE_RE.test(cid) || !p.startsWith('/media/')) return '';
+    if (!CIRCLE_RE.test(cid)) return '';
+    const kvMatch = p.match(/^\/kv\/(\d+)$/);
+    if (kvMatch) {
+      const key = `${cid}${p}:${st.e2eKey ? 'u' : 'l'}`;
+      if (st.assetCache.has(key)) return st.assetCache.get(key);
+      try {
+        const raw = await view(cid, 'get_media', [Number(kvMatch[1])]);
+        if (typeof raw !== 'string') return '';
+        const nl = raw.indexOf('\n');
+        if (nl < 1) return '';
+        let ct = raw.slice(0, nl);
+        let bytes = b64ToBytes(raw.slice(nl + 1));
+        if (ct === 'application/octet-stream') {
+          if (!st.e2eKey) return '';
+          const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: bytes.subarray(0, 12) }, st.e2eKey, bytes.subarray(12));
+          bytes = new Uint8Array(plain);
+          ct = 'image/webp';
+        }
+        if (!/^image\/(webp|jpeg|png|gif)$/i.test(ct)) return '';
+        const url = URL.createObjectURL(new Blob([bytes], { type: ct }));
+        st.assetCache.set(key, url);
+        return url;
+      } catch (_) {
+        return '';
+      }
+    }
+    if (!p.startsWith('/media/')) return '';
     const key = `${cid}${p}`;
     if (st.assetCache.has(key)) return st.assetCache.get(key);
     try {
@@ -797,8 +986,14 @@
           <select id="nt-cat" class="input input-inline">${catOpts}</select>
           <input id="nt-title" class="input flex-1" type="text" maxlength="140" placeholder="Topic title">
         </div>
-        <textarea id="nt-body" class="input" rows="5" maxlength="4096" placeholder="Write your post (plain text or markdown, no raw HTML tags)..."></textarea>
-        <input id="nt-media" class="input" type="text" maxlength="256" placeholder="Optional on-chain media path (/media/image.svg or oct://.../media/...)">
+        <textarea id="nt-body" class="input" rows="5" maxlength="4096" placeholder="Write your post (plain text or markdown, paste an image directly)..."></textarea>
+        <div class="attach-bar">
+          <input id="nt-file" type="file" accept="image/*" hidden>
+          <button type="button" id="nt-attach" class="btn btn-sm">Attach Image</button>
+          <button type="button" id="nt-attach-clr" class="btn btn-sm btn-danger" hidden>Remove</button>
+          <span id="nt-attach-info" class="muted">Attach or paste image (stored on-chain)</span>
+        </div>
+        <img id="nt-attach-img" class="attach-preview" alt="attachment preview" hidden>
         <div class="form-row">
           <button type="button" id="nt-submit" class="btn btn-primary">Publish Topic</button>
           <button type="button" id="nt-cancel" class="btn">Cancel</button>
@@ -817,6 +1012,10 @@
         </div>
       </div>`;
 
+    const ntPicker = wireImagePicker(
+      { file: 'nt-file', btn: 'nt-attach', clr: 'nt-attach-clr', info: 'nt-attach-info', img: 'nt-attach-img' },
+      'nt-body'
+    );
     const tBtn = $('toggle-compose');
     if (tBtn) {
       tBtn.onclick = () => {
@@ -832,11 +1031,13 @@
       sBtn.onclick = async () => {
         const rawTitle = $('nt-title').value.trim();
         const rawBody = $('nt-body').value.trim();
-        const media = $('nt-media').value.trim();
         if (!rawTitle || !rawBody) return flashBanner('tx-banner', 'Title and body are required.', 'err');
         if (route.active.meta.privacy_mode === 1 && !st.e2eKey) return flashBanner('tx-banner', 'Unlock the forum passphrase first.', 'err');
         try {
           sBtn.disabled = true;
+          let media = '';
+          const att = ntPicker.get();
+          if (att) media = await uploadNativeMedia(att, route.active.circle, route.active.meta.privacy_mode);
           const title = route.active.meta.privacy_mode === 1 ? await e2eEncrypt(rawTitle) : rawTitle;
           const body = route.active.meta.privacy_mode === 1 ? await e2eEncrypt(rawBody) : rawBody;
           await executeCircleCall('create_thread', [Number($('nt-cat').value), title, body, media]);
@@ -954,8 +1155,14 @@
             <span id="reply-parent-tag" class="badge ok" hidden></span>
             <button type="button" id="reply-parent-clear" class="btn btn-sm" hidden>Clear parent</button>
           </div>
-          <textarea id="rp-body" class="input" rows="4" maxlength="2048" placeholder="Write a reply..."></textarea>
-          <input id="rp-media" class="input" type="text" maxlength="256" placeholder="Optional media path (/media/...)">
+          <textarea id="rp-body" class="input" rows="4" maxlength="2048" placeholder="Write a reply (or paste an image directly)..."></textarea>
+          <div class="attach-bar">
+            <input id="rp-file" type="file" accept="image/*" hidden>
+            <button type="button" id="rp-attach" class="btn btn-sm">Attach Image</button>
+            <button type="button" id="rp-attach-clr" class="btn btn-sm btn-danger" hidden>Remove</button>
+            <span id="rp-attach-info" class="muted">Attach or paste image (stored on-chain)</span>
+          </div>
+          <img id="rp-attach-img" class="attach-preview" alt="attachment preview" hidden>
           <div class="form-row">
             <button type="button" id="rp-submit" class="btn btn-primary">${eff ? 'Post Reply' : 'Sign In / Register to Reply'}</button>
             <span class="muted">${eff ? `Replying as ${st.account.handle ? '@' + st.account.handle : shortAddr(eff)}` : 'Persistent on-chain forum account, works across devices with zero downloads.'}</span>
@@ -1047,16 +1254,22 @@
       }
     };
 
+    const rpPicker = wireImagePicker(
+      { file: 'rp-file', btn: 'rp-attach', clr: 'rp-attach-clr', info: 'rp-attach-info', img: 'rp-attach-img' },
+      'rp-body'
+    );
     const rpSubmit = $('rp-submit');
     if (rpSubmit) {
       rpSubmit.onclick = async () => {
         if (!effectiveAddr()) return openAccountModal('register');
         const rawBody = $('rp-body').value.trim();
-        const media = $('rp-media').value.trim();
         if (!rawBody) return flashBanner('tx-banner', 'Reply text is required.', 'err');
         if (route.active.meta.privacy_mode === 1 && !st.e2eKey) return flashBanner('tx-banner', 'Unlock passphrase first.', 'err');
         try {
           rpSubmit.disabled = true;
+          let media = '';
+          const att = rpPicker.get();
+          if (att) media = await uploadNativeMedia(att, route.active.circle, route.active.meta.privacy_mode);
           const body = route.active.meta.privacy_mode === 1 ? await e2eEncrypt(rawBody) : rawBody;
           const parent = st.replyParent || 0;
           st.replyParent = 0;
@@ -1392,7 +1605,7 @@
           <div class="code-box">Username: <strong>${esc(st.account.handle ? '@' + st.account.handle : '(imported key)')}</strong>
 Account Address: ${esc(st.account.address)}
 Account Balance: <strong>${esc(fmtUnit(holder.posterRaw))}</strong> (pays tx fees and tips)
-${holder.verified ? `Verified Main Wallet: ${esc(holder.mainAddr)}\nTotal Holder Weight: <strong>${esc(fmtUnit(holder.totalRaw))} ✓</strong>` : 'Main Wallet: not bound via funding memo'}</div>
+${holder.verified ? `Original Funder Wallet: ${esc(holder.mainAddr)}\nTotal Holder Weight: <strong>${esc(fmtUnit(holder.totalRaw))} ✓</strong>` : 'Original Funder Wallet: none detected'}</div>
           <div class="copy-row">
             <span class="copy-val">${esc(st.account.address)}</span>
             <button type="button" id="ac-copy-addr" class="btn btn-sm">Copy Address (Top Up)</button>
@@ -1635,10 +1848,9 @@ ${holder.verified ? `Verified Main Wallet: ${esc(holder.mainAddr)}\nTotal Holder
             }
           };
         } else {
-          const memo = `octra-forum:${pending.handle}`;
           pane.innerHTML = `
             <div class="form-grid">
-              <div class="muted">In your Octra wallet (e.g. <code>webcli</code> → <strong>send</strong> tab), send <strong>1 OCT</strong> (or at least 0.05 OCT) to your new forum account below. Your OCT stays 100% yours for posting fees &amp; tipping and can be withdrawn back anytime.</div>
+              <div class="muted">In your Octra wallet (e.g. <code>webcli</code> → <strong>send</strong> tab), send <strong>1 OCT</strong> to your new forum account below. Your funder wallet's OCT balance automatically counts toward your holder weight, and your 1 OCT stays yours for posting fees, tips, or withdrawal back anytime.</div>
               <div>
                 <div class="field-label">1. Recipient Address</div>
                 <div class="copy-row">
@@ -1649,17 +1861,10 @@ ${holder.verified ? `Verified Main Wallet: ${esc(holder.mainAddr)}\nTotal Holder
               <div>
                 <div class="field-label">2. Amount</div>
                 <div class="copy-row">
-                  <span class="copy-val">1 OCT <span class="muted">(min 0.05 OCT)</span></span>
+                  <span class="copy-val">1 OCT</span>
                 </div>
               </div>
-              <div>
-                <div class="field-label">3. Message (proves your main wallet's OCT holder weight)</div>
-                <div class="copy-row">
-                  <span class="copy-val">${esc(memo)}</span>
-                  <button type="button" id="rg-cp-memo" class="btn btn-sm">Copy</button>
-                </div>
-              </div>
-              <div id="rg-status" class="status-wait">Waiting for your transfer to confirm on-chain...</div>
+              <div id="rg-status" class="status-wait">Waiting for 1 OCT transfer to confirm on-chain...</div>
               <div class="form-row">
                 <button type="button" id="rg-check" class="btn btn-primary">Check Now</button>
                 <button type="button" id="rg-reset" class="btn">Start Over</button>
@@ -1667,7 +1872,6 @@ ${holder.verified ? `Verified Main Wallet: ${esc(holder.mainAddr)}\nTotal Holder
             </div>`;
 
           $('rg-cp-addr').onclick = async () => { try { await navigator.clipboard.writeText(pending.address); } catch (_) {} $('rg-cp-addr').textContent = 'Copied'; };
-          $('rg-cp-memo').onclick = async () => { try { await navigator.clipboard.writeText(memo); } catch (_) {} $('rg-cp-memo').textContent = 'Copied'; };
           $('rg-reset').onclick = () => { stopRegPoll(); savePendingReg(null); pending = null; draw(); };
 
           let busy = false;
@@ -1675,26 +1879,31 @@ ${holder.verified ? `Verified Main Wallet: ${esc(holder.mainAddr)}\nTotal Holder
             if (busy || !pending) return;
             busy = true;
             try {
-              const acctInfo = await rpcCall('octra_account', [pending.address, 5]).catch(() => null);
+              const acctInfo = await rpcCall('octra_account', [pending.address, 10]).catch(() => null);
               const balRaw = BigInt(acctInfo?.balance_raw || 0);
-              if (balRaw < 20000n) {
+              if (balRaw < 1000000n) {
                 const sEl = $('rg-status');
-                if (sEl) sEl.textContent = `Waiting for transfer to ${shortAddr(pending.address)}... (balance: ${fmtUnit(balRaw)})`;
+                if (sEl) {
+                  sEl.textContent = balRaw > 0n
+                    ? `Received ${fmtUnit(balRaw)} — send ${fmtUnit(1000000n - balRaw)} more to reach 1 OCT.`
+                    : `Waiting for 1 OCT transfer to ${shortAddr(pending.address)}...`;
+                }
                 busy = false;
                 return;
               }
               stopRegPoll();
               const sEl = $('rg-status');
-              if (sEl) sEl.textContent = `Received ${fmtUnit(balRaw)}! Verifying funding transaction and registering @${pending.handle} on-chain...`;
+              if (sEl) sEl.textContent = `Received ${fmtUnit(balRaw)}! Linking original funder wallet and registering @${pending.handle} on-chain...`;
 
               let mainAddr = '';
               let proofTx = '';
-              for (const t of (acctInfo?.recent_txs || [])) {
+              const txs = [...(acctInfo?.recent_txs || [])].sort((a, b) => (a.epoch || 0) - (b.epoch || 0));
+              for (const t of txs) {
                 const full = await rpcCall('octra_transaction', [t.hash]).catch(() => null);
-                if (full && full.status === 'confirmed' && full.to === pending.address && full.message === memo && CIRCLE_RE.test(full.from || '')) {
+                if (full && full.status === 'confirmed' && full.to === pending.address && CIRCLE_RE.test(full.from || '') && full.from !== pending.address && BigInt(full.amount_raw || 0) > 0n) {
                   mainAddr = full.from;
                   proofTx = full.tx_hash || t.hash;
-                  break;
+                  if (BigInt(full.amount_raw || 0) >= 1000000n) break;
                 }
               }
 
@@ -1722,10 +1931,11 @@ ${holder.verified ? `Verified Main Wallet: ${esc(holder.mainAddr)}\nTotal Holder
               st.viewCache.clear();
               st.balCache.clear();
               st.acctCache.clear();
+              st.funderCache.clear();
               await walkShards();
               await refreshAccountContext();
               closeAccountModal();
-              flashBanner('tx-banner', `Account @${st.account.handle} registered on-chain${mainAddr ? ` (holder weight linked to ${shortAddr(mainAddr)})` : ''}!`, 'ok');
+              flashBanner('tx-banner', `Account @${st.account.handle} registered on-chain${mainAddr ? ` (holder weight includes ${shortAddr(mainAddr)})` : ''}!`, 'ok');
               setTimeout(() => flashBanner('tx-banner', ''), 6000);
               render();
             } catch (err) {

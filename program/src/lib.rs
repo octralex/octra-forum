@@ -24,9 +24,11 @@ const MANIFEST: &[u8] = concat!(
     r#"{"name":"get_delegate","view":true},"#,
     r#"{"name":"get_member","view":true},"#,
     r#"{"name":"get_account","view":true},"#,
+    r#"{"name":"get_media","view":true},"#,
     r#"{"name":"init","view":false},"#,
     r#"{"name":"set_profile","view":false},"#,
     r#"{"name":"register_account","view":false},"#,
+    r#"{"name":"put_media","view":false},"#,
     r#"{"name":"link_poster","view":false},"#,
     r#"{"name":"unlink_poster","view":false},"#,
     r#"{"name":"create_thread","view":false},"#,
@@ -549,9 +551,10 @@ fn is_valid_media(s: &[u8]) -> bool {
     for &b in s {
         if b < 0x20 || b == 0x7f || b == b'<' || b == b'>' || b == b'"' || b == b'\\' { return false; }
     }
-    if s.len() > 7 && &s[..7] == b"/media/" { return true; }
-    if s.len() > 60 && &s[..6] == b"oct://" && &s[53..60] == b"/media/" {
-        return is_valid_addr(&s[6..53]);
+    if (s.len() > 7 && &s[..7] == b"/media/") || (s.len() > 4 && &s[..4] == b"/kv/") { return true; }
+    if s.len() > 57 && &s[..6] == b"oct://" && is_valid_addr(&s[6..53]) {
+        let rest = &s[53..];
+        return (rest.len() > 7 && &rest[..7] == b"/media/") || (rest.len() > 4 && &rest[..4] == b"/kv/");
     }
     false
 }
@@ -652,6 +655,7 @@ struct Meta {
     privacy_mode: u8,
     gated: bool,
     salt: &'static [u8],
+    media_count: u32,
 }
 
 impl Meta {
@@ -662,7 +666,7 @@ impl Meta {
             user_count: 0, kv_entries: 0, kv_bytes: 0,
             owner: &[], title: &[], desc: &[],
             cats: b"General", prev: &[], next: &[],
-            privacy_mode: 0, gated: false, salt: &[],
+            privacy_mode: 0, gated: false, salt: &[], media_count: 0,
         }
     }
 
@@ -690,11 +694,12 @@ impl Meta {
         let privacy_mode = r.u8();
         let gated = r.u8() != 0;
         let salt = r.bstr();
+        let media_count = r.u32();
         Self {
             initialized: init != 0, archived: arch != 0, shard_index,
             thread_count, post_count, flag_count, mod_count, user_count,
             kv_entries, kv_bytes, owner, title, desc, cats, prev, next,
-            privacy_mode, gated, salt,
+            privacy_mode, gated, salt, media_count,
         }
     }
 
@@ -720,6 +725,7 @@ impl Meta {
         w.u8(self.privacy_mode);
         w.u8(if self.gated { 1 } else { 0 });
         w.bstr(self.salt);
+        w.u32(self.media_count);
         kv_put(b"m", w.as_slice())
     }
 
@@ -976,11 +982,12 @@ const U_METHODS: &[&[u8]] = &[
     b"init", b"register_account", b"link_poster", b"unlink_poster", b"set_profile",
     b"create_thread", b"create_reply", b"edit_post", b"vote", b"tip", b"flag",
     b"mod_action", b"set_role", b"set_ban", b"set_config", b"set_member", b"set_gate",
-    b"seal_next", b"spawn_next",
+    b"seal_next", b"spawn_next", b"put_media",
 ];
 const Q_METHODS: &[&[u8]] = &[
     b"get_meta", b"get_delegate", b"get_member", b"get_account", b"get_thread",
     b"get_threads", b"get_replies", b"get_user", b"get_vote", b"get_flags", b"get_mod_log",
+    b"get_media",
 ];
 
 #[inline(never)]
@@ -1386,6 +1393,29 @@ fn handle_update(req: &Request) -> Result<(), i32> {
             Ok(())
         }
 
+        19 => {
+            let _u = require_open(&meta, actor)?;
+            let ct = trim_ws(param_bytes(req, 0)?);
+            let data = param_bytes(req, 1)?;
+            let ok_ct = matches!(ct, b"image/webp" | b"image/jpeg" | b"image/png" | b"image/gif")
+                || (meta.privacy_mode == 1 && ct == b"application/octet-stream");
+            if !ok_ct || data.is_empty() || data.len() > 60000 { return Err(245); }
+            meta.media_count = meta.media_count.saturating_add(1);
+            let mid = meta.media_count;
+            let mut w = Buf::with_cap(ct.len() + data.len() + 8);
+            w.bstr(ct);
+            w.bstr(data);
+            let k = key_num(b'x', mid);
+            kv_put_tracked(&mut meta, k.as_slice(), w.as_slice())?;
+            meta.save()?;
+            let mut path = Buf::with_cap(20);
+            path.ext(b"/kv/");
+            path.dec_u64(mid as u64);
+            emit_event(b"MediaAdded", path.as_slice());
+            write_str(path.as_slice());
+            Ok(())
+        }
+
         _ => Err(99),
     }
 }
@@ -1688,6 +1718,7 @@ fn handle_query(req: &Request) -> Result<(), i32> {
             out.ju(br#","privacy_mode":"#, meta.privacy_mode as u64);
             out.jb(br#","gated":"#, meta.gated);
             out.js(br#","salt":"#, meta.salt);
+            out.ju(br#","media_count":"#, meta.media_count as u64);
             out.ju(br#","epoch":"#, current_epoch());
             out.push(b'}');
             write_str(out.as_slice());
@@ -1999,6 +2030,22 @@ fn handle_query(req: &Request) -> Result<(), i32> {
                 }
             }
             out.ext(b"]}");
+            write_str(out.as_slice());
+            Ok(())
+        }
+
+        11 => {
+            let mid = param_u32(req, 0)?;
+            let k = key_num(b'x', mid);
+            let Some(raw) = kv_get(k.as_slice()) else { write_str(b""); return Ok(()); };
+            let mut r = BinR::new(raw);
+            let ct = r.bstr();
+            let data = r.bstr();
+            if !r.ok { write_str(b""); return Ok(()); }
+            let mut out = Buf::with_cap(ct.len() + data.len() + 2);
+            out.ext(ct);
+            out.push(b'\n');
+            out.ext(data);
             write_str(out.as_slice());
             Ok(())
         }

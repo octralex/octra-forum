@@ -515,6 +515,7 @@ writes (requires --wallet <json> [--account <name>]):
   mod <action> <arg1> [arg2] [--note "..."]
   role <addr> <0|1|2> | ban <addr> <0|1> [--note "..."]
   upload-asset <remote_path> <local_file>
+  upload-media <local_image_file>
   upload-sealed <remote_path> <local_file> --passphrase "..." [--key-id k1] [--padding 4k]
   rollover [--wasm dist/forum.wasm] [--ui circle|none] [--max-bytes N] [--force] [--passphrase "..."]
 
@@ -753,6 +754,14 @@ global flags:
     print(await signer.circleCall(target, 'set_config', [opts.title || '', opts.desc || '', opts.cats || ''], ou));
   } else if (cmd === 'upload-asset') {
     print(await signer.uploadAsset(target, pos[1], pos[2]));
+  } else if (cmd === 'upload-media') {
+    const file = pos[1];
+    const ct = MIME[path.extname(file).toLowerCase()] || 'image/png';
+    const b64 = fs.readFileSync(file).toString('base64');
+    if (b64.length > 60000) throw new Error(`base64 size ${b64.length} exceeds 60000 byte on-chain media limit`);
+    const r = await signer.circleCall(target, 'put_media', [ct, b64], ou);
+    const m = await rpc.viewJson(target, 'get_meta', [], signer);
+    print({ ...r, path: `/kv/${m.media_count}` });
   } else if (cmd === 'upload-sealed') {
     if (!opts.passphrase) throw new Error('--passphrase required');
     print(await signer.uploadSealedAsset(target, pos[1], pos[2], opts.passphrase, opts['key-id'] || 'k1', opts.padding || '4k'));

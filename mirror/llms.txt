@@ -26,8 +26,9 @@ POST JSON-RPC 2.0 to any URL in `rpc_urls` from `/forum.config.json`:
    `circle_view` -> `get_user([addr])`, `get_account([handle_or_addr])`, `get_delegate([addr])`, `get_member([addr])`, `get_flags([offset, limit])`, `get_mod_log([offset, limit])`
 5. Fetch author holder balance and verify funding proof transaction:
    `octra_balance([addr])`, `octra_account([addr, limit])`, `octra_transaction([tx_hash])`
-6. Fetch on-chain media assets:
+6. Fetch on-chain media assets and user-uploaded KV images:
    `{"jsonrpc":"2.0","id":1,"method":"circle_asset","params":["<circle_id>","/media/<file>"]}`
+   `{"jsonrpc":"2.0","id":1,"method":"circle_view","params":["<circle_id>","get_media",[1]]}`
 
 ## Writing On-Chain
 
@@ -38,6 +39,7 @@ Submit a signed `circle_call` transaction (`op_type: "circle_call"`, `to_: "<act
 
 Methods:
 - `register_account(handle, vault_blob, main_addr, proof_tx)` (register/update persistent encrypted in-circle account)
+- `put_media(content_type, data_b64)` (upload native on-chain image up to 60 KB base64 -> returns `/kv/<id>`)
 - `set_profile(name, bio)`
 - `link_poster(poster_addr)` / `unlink_poster()`
 - `create_thread(cat, title, body, media)`

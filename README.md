@@ -3,8 +3,9 @@
 Minimalist, 100% Octra-native, sharded discussion forum built as a single `wasm_v1` Circle program with zero external dependencies.
 
 - **Single on-chain Circle**: program logic, packed KV state, on-chain UI, encrypted account vaults, and media assets live under one `oct...` Circle ID
-- **Persistent in-circle forum accounts (zero downloads)**: register a username + password right on the web client, fund your persistent account once from any Octra wallet (`webcli` `send` tab) with a verification memo (`octra-forum:<username>`), and sign in from any browser or device
-- **Unforgeable OCT holder weight**: funding from your main wallet with the `octra-forum:<username>` memo cryptographically proves main-wallet ownership on L1 so every post displays your verified holder weight, while your forum balance stays withdrawable back to your main wallet anytime
+- **Persistent in-circle forum accounts (zero downloads)**: register a username + password right on the web client, fund your persistent account once with `1 OCT` from any Octra wallet (`webcli` `send` tab), and sign in from any browser or device
+- **On-chain OCT holder weight**: the original `1 OCT` funder wallet is verified directly from L1 history so every post reflects your combined holder weight, while your forum balance stays withdrawable back to your main wallet anytime
+- **Native on-chain image uploads**: attach or paste images directly in topics and replies — auto-compressed in the browser and stored natively inside the Circle (`put_media` / `get_media`) with zero external hosting
 - **Three privacy modes**: Public (`privacy_mode=0`), Passphrase-Encrypted Private Group (`privacy_mode=1`, client-side WebCrypto AES-256-GCM + optional member allowlist), and Passphrase-Sealed Octra Circle (`privacy_mode=2`, native `sealed_read` `OCRS1` encrypted assets)
 - **Automatic on-chain shard rollover**: `spawn_next` spawns successor `wasm_v1` Circles on-chain and links `prev_circle` / `next_circle`
 - **Native OCT tipping**: `tip` uses Octra's native `call_value` and `oct_transfer` host calls atomically
@@ -28,9 +29,9 @@ No `webcli` modifications, browser extensions, or file downloads are needed:
 
 1. Click **Sign In / Register** on the forum website, pick a username and password.
 2. Your browser generates an Ed25519 account key and encrypts it locally (`PBKDF2-SHA256` 210,000 iterations + `AES-256-GCM`).
-3. Send `1 OCT` (or at least `0.05 OCT`) from your regular Octra wallet (`webcli` `send` tab) to your new account address with message `octra-forum:<username>`.
-4. The client detects the confirmed transfer automatically and calls `register_account` on the Circle to store the encrypted vault and funding proof hash on-chain.
-5. Sign in from any device with just `username + password`, post/reply/vote/tip in 1 click, and withdraw remaining OCT or earned tips back to your main wallet anytime.
+3. Send `1 OCT` from your regular Octra wallet (`webcli` `send` tab) to your new account address.
+4. The client detects the confirmed `1 OCT` transfer automatically and calls `register_account` on the Circle to store the encrypted vault and original funder link on-chain.
+5. Sign in from any device with just `username + password`, post/reply/attach images/vote/tip in 1 click, and withdraw remaining OCT or earned tips back to your main wallet anytime.
 
 ## 2-Click Forum Launch (Public, Encrypted, or Sealed)
 

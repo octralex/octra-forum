@@ -25,6 +25,7 @@
     { "name": "get_replies", "params": ["tid:int", "offset:int", "limit:int (1..50)"] },
     { "name": "get_user", "params": ["addr:string"] },
     { "name": "get_account", "params": ["handle_or_addr:string"] },
+    { "name": "get_media", "params": ["mid:int"] },
     { "name": "get_delegate", "params": ["addr:string"] },
     { "name": "get_member", "params": ["addr:string"] },
     { "name": "get_vote", "params": ["tt:int", "tid:int", "seq:int", "addr:string"] },
@@ -34,6 +35,7 @@
   "writes": [
     { "name": "init", "params": ["title", "description", "categories", "prev_circle", "shard_index", "privacy_mode?:0|1|2", "gated?:0|1", "salt?"] },
     { "name": "register_account", "params": ["handle", "vault_blob", "main_addr?", "proof_tx?"] },
+    { "name": "put_media", "params": ["content_type", "data_b64"] },
     { "name": "set_profile", "params": ["name", "bio"] },
     { "name": "link_poster", "params": ["poster_addr"] },
     { "name": "unlink_poster", "params": [] },

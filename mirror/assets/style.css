@@ -65,6 +65,8 @@ td.post-author { width: 215px; background: #f1f5fa; border-right: 1px solid var(
 td.post-body-cell { padding: 12px 14px; vertical-align: top; }
 .post-text { white-space: pre-wrap; word-break: break-word; min-height: 44px; font-size: 13px; line-height: 1.6; }
 .post-media { display: block; max-width: 100%; max-height: 420px; margin-top: 10px; border: 1px solid var(--border-soft); border-radius: 3px; background: #fff; }
+.attach-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.attach-preview { max-height: 120px; max-width: 240px; border: 1px solid var(--border); border-radius: 3px; display: block; }
 .post-actions { margin-top: 12px; padding-top: 8px; border-top: 1px solid #e2e8f0; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 .btn { background: #eef3f9; border: 1px solid var(--border); border-radius: 3px; color: #1e3557; font: 12px inherit; font-weight: 500; padding: 4px 10px; cursor: pointer; display: inline-flex; align-items: center; gap: 4px; }
 .btn:hover { background: var(--bar-bg); text-decoration: none; }
