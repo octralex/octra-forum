@@ -1,0 +1,21 @@
+{
+  "title": "Community Forum",
+  "subtitle": "Open-Source On-Chain Mirror",
+  "description": "Independent open-source read-only mirror.",
+  "disclaimer": "Open-source read-only mirror provided as is with no warranty or operator responsibility. All posts, media, and metadata are submitted independently on-chain by users.",
+  "source_url": "https://github.com/octralex/octra-forum",
+  "network": "devnet",
+  "unit": "OCT",
+  "unit_decimals": 6,
+  "rpc_url": "https://devnet.octrascan.io/rpc",
+  "root_program": "",
+  "root_circle": "",
+  "max_shards_walk": 64,
+  "cache_ttl_ms": 15000,
+  "theme": {
+    "header_bg": "#2b4f81",
+    "header_border": "#1b365d",
+    "accent": "#1f4b82",
+    "page_bg": "#e5e9f0"
+  }
+}

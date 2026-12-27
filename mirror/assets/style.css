@@ -1,0 +1,74 @@
+:root {
+  --header-bg: #2b4f81;
+  --header-border: #1b365d;
+  --accent: #1f4b82;
+  --page-bg: #e5e9f0;
+  --panel-bg: #ffffff;
+  --stripe-bg: #f4f7fb;
+  --bar-bg: #d7e0ec;
+  --border: #9db0c7;
+  --border-soft: #cad6e4;
+  --text: #1b2430;
+  --muted: #5b6b82;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--page-bg); color: var(--text); font: 12px/1.45 Verdana, Geneva, Arial, sans-serif; }
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+.wrap { max-width: 1040px; margin: 12px auto; padding: 0 10px; }
+.forum-header { background: var(--header-bg); color: #fff; border: 1px solid var(--header-border); padding: 10px 14px; margin-bottom: 8px; }
+.header-top { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
+.forum-title a { color: #fff; font-size: 16px; font-weight: bold; }
+.forum-title .sub { margin-left: 8px; font-size: 11px; color: #cbd9ec; }
+.search-form { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.search-form input { width: 200px; border: 1px solid var(--header-border); padding: 4px 6px; font: 11px Verdana, Arial, sans-serif; background: #f8fafc; color: var(--text); }
+.forum-nav { margin-top: 8px; padding-top: 6px; border-top: 1px solid rgba(255,255,255,0.22); font-size: 11px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; }
+.forum-nav .nav-links { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+.forum-nav a { color: #fff; font-weight: bold; }
+.forum-nav a.active { text-decoration: underline; color: #ffe08a; }
+.shard-select { font: 11px Verdana, Arial, sans-serif; padding: 2px 6px; background: #f8fafc; color: var(--text); border: 1px solid var(--header-border); }
+.stats-strip { background: var(--bar-bg); border: 1px solid var(--border); padding: 5px 10px; margin-bottom: 6px; font-size: 11px; color: #1e3557; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+.notice-bar { background: var(--panel-bg); border: 1px solid var(--border-soft); color: var(--muted); padding: 5px 10px; margin-bottom: 10px; font-size: 11px; display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+.cat-bar { background: var(--header-bg); color: #fff; font-weight: bold; padding: 6px 10px; border: 1px solid var(--header-border); border-bottom: none; font-size: 12px; display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.cat-bar a { color: #fff; }
+table.board { width: 100%; border-collapse: collapse; background: var(--panel-bg); border: 1px solid var(--border); margin-bottom: 12px; }
+table.board th { background: var(--bar-bg); color: #1e3557; text-align: left; padding: 5px 8px; font-size: 11px; border: 1px solid var(--border); }
+table.board td { padding: 7px 8px; border: 1px solid var(--border-soft); vertical-align: top; }
+table.board tr:nth-child(even) td { background: var(--stripe-bg); }
+.num { text-align: right; white-space: nowrap; }
+.mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; word-break: break-all; }
+.muted { color: var(--muted); font-size: 11px; }
+.topic-title { font-weight: bold; font-size: 12px; }
+.topic-sub { color: var(--muted); font-size: 11px; margin-top: 2px; word-break: break-word; }
+.badge { display: inline-block; background: #e2e8f0; border: 1px solid var(--border); color: #1e3557; font-size: 10px; padding: 0 4px; margin-left: 4px; vertical-align: middle; }
+.badge.img { background: #e0f2fe; border-color: #7dd3fc; color: #0369a1; }
+.badge.tip { background: #fef3c7; border-color: #fcd34d; color: #92400e; }
+.badge.ok { background: #dcfce7; border-color: #86efac; color: #166534; }
+.badge.arch { background: #fef3c7; border-color: #f59e0b; color: #92400e; }
+.badge.err { background: #fee2e2; border-color: #fca5a5; color: #991b1b; }
+table.post-table { width: 100%; border-collapse: collapse; background: var(--panel-bg); border: 1px solid var(--border); margin-bottom: 10px; }
+table.post-table .post-head td { background: var(--bar-bg); color: #1e3557; font-size: 11px; padding: 5px 8px; border-bottom: 1px solid var(--border); }
+.post-head-flex { display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+td.post-author { width: 195px; background: #eef3f9; border-right: 1px solid var(--border-soft); padding: 8px; vertical-align: top; font-size: 11px; }
+.post-author .uname { font-weight: bold; font-size: 12px; display: block; margin-bottom: 2px; }
+.post-author .rank { color: #476282; font-size: 10px; margin-bottom: 6px; font-weight: bold; }
+.post-author .stat { color: #334155; margin: 2px 0; }
+.post-author .addr { color: #64748b; font-family: ui-monospace, monospace; font-size: 10px; margin-top: 6px; word-break: break-all; }
+td.post-body-cell { padding: 10px 12px; vertical-align: top; }
+.post-text { white-space: pre-wrap; word-break: break-word; min-height: 44px; font-size: 12px; line-height: 1.55; }
+.post-media { display: block; max-width: 100%; max-height: 360px; margin-top: 10px; border: 1px solid var(--border-soft); background: #fff; }
+.post-sig { margin-top: 12px; padding-top: 6px; border-top: 1px dashed var(--border); color: var(--muted); font-size: 11px; }
+.post-actions { margin-top: 10px; padding-top: 8px; border-top: 1px solid #e2e8f0; display: flex; flex-wrap: wrap; gap: 6px; }
+.btn { background: #eef3f9; border: 1px solid var(--border); color: #1e3557; font: 11px Verdana, Arial, sans-serif; padding: 3px 8px; cursor: pointer; }
+.btn:hover { background: var(--bar-bg); }
+.box { background: var(--panel-bg); border: 1px solid var(--border); padding: 10px 12px; margin-bottom: 12px; }
+.banner { background: #fef9c3; border: 1px solid #eab308; color: #713f12; padding: 7px 10px; margin-bottom: 10px; font-size: 11px; display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; word-break: break-all; }
+.banner.hidden { display: none; }
+.th-label { width: 180px; }
+progress.meter { width: 120px; height: 10px; vertical-align: middle; margin-right: 6px; accent-color: var(--header-bg); }
+.forum-footer { text-align: center; color: var(--muted); font-size: 11px; padding: 10px 0 18px; }
+@media (max-width: 680px) {
+  table.post-table, table.post-table tbody, table.post-table tr, table.post-table td { display: block; width: 100%; }
+  td.post-author { border-right: none; border-bottom: 1px solid var(--border-soft); }
+  .search-form input { width: 150px; }
+}
