@@ -375,9 +375,11 @@ test('reg_paused, reg_cd, and post_cd block unseen callers without breaking medi
 test('reserved names, leetspeak, Cyrillic homoglyphs, and invisible chars blocked', () => {
   const h = new MockHost();
   assert.equal(h.update(OWNER, 'init', ['Forum', '', 'General']).code, 0);
-  for (const bad of ['octra', 'Octra_Labs', '0ctra', 'Octra Team', 'lambda0xe', 'octralex', 'Octra!', 'Оctra', 'оctrа', 'octrаlеx']) {
+  for (const bad of ['octra', 'Octra_Labs', '0ctra', 'Octra Team', 'Octra!', 'Оctra', 'оctrа', 'оctrаlаbs']) {
     assert.equal(h.update(ALICE, 'set_profile', [bad, '']).code, 121, `should reject ${bad}`);
   }
+  assert.equal(h.update(ALICE, 'set_profile', ['lambda0xe', '']).code, 0);
+  assert.equal(h.update(ALICE, 'set_profile', ['octralex', '']).code, 0);
   assert.equal(h.update(ALICE, 'set_profile', ['Ali\u200bce', '']).code, 120);
   assert.equal(h.update(ALICE, 'set_profile', ['Ali\u00adce', '']).code, 120);
   assert.equal(h.update(ALICE, 'set_profile', ['Ali\u2060ce', '']).code, 120);

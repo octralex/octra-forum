@@ -3,7 +3,7 @@
   const CIRCLE_RE = /^oct[1-9A-HJ-NP-Za-km-z]{44}$/;
   const HANDLE_RE = /^[a-zA-Z0-9_-]{3,32}$/;
   const RESERVED_NAMES = new Set([
-    'octra', 'octralabs', 'octralex', 'lambdaoxe',
+    'octra', 'octralabs',
     'octrateam', 'octraadmin', 'octraofficial', 'octrasupport'
   ]);
   const CYR_MAP = {
