@@ -13,6 +13,24 @@ const MIME_TO_EXT = {
   'image/gif': 'gif'
 };
 
+const memMetaCache = new Map();
+const memCardCache = new Map();
+
+function putLru(map, key, val, ttlMs, maxEntries = 64) {
+  if (map.size >= maxEntries) {
+    const first = map.keys().next().value;
+    if (first !== undefined) map.delete(first);
+  }
+  map.set(key, { exp: Date.now() + ttlMs, val });
+}
+
+function getLru(map, key) {
+  const hit = map.get(key);
+  if (!hit) return null;
+  if (Date.now() > hit.exp) { map.delete(key); return null; }
+  return hit.val;
+}
+
 function escAttr(s) {
   return String(s || '')
     .replace(/&/g, '&amp;')
@@ -131,7 +149,7 @@ function getRpcUrls(cfg) {
 
 async function rpcViewRaw(rpcUrls, circle, method, params = [], timeoutMs = 3000) {
   if (!rpcUrls.length || !CIRCLE_RE.test(circle)) return null;
-  const maxAttempts = Math.min(4, Math.max(rpcUrls.length + 1, 3));
+  const maxAttempts = 6;
   for (let i = 0; i < maxAttempts; i++) {
     const endpoint = rpcUrls[i % rpcUrls.length];
     const ctrl = new AbortController();
@@ -144,13 +162,13 @@ async function rpcViewRaw(rpcUrls, circle, method, params = [], timeoutMs = 3000
         signal: ctrl.signal
       });
       if (!res.ok) {
-        if (i + 1 < maxAttempts) await new Promise((r) => setTimeout(r, 200 * (i + 1)));
+        if (i + 1 < maxAttempts) await new Promise((r) => setTimeout(r, 220 * (i + 1) + Math.floor(Math.random() * 120)));
         continue;
       }
       const data = await res.json();
       if (data?.error) {
         if ((data.error.code === -32005 || data.error.code === -32012) && i + 1 < maxAttempts) {
-          await new Promise((r) => setTimeout(r, 250 * (i + 1)));
+          await new Promise((r) => setTimeout(r, 240 * (i + 1) + Math.floor(Math.random() * 140)));
           continue;
         }
         return null;
@@ -158,7 +176,7 @@ async function rpcViewRaw(rpcUrls, circle, method, params = [], timeoutMs = 3000
       const r = data?.result;
       return r && typeof r === 'object' && 'result' in r ? r.result : r;
     } catch (_) {
-      if (i + 1 < maxAttempts) await new Promise((r) => setTimeout(r, 200 * (i + 1)));
+      if (i + 1 < maxAttempts) await new Promise((r) => setTimeout(r, 220 * (i + 1) + Math.floor(Math.random() * 120)));
     } finally {
       clearTimeout(timer);
     }
@@ -175,7 +193,40 @@ async function rpcViewJson(rpcUrls, circle, method, params = [], timeoutMs = 300
   return typeof raw === 'object' ? raw : null;
 }
 
-async function walkShards(rpcUrls, cfg, stopCircle = '') {
+async function getCircleMeta(rpcUrls, circle, origin, bypass = false) {
+  const cacheKeyStr = `meta:${circle}`;
+  if (!bypass) {
+    const mem = getLru(memMetaCache, cacheKeyStr);
+    if (mem) return mem;
+  }
+  const cache = typeof caches !== 'undefined' ? caches.default : null;
+  const edgeKey = cache ? new Request(`${origin}/__og_meta_v1/${circle}`, { method: 'GET' }) : null;
+  if (cache && edgeKey && !bypass) {
+    const hit = await cache.match(edgeKey);
+    if (hit) {
+      try {
+        const parsed = await hit.json();
+        if (parsed && typeof parsed === 'object') {
+          putLru(memMetaCache, cacheKeyStr, parsed, 60000);
+          return parsed;
+        }
+      } catch (_) {}
+    }
+  }
+  const meta = await rpcViewJson(rpcUrls, circle, 'get_meta', [], 3000);
+  if (meta && typeof meta === 'object') {
+    putLru(memMetaCache, cacheKeyStr, meta, 60000);
+    if (cache && edgeKey) {
+      await cache.put(edgeKey, new Response(JSON.stringify(meta), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=60' }
+      })).catch(() => {});
+    }
+  }
+  return meta;
+}
+
+async function walkShards(rpcUrls, cfg, origin, stopCircle = '', bypass = false) {
   const root = String(cfg?.root_circle || '').trim();
   if (!CIRCLE_RE.test(root)) return [];
   const maxHops = Math.min(64, Math.max(1, Number(cfg?.max_shards_walk) || 64));
@@ -184,7 +235,7 @@ async function walkShards(rpcUrls, cfg, stopCircle = '') {
   let cur = root;
   for (let i = 0; i < maxHops && cur && !seen.has(cur); i++) {
     seen.add(cur);
-    const meta = await rpcViewJson(rpcUrls, cur, 'get_meta', [], 3000);
+    const meta = await getCircleMeta(rpcUrls, cur, origin, bypass);
     if (!meta || typeof meta !== 'object') break;
     const entry = { index: Number(meta.shard_index) || (i + 1), circle: cur, meta };
     out.push(entry);
@@ -195,36 +246,14 @@ async function walkShards(rpcUrls, cfg, stopCircle = '') {
   return out;
 }
 
-async function resolveShardAndPayload(rpcUrls, cfg, shardIdx, kind, arg) {
-  const root = String(cfg?.root_circle || '').trim();
-  let preData = null;
-  let shards = [];
-  if (!shardIdx && CIRCLE_RE.test(root)) {
-    const specReq = kind === 't'
-      ? rpcViewJson(rpcUrls, root, 'get_thread', [arg], 3000)
-      : (kind === 'u' ? rpcViewJson(rpcUrls, root, 'get_user', [arg], 3000) : Promise.resolve(null));
-    const [rootMeta, specRes] = await Promise.all([
-      rpcViewJson(rpcUrls, root, 'get_meta', [], 3000),
-      specReq
-    ]);
-    if (rootMeta && typeof rootMeta === 'object') {
-      const next = typeof rootMeta.next_circle === 'string' ? rootMeta.next_circle : '';
-      if (!CIRCLE_RE.test(next)) {
-        shards = [{ index: Number(rootMeta.shard_index) || 1, circle: root, meta: rootMeta }];
-        preData = specRes;
-      } else {
-        shards = await walkShards(rpcUrls, cfg);
-      }
-    }
-  } else {
-    shards = await walkShards(rpcUrls, cfg);
-  }
+async function resolveShardAndPayload(rpcUrls, cfg, origin, shardIdx, kind, arg, bypass = false) {
+  const shards = await walkShards(rpcUrls, cfg, origin, '', bypass);
   if (!shards.length) return { active: null, data: null };
   const tip = shards[shards.length - 1];
   const active = shardIdx ? (shards.find((s) => s.index === shardIdx) || tip) : tip;
-  let data = preData;
-  if (!data && kind === 't') data = await rpcViewJson(rpcUrls, active.circle, 'get_thread', [arg], 3000);
-  if (!data && kind === 'u') data = await rpcViewJson(rpcUrls, active.circle, 'get_user', [arg], 3000);
+  let data = null;
+  if (kind === 't') data = await rpcViewJson(rpcUrls, active.circle, 'get_thread', [arg], 3500);
+  if (kind === 'u') data = await rpcViewJson(rpcUrls, active.circle, 'get_user', [arg], 3500);
   return { active, data };
 }
 
@@ -251,6 +280,113 @@ async function loadAssetJson(env, origin, assetPath) {
   try { return await res.json(); } catch (_) { return null; }
 }
 
+function buildCardOpts(kind, arg, active, data, cfg, host) {
+  const siteTitle = String(cfg?.title || 'Forum').trim();
+  const siteDesc = String(cfg?.description || cfg?.subtitle || '').trim();
+  const m = active?.meta || {};
+  const cats = Array.isArray(m.categories) && m.categories.length ? m.categories : ['General'];
+  const pmode = Number(m.privacy_mode) || 0;
+  const forumName = String(m.title || siteTitle).trim();
+
+  if (kind === 't' && data && typeof data === 'object') {
+    if (pmode === 1 || isEncryptedText(data.title) || isEncryptedText(data.body)) {
+      return {
+        siteName: forumName,
+        tag: 'Encrypted',
+        title: 'Encrypted Topic',
+        excerpt: `Passphrase-encrypted discussion on ${forumName}.`,
+        author: '',
+        metaItems: [`#${arg}`, shortAddr(active.circle)],
+        host
+      };
+    }
+    if (data.hidden) {
+      return {
+        siteName: forumName,
+        tag: '',
+        title: `Topic #${arg}`,
+        excerpt: siteDesc,
+        author: '',
+        metaItems: [shortAddr(active.circle)],
+        host
+      };
+    }
+    const board = cleanText(cats[Number(data.cat) || 0] || 'General', 36);
+    const author = data.author_name ? `@${cleanText(data.author_name, 32)}` : shortAddr(data.author);
+    const created = Math.max(0, Number(data.created) || 0);
+    const items = [`#${arg}`];
+    if (created) items.push(`epoch ${created}`);
+    items.push(shortAddr(active.circle));
+    return {
+      siteName: forumName,
+      tag: board,
+      title: cleanText(data.title || `Topic #${arg}`, 160),
+      excerpt: cleanText(stripMarkdown(data.body), 200),
+      author,
+      metaItems: items,
+      host
+    };
+  }
+
+  if (kind === 'c') {
+    const bName = cleanText(cats[arg] || `Board #${arg}`, 60);
+    const tc = Math.max(0, Number(m.thread_count) || 0);
+    const pc = Math.max(0, Number(m.post_count) || 0);
+    return {
+      siteName: forumName,
+      tag: 'Board',
+      title: bName,
+      excerpt: `Community discussions in ${bName}.`,
+      author: '',
+      metaItems: [`${tc} topics`, `${pc} replies`, shortAddr(active.circle)],
+      host
+    };
+  }
+
+  if (kind === 'u') {
+    const exists = Boolean(data && data.exists);
+    const uname = exists && data.name ? `@${cleanText(data.name, 32)}` : shortAddr(arg);
+    const role = exists ? (ROLE[Math.max(0, Math.min(2, Number(data.role) || 0))] || 'Member') : 'Profile';
+    const posts = exists ? Math.max(0, Number(data.posts) || 0) : 0;
+    const rep = exists ? (Number(data.rep) || 0) : 0;
+    const bio = exists ? cleanText(data.bio, 180) : '';
+    return {
+      siteName: forumName,
+      tag: role,
+      title: uname,
+      excerpt: bio || `Member profile on ${forumName}.`,
+      author: '',
+      metaItems: exists ? [`${posts} posts`, `rep ${rep}`, shortAddr(arg)] : [shortAddr(arg)],
+      host
+    };
+  }
+
+  return null;
+}
+
+function cardResponseHeaders(byteLen, cacheable) {
+  return {
+    'Content-Type': 'image/png',
+    'Content-Length': String(byteLen),
+    'X-Content-Type-Options': 'nosniff',
+    'Content-Security-Policy': "default-src 'none'",
+    'Cross-Origin-Resource-Policy': 'cross-origin',
+    'Cache-Control': cacheable ? 'public, max-age=300' : 'no-store'
+  };
+}
+
+async function prewarmCardCache(context, cardUrl, cardOpts) {
+  const png = await renderForumCard(cardOpts);
+  putLru(memCardCache, cardUrl, png, 300000);
+  const cache = typeof caches !== 'undefined' ? caches.default : null;
+  if (cache) {
+    const res = new Response(png, { status: 200, headers: cardResponseHeaders(png.length, true) });
+    const p = cache.put(new Request(cardUrl, { method: 'GET' }), res);
+    if (typeof context.waitUntil === 'function') context.waitUntil(p);
+    else await p.catch(() => {});
+  }
+}
+
 async function handleMediaProxy(context, url, m) {
   const [, circle, idStr, reqExt] = m;
   const kvId = Number(idStr);
@@ -265,7 +401,7 @@ async function handleMediaProxy(context, url, m) {
 
   const cfg = await loadAssetJson(context.env, url.origin, '/forum.config.json');
   const rpcUrls = getRpcUrls(cfg);
-  const shards = await walkShards(rpcUrls, cfg, circle);
+  const shards = await walkShards(rpcUrls, cfg, url.origin, circle);
   const found = shards.find((s) => s.circle === circle);
   if (!found || Number(found.meta?.privacy_mode) === 1) {
     return new Response('Not found', { status: 404 });
@@ -304,10 +440,22 @@ async function handleDynamicCard(context, url, cm) {
   const kind = tid !== null ? 't' : (cat !== null ? 'c' : 'u');
   const arg = tid !== null ? tid : (cat !== null ? cat : addr);
 
-  const cache = typeof caches !== 'undefined' ? caches.default : null;
   const bypassCache = url.searchParams.has('og');
   const verTag = url.searchParams.get('v') || '0';
-  const cacheKey = new Request(`${url.origin}${url.pathname}?v=${encodeURIComponent(verTag)}`, { method: 'GET' });
+  const cacheUrl = `${url.origin}${url.pathname}?v=${encodeURIComponent(verTag)}`;
+
+  if (!bypassCache) {
+    const memPng = getLru(memCardCache, cacheUrl);
+    if (memPng) {
+      const headers = cardResponseHeaders(memPng.length, true);
+      return context.request.method === 'HEAD'
+        ? new Response(null, { status: 200, headers })
+        : new Response(memPng, { status: 200, headers });
+    }
+  }
+
+  const cache = typeof caches !== 'undefined' ? caches.default : null;
+  const cacheKey = new Request(cacheUrl, { method: 'GET' });
   if (cache && !bypassCache) {
     const cached = await cache.match(cacheKey);
     if (cached) return context.request.method === 'HEAD' ? new Response(null, { status: cached.status, headers: cached.headers }) : cached;
@@ -317,111 +465,21 @@ async function handleDynamicCard(context, url, cm) {
   const origin = String(cfg.site_url || url.origin).replace(/\/+$/, '');
   let host = url.host;
   try { host = new URL(origin).host; } catch (_) {}
-  const siteTitle = String(cfg.title || 'Forum').trim();
-  const siteDesc = String(cfg.description || cfg.subtitle || '').trim();
   const rpcUrls = getRpcUrls(cfg);
 
-  const { active, data } = await resolveShardAndPayload(rpcUrls, cfg, shardIdx, kind, arg);
-  let cardOpts = {
-    siteName: siteTitle,
-    tag: String(cfg.network || '').trim(),
-    title: siteTitle,
-    excerpt: siteDesc,
-    author: '',
-    metaItems: CIRCLE_RE.test(cfg.root_circle || '') ? [shortAddr(cfg.root_circle)] : [],
-    host
-  };
-  let cacheable = false;
-
-  if (active) {
-    const m = active.meta || {};
-    const cats = Array.isArray(m.categories) && m.categories.length ? m.categories : ['General'];
-    const pmode = Number(m.privacy_mode) || 0;
-    const forumName = String(m.title || siteTitle).trim();
-
-    if (kind === 't' && data && typeof data === 'object') {
-      if (pmode === 1 || isEncryptedText(data.title) || isEncryptedText(data.body)) {
-        cardOpts = {
-          siteName: forumName,
-          tag: 'Encrypted',
-          title: 'Encrypted Topic',
-          excerpt: `Passphrase-encrypted discussion on ${forumName}.`,
-          author: '',
-          metaItems: [`#${tid}`, shortAddr(active.circle)],
-          host
-        };
-      } else if (data.hidden) {
-        cardOpts = {
-          siteName: forumName,
-          tag: '',
-          title: `Topic #${tid}`,
-          excerpt: siteDesc,
-          author: '',
-          metaItems: [shortAddr(active.circle)],
-          host
-        };
-      } else {
-        const board = cleanText(cats[Number(data.cat) || 0] || 'General', 36);
-        const author = data.author_name ? `@${cleanText(data.author_name, 32)}` : shortAddr(data.author);
-        const created = Math.max(0, Number(data.created) || 0);
-        const items = [`#${tid}`];
-        if (created) items.push(`epoch ${created}`);
-        items.push(shortAddr(active.circle));
-        cardOpts = {
-          siteName: forumName,
-          tag: board,
-          title: cleanText(data.title || `Topic #${tid}`, 160),
-          excerpt: cleanText(stripMarkdown(data.body), 200),
-          author,
-          metaItems: items,
-          host
-        };
-      }
-      cacheable = true;
-    } else if (kind === 'c') {
-      const bName = cleanText(cats[cat] || `Board #${cat}`, 60);
-      const tc = Math.max(0, Number(m.thread_count) || 0);
-      const pc = Math.max(0, Number(m.post_count) || 0);
-      const items = [`${tc} topics`, `${pc} replies`, shortAddr(active.circle)];
-      cardOpts = {
-        siteName: forumName,
-        tag: 'Board',
-        title: bName,
-        excerpt: `Community discussions in ${bName}.`,
-        author: '',
-        metaItems: items,
-        host
-      };
-      cacheable = true;
-    } else if (kind === 'u') {
-      const exists = Boolean(data && data.exists);
-      const uname = exists && data.name ? `@${cleanText(data.name, 32)}` : shortAddr(addr);
-      const role = exists ? (ROLE[Math.max(0, Math.min(2, Number(data.role) || 0))] || 'Member') : 'Profile';
-      const posts = exists ? Math.max(0, Number(data.posts) || 0) : 0;
-      const rep = exists ? (Number(data.rep) || 0) : 0;
-      const bio = exists ? cleanText(data.bio, 180) : '';
-      cardOpts = {
-        siteName: forumName,
-        tag: role,
-        title: uname,
-        excerpt: bio || `Member profile on ${forumName}.`,
-        author: '',
-        metaItems: exists ? [`${posts} posts`, `rep ${rep}`, shortAddr(addr)] : [shortAddr(addr)],
-        host
-      };
-      cacheable = Boolean(data);
-    }
+  const { active, data } = await resolveShardAndPayload(rpcUrls, cfg, url.origin, shardIdx, kind, arg, false);
+  const cardOpts = active ? buildCardOpts(kind, arg, active, data, cfg, host) : null;
+  if (!cardOpts) {
+    return new Response('Temporarily unavailable', {
+      status: 503,
+      headers: { 'Retry-After': '2', 'Cache-Control': 'no-store' }
+    });
   }
 
   const png = await renderForumCard(cardOpts);
-  const headers = {
-    'Content-Type': 'image/png',
-    'Content-Length': String(png.length),
-    'X-Content-Type-Options': 'nosniff',
-    'Content-Security-Policy': "default-src 'none'",
-    'Cross-Origin-Resource-Policy': 'cross-origin',
-    'Cache-Control': cacheable ? 'public, max-age=300' : 'no-store'
-  };
+  const cacheable = kind === 'c' || Boolean(data);
+  if (cacheable) putLru(memCardCache, cacheUrl, png, 300000);
+  const headers = cardResponseHeaders(png.length, cacheable);
   const res = new Response(png, { status: 200, headers });
   if (cache && cacheable && !bypassCache && typeof context.waitUntil === 'function') {
     context.waitUntil(cache.put(cacheKey, res.clone()));
@@ -429,8 +487,10 @@ async function handleDynamicCard(context, url, cm) {
   return context.request.method === 'HEAD' ? new Response(null, { status: 200, headers }) : res;
 }
 
-async function resolveRouteMeta(url, cfg, ver) {
+async function resolveRouteMeta(context, url, cfg, ver) {
   const origin = String(cfg?.site_url || url.origin).replace(/\/+$/, '');
+  let host = url.host;
+  try { host = new URL(origin).host; } catch (_) {}
   const siteTitle = String(cfg?.title || 'Forum').trim();
   const siteDesc = String(cfg?.description || cfg?.subtitle || siteTitle).trim();
   const rawOg = String(cfg?.og_image || '/assets/og-card.png').trim();
@@ -484,7 +544,7 @@ async function resolveRouteMeta(url, cfg, ver) {
 
   const kind = tm ? 't' : (cm ? 'c' : 'u');
   const arg = tm ? Number(tm[1]) : (cm ? Number(cm[1]) : um[1]);
-  const { active, data } = await resolveShardAndPayload(rpcUrls, cfg, shardIdx, kind, arg);
+  const { active, data } = await resolveShardAndPayload(rpcUrls, cfg, url.origin, shardIdx, kind, arg, false);
   if (!active) return { meta: base, cacheable: false };
 
   const m = active.meta || {};
@@ -523,7 +583,7 @@ async function resolveRouteMeta(url, cfg, ver) {
     const km = mediaPath.match(KV_MEDIA_RE);
     if (km) {
       const kvId = Number(km[1]);
-      const rawMedia = await rpcViewRaw(rpcUrls, active.circle, 'get_media', [kvId], 2000);
+      const rawMedia = await rpcViewRaw(rpcUrls, active.circle, 'get_media', [kvId], 2500);
       const parsed = parseOnchainMedia(rawMedia);
       if (parsed) {
         base.image = `${origin}/og/media/${active.circle}/${kvId}.${parsed.ext}`;
@@ -534,11 +594,14 @@ async function resolveRouteMeta(url, cfg, ver) {
       }
     }
     if (!useCustomMedia) {
-      const cardVer = fnv8(`t|${tid}|${th.title}|${th.author_name}|${th.created}|${th.edited}|${th.cat}|${active.circle}|c2`);
-      base.image = `${origin}/og/card${shardPrefix}/t/${tid}.png?v=${cardVer}`;
+      const cardVer = fnv8(`t|${tid}|${th.title}|${th.author_name}|${th.created}|${th.edited}|${th.cat}|${active.circle}|c3`);
+      const cardUrl = `${origin}/og/card${shardPrefix}/t/${tid}.png?v=${cardVer}`;
+      base.image = cardUrl;
       base.imageType = 'image/png';
       base.imageWidth = 1200;
       base.imageHeight = 630;
+      const cardOpts = buildCardOpts('t', tid, active, th, cfg, host);
+      if (cardOpts) await prewarmCardCache(context, `${url.origin}/og/card${shardPrefix}/t/${tid}.png?v=${cardVer}`, cardOpts);
     }
     return { meta: base, cacheable: true };
   }
@@ -548,11 +611,13 @@ async function resolveRouteMeta(url, cfg, ver) {
     const bName = cleanText(cats[cat] || `Board #${cat}`, 60);
     const tc = Math.max(0, Number(m.thread_count) || 0);
     const pc = Math.max(0, Number(m.post_count) || 0);
-    const cardVer = fnv8(`c|${cat}|${bName}|${tc}|${pc}|${active.circle}|c2`);
+    const cardVer = fnv8(`c|${cat}|${bName}|${tc}|${pc}|${active.circle}|c3`);
     base.title = `${bName} | ${forumName}`;
     base.description = `Topics in ${bName} on ${forumName} (${tc} topics, ${pc} replies).`;
     base.image = `${origin}/og/card${shardPrefix}/c/${cat}.png?v=${cardVer}`;
     base.imageAlt = bName;
+    const cardOpts = buildCardOpts('c', cat, active, null, cfg, host);
+    if (cardOpts) await prewarmCardCache(context, `${url.origin}/og/card${shardPrefix}/c/${cat}.png?v=${cardVer}`, cardOpts);
     return { meta: base, cacheable: true };
   }
 
@@ -569,12 +634,14 @@ async function resolveRouteMeta(url, cfg, ver) {
     const posts = Math.max(0, Number(u.posts) || 0);
     const rep = Number(u.rep) || 0;
     const bio = cleanText(u.bio, 160);
-    const cardVer = fnv8(`u|${addr}|${uname}|${role}|${posts}|${rep}|${bio}|c2`);
+    const cardVer = fnv8(`u|${addr}|${uname}|${role}|${posts}|${rep}|${bio}|c3`);
     base.type = 'profile';
     base.title = `${uname} | ${forumName}`;
     base.description = bio ? cleanText(`${role} on ${forumName} - ${bio}`, 220) : `${role} on ${forumName} | ${posts} posts | Reputation ${rep}`;
     base.image = `${origin}/og/card/u/${addr}.png?v=${cardVer}`;
     base.imageAlt = uname;
+    const cardOpts = buildCardOpts('u', addr, active, u, cfg, host);
+    if (cardOpts) await prewarmCardCache(context, `${url.origin}/og/card/u/${addr}.png?v=${cardVer}`, cardOpts);
     return { meta: base, cacheable: true };
   }
 
@@ -613,7 +680,7 @@ export async function onRequest(context) {
 
   const cache = typeof caches !== 'undefined' ? caches.default : null;
   const bypassCache = url.searchParams.has('og');
-  const cacheVer = `${ver?.assets?.og_card || '0'}_c2`;
+  const cacheVer = `${ver?.assets?.og_card || '0'}_c3`;
   const cacheKey = new Request(`${url.origin}/__og_${cacheVer}${url.pathname}`, { method: 'GET' });
   if (cache && !bypassCache) {
     const cached = await cache.match(cacheKey);
@@ -623,12 +690,12 @@ export async function onRequest(context) {
   let html = baseHtml;
   let cacheable = false;
   try {
-    const resolved = await resolveRouteMeta(url, cfg || {}, ver || {});
+    const resolved = await resolveRouteMeta(context, url, cfg || {}, ver || {});
     html = rewriteMeta(baseHtml, resolved.meta);
     cacheable = resolved.cacheable;
   } catch (_) {}
 
-  const headers = buildSecurityHeaders(cfg, { 'Cache-Control': cacheable ? 'public, max-age=60' : 'no-store' });
+  const headers = buildSecurityHeaders(cfg, { 'Cache-Control': cacheable ? 'public, max-age=120' : 'no-store' });
   const res = new Response(html, { status: 200, headers });
   if (cache && cacheable && !bypassCache && typeof context.waitUntil === 'function') {
     context.waitUntil(cache.put(cacheKey, res.clone()));

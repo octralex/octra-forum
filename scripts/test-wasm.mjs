@@ -776,8 +776,27 @@ test('social preview edge function renders dynamic metadata, protects E2E privac
     const badSvg = await onRequest({ request: new Request(`https://octra.forum/og/media/${rootCircle}/2.png`), env: { ASSETS: mockAssets } });
     assert.equal(badSvg.status, 404);
 
-    privacyMode = 1;
-    const privMedia = await onRequest({ request: new Request(`https://octra.forum/og/media/${rootCircle}/1.webp`), env: { ASSETS: mockAssets } });
+    const privCircle = 'oct33333333333333333333333333333333333333333333';
+    const privCfgRaw = JSON.stringify({ ...cfg, root_circle: privCircle });
+    const privAssets = {
+      async fetch(req) {
+        if (new URL(req.url).pathname === '/forum.config.json') return new Response(privCfgRaw, { status: 200, headers: { 'Content-Type': 'application/json' } });
+        return mockAssets.fetch(req);
+      }
+    };
+    const prevFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init) => {
+      const body = JSON.parse(init.body);
+      const [cid, method] = body.params;
+      if (cid === privCircle && method === 'get_meta') {
+        return new Response(JSON.stringify({
+          jsonrpc: '2.0', id: 1,
+          result: { result: JSON.stringify({ shard_index: 1, title: 'Private Forum', categories: ['General'], privacy_mode: 1, thread_count: 1, post_count: 0, next_circle: '' }) }
+        }), { status: 200 });
+      }
+      return prevFetch(url, init);
+    };
+    const privMedia = await onRequest({ request: new Request(`https://octra.forum/og/media/${privCircle}/1.webp`), env: { ASSETS: privAssets } });
     assert.equal(privMedia.status, 404);
   } finally {
     globalThis.fetch = origFetch;
