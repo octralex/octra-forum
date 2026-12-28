@@ -302,7 +302,31 @@ async function resolveRouteMeta(url, cfg, ver) {
   const um = p.match(/^\/u\/(oct[1-9A-HJ-NP-Za-km-z]{40,48})$/);
   if (!tm && !cm && !um) return { meta: base, cacheable: true };
 
-  const shards = await walkShards(rpcUrls, cfg);
+  const root = String(cfg?.root_circle || '').trim();
+  let preThread = null;
+  let preUser = null;
+  let shards = [];
+  if (!shardIdx && CIRCLE_RE.test(root)) {
+    const specReq = tm
+      ? rpcViewJson(rpcUrls, root, 'get_thread', [Number(tm[1])], 3000)
+      : (um ? rpcViewJson(rpcUrls, root, 'get_user', [um[1]], 3000) : Promise.resolve(null));
+    const [rootMeta, specRes] = await Promise.all([
+      rpcViewJson(rpcUrls, root, 'get_meta', [], 3000),
+      specReq
+    ]);
+    if (rootMeta && typeof rootMeta === 'object') {
+      const next = typeof rootMeta.next_circle === 'string' ? rootMeta.next_circle : '';
+      if (!CIRCLE_RE.test(next)) {
+        shards = [{ index: Number(rootMeta.shard_index) || 1, circle: root, meta: rootMeta }];
+        if (tm) preThread = specRes;
+        if (um) preUser = specRes;
+      } else {
+        shards = await walkShards(rpcUrls, cfg);
+      }
+    }
+  } else {
+    shards = await walkShards(rpcUrls, cfg);
+  }
   if (!shards.length) return { meta: base, cacheable: false };
   const tip = shards[shards.length - 1];
   const active = shardIdx ? (shards.find((s) => s.index === shardIdx) || tip) : tip;
@@ -314,7 +338,7 @@ async function resolveRouteMeta(url, cfg, ver) {
 
   if (tm) {
     const tid = Number(tm[1]);
-    const th = await rpcViewJson(rpcUrls, active.circle, 'get_thread', [tid], 3000);
+    const th = preThread || await rpcViewJson(rpcUrls, active.circle, 'get_thread', [tid], 3000);
     if (!th || typeof th !== 'object') return { meta: base, cacheable: false };
     if (pmode === 1 || isEncryptedText(th.title) || isEncryptedText(th.body)) {
       base.title = `Encrypted Topic | ${forumName}`;
@@ -365,7 +389,7 @@ async function resolveRouteMeta(url, cfg, ver) {
 
   if (um) {
     const addr = um[1];
-    const u = await rpcViewJson(rpcUrls, active.circle, 'get_user', [addr], 3000);
+    const u = preUser || await rpcViewJson(rpcUrls, active.circle, 'get_user', [addr], 3000);
     if (!u || !u.exists) {
       base.title = `${shortAddr(addr)} | ${forumName}`;
       base.description = `Member profile on ${forumName}.`;
@@ -407,18 +431,19 @@ export async function onRequest(context) {
     return new Response(request.method === 'HEAD' ? null : indexRes.body, { status: 200, headers });
   }
 
-  const cache = typeof caches !== 'undefined' ? caches.default : null;
-  const bypassCache = url.searchParams.has('og');
-  const cacheKey = new Request(`${url.origin}/__og_v1${url.pathname}`, { method: 'GET' });
-  if (cache && !bypassCache) {
-    const cached = await cache.match(cacheKey);
-    if (cached) return request.method === 'HEAD' ? new Response(null, { status: cached.status, headers: cached.headers }) : cached;
-  }
-
   const [ver, baseHtml] = await Promise.all([
     loadAssetJson(env, url.origin, '/version.json'),
     indexRes.text()
   ]);
+
+  const cache = typeof caches !== 'undefined' ? caches.default : null;
+  const bypassCache = url.searchParams.has('og');
+  const cacheVer = ver?.assets?.og_card || ver?.version || 'v1';
+  const cacheKey = new Request(`${url.origin}/__og_${cacheVer}${url.pathname}`, { method: 'GET' });
+  if (cache && !bypassCache) {
+    const cached = await cache.match(cacheKey);
+    if (cached) return request.method === 'HEAD' ? new Response(null, { status: cached.status, headers: cached.headers }) : cached;
+  }
 
   let html = baseHtml;
   let cacheable = false;
