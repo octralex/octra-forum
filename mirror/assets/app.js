@@ -28,6 +28,7 @@
   const ACRONYM_RE = /^(?:[A-Z\u0410-\u042F\u0401]{2,}|(?=[A-Z\u0410-\u042F\u04010-9]*[A-Z\u0410-\u042F\u0401])(?=[A-Z\u0410-\u042F\u04010-9]*[0-9])[A-Z\u0410-\u042F\u04010-9]{2,})$/;
   const FORCE_LOWER = new Set(['OCTRA', 'PIN', 'PINNED', 'LOCKED', 'HIDDEN', 'BANNED', 'UNENCRYPTED', 'ACTIVE', 'ARCHIVED', 'IMG', 'OP']);
   const SKIP_CASE_SEL = 'code, pre, textarea, script, style, svg, .code-box, .mono, .addr, .copy-val, .funder-list, .uname, .author-link';
+  const SKIP_CASE_ATTR_SEL = 'code, pre, script, style, svg, .code-box, .mono, .addr, .copy-val, .funder-list';
 
   function lowerText(s) {
     return String(s ?? '').replace(LOWER_TOKEN_RE, (tok) => {
@@ -55,7 +56,7 @@
     const attrs = ['placeholder', 'title', 'aria-label'];
     const els = root.querySelectorAll('[placeholder],[title],[aria-label]');
     for (const el of els) {
-      if (el.closest(SKIP_CASE_SEL)) continue;
+      if (el.closest(SKIP_CASE_ATTR_SEL)) continue;
       for (const a of attrs) {
         const v = el.getAttribute(a);
         if (v && /[A-Z\u0410-\u042F\u0401]/.test(v)) {
@@ -86,9 +87,11 @@
     viewCache: new Map(),
     mediaCache: new Map(),
     circleFp: new Map(),
+    circleModCount: new Map(),
     circleFreshUntil: new Map(),
     circleMetaFetchedAt: new Map(),
     balCache: new Map(),
+    holderCache: new Map(),
     acctCache: new Map(),
     txProofCache: new Map(),
     txDetailCache: new Map(),
@@ -1003,7 +1006,7 @@
 
   let rpcInFlight = 0;
   const rpcWaiters = [];
-  const MAX_RPC_CONC = 4;
+  const MAX_RPC_CONC = 6;
   const viewQueues = new Map();
   const viewInflight = new Map();
   const TX_STORE_KEY = 'octra_forum_tx_v1';
@@ -1036,9 +1039,31 @@
         for (const s of snap.shards) {
           const fp = metaFingerprint(s?.meta);
           if (s?.circle && fp) st.circleFp.set(s.circle, fp);
+          if (s?.circle) st.circleModCount.set(s.circle, num(s?.meta?.mod_count));
         }
         for (const [k, entry] of Object.entries(snap.views)) {
           if (entry && 'val' in entry) st.viewCache.set(k, { ts: num(entry.ts, now), fp: str(entry.fp), val: entry.val });
+        }
+        if (snap.holders && typeof snap.holders === 'object') {
+          for (const [addr, h] of Object.entries(snap.holders)) {
+            if (!CIRCLE_RE.test(addr) || !h || typeof h.totalRaw !== 'string' || !/^\d+$/.test(h.totalRaw)) continue;
+            st.holderCache.set(addr, {
+              totalRaw: h.totalRaw,
+              posterRaw: typeof h.posterRaw === 'string' && /^\d+$/.test(h.posterRaw) ? h.posterRaw : h.totalRaw,
+              hasFunders: Boolean(h.hasFunders),
+              mainAddr: str(h.mainAddr),
+              handle: str(h.handle),
+              safeName: str(h.safeName),
+              ts: num(h.ts, now)
+            });
+          }
+        }
+        if (snap.lastReplies && typeof snap.lastReplies === 'object') {
+          for (const [k, lr] of Object.entries(snap.lastReplies)) {
+            if (lr === null || (lr && typeof lr === 'object' && num(lr.created) > 0)) {
+              st.lastReplyCache.set(k, lr);
+            }
+          }
         }
       }
     } catch (_) {}
@@ -1079,20 +1104,28 @@
         for (const [k, entry] of entries) {
           if (k.startsWith('raw:') || !entry) continue;
           const serialized = JSON.stringify(entry);
-          if (serialized.length > 64000 || bytes + serialized.length > 220000) continue;
+          if (serialized.length > 64000 || bytes + serialized.length > 200000) continue;
           views[k] = { ts: entry.ts, fp: entry.fp || '', val: entry.val };
           bytes += serialized.length;
         }
-        localStorage.setItem(snapStoreKey(), JSON.stringify({ ts: Date.now(), shards: st.shards, views }));
+        const holders = {};
+        for (const [addr, h] of Array.from(st.holderCache.entries()).slice(-200)) {
+          holders[addr] = h;
+        }
+        const lastReplies = {};
+        for (const [k, lr] of Array.from(st.lastReplyCache.entries()).slice(-120)) {
+          lastReplies[k] = lr ? { seq: lr.seq, author: lr.author, author_name: lr.author_name, created: lr.created } : null;
+        }
+        localStorage.setItem(snapStoreKey(), JSON.stringify({ ts: Date.now(), shards: st.shards, views, holders, lastReplies }));
       } catch (_) {}
-    }, 600);
+    }, 500);
   }
 
-  function evictCircleViews(circle = '') {
+  function evictCircleViews(circle = '', clearLastReplies = false) {
     const until = Date.now() + 10000;
     if (!circle) {
       st.viewCache.clear();
-      st.lastReplyCache.clear();
+      if (clearLastReplies) st.lastReplyCache.clear();
       for (const s of st.shards) if (s?.circle) st.circleFreshUntil.set(s.circle, until);
       return;
     }
@@ -1102,8 +1135,10 @@
     for (const k of Array.from(st.viewCache.keys())) {
       if (k.startsWith(pref) || k.startsWith(rPref)) st.viewCache.delete(k);
     }
-    for (const k of Array.from(st.lastReplyCache.keys())) {
-      if (k.startsWith(pref)) st.lastReplyCache.delete(k);
+    if (clearLastReplies) {
+      for (const k of Array.from(st.lastReplyCache.keys())) {
+        if (k.startsWith(pref)) st.lastReplyCache.delete(k);
+      }
     }
   }
 
@@ -1281,8 +1316,12 @@
         let fp = st.circleFp.get(circle) || curFp;
         if (method === 'get_meta' && val && typeof val === 'object') {
           if (rpcMeta.fetchedAt > 0) st.circleMetaFetchedAt.set(circle, rpcMeta.fetchedAt);
-          const nextFp = metaFingerprint(normMeta(val));
-          if (fp && nextFp && fp !== nextFp) evictCircleViews(circle);
+          const nm = normMeta(val);
+          const nextFp = metaFingerprint(nm);
+          const prevMod = st.circleModCount.get(circle);
+          const modChanged = prevMod !== undefined && prevMod !== nm.mod_count;
+          if (fp && nextFp && fp !== nextFp) evictCircleViews(circle, modChanged);
+          st.circleModCount.set(circle, nm.mod_count);
           if (nextFp) { st.circleFp.set(circle, nextFp); fp = nextFp; }
         }
         st.viewCache.set(key, { ts: Date.now(), fp, val });
@@ -1430,7 +1469,7 @@
     if (st.txProofCache.has(key)) return st.txProofCache.get(key);
     try {
       const tx = await fetchTxDetail(acc.proof_tx);
-      if (!tx || !tx.status) return false;
+      if (!tx || !tx.status) return null;
       const ok = Boolean(
         tx.status === 'confirmed' &&
         tx.from === acc.main_addr &&
@@ -1440,7 +1479,7 @@
       if (tx.status === 'confirmed') st.txProofCache.set(key, ok);
       return ok;
     } catch (_) {
-      return false;
+      return null;
     }
   }
 
@@ -1451,10 +1490,10 @@
     if (!fresh && hit && now - hit.ts < 30000) return hit.val;
     try {
       const r = await rpcCall('octra_balance', [addr], { fresh });
-      if (!r || typeof r !== 'object') return null;
+      if (!r || typeof r !== 'object') return !fresh && hit ? hit.val : null;
       const rawStr = typeof r.balance_raw === 'string' || typeof r.balance_raw === 'number'
         ? String(r.balance_raw).trim() : '';
-      if (!/^\d+$/.test(rawStr)) return null;
+      if (!/^\d+$/.test(rawStr)) return !fresh && hit ? hit.val : null;
       const val = {
         raw: BigInt(rawStr),
         nonce: Math.max(num(r.nonce), num(r.pending_nonce))
@@ -1467,19 +1506,54 @@
         st.balCache.set(addr, { ts: now, val: zero });
         return zero;
       }
-      return null;
+      return !fresh && hit ? hit.val : null;
     }
   }
 
   async function resolveHolderInfo(addr, fresh = false, includeFunders = true) {
+    const prev = st.holderCache.get(addr) || null;
     const [bal, acc] = await Promise.all([fetchBalance(addr, fresh), includeFunders ? findAccount(addr, fresh) : Promise.resolve(null)]);
+    let complete = bal !== null;
     let totalRaw = bal ? bal.raw : 0n;
     const funders = [];
-    if (includeFunders && acc && acc.exists && acc.main_addr && acc.proof_tx && acc.main_addr !== addr && await verifyFundingProof(acc)) {
-      const mBal = await fetchBalance(acc.main_addr, fresh);
-      const raw = mBal ? mBal.raw : 0n;
-      totalRaw += raw;
-      funders.push({ addr: acc.main_addr, raw, proofTx: acc.proof_tx });
+    if (includeFunders && acc && acc.exists && acc.main_addr && acc.proof_tx && acc.main_addr !== addr) {
+      const proof = await verifyFundingProof(acc);
+      if (proof === null) {
+        complete = false;
+      } else if (proof === true) {
+        const mBal = await fetchBalance(acc.main_addr, fresh);
+        if (mBal === null) {
+          complete = false;
+        } else {
+          totalRaw += mBal.raw;
+          funders.push({ addr: acc.main_addr, raw: mBal.raw, proofTx: acc.proof_tx });
+        }
+      }
+    }
+    if (!complete && !fresh && prev) {
+      return {
+        totalRaw: BigInt(prev.totalRaw),
+        posterRaw: BigInt(prev.posterRaw),
+        hasFunders: prev.hasFunders,
+        mainAddr: prev.mainAddr,
+        proofTx: '',
+        funders: prev.mainAddr ? [{ addr: prev.mainAddr, raw: BigInt(prev.totalRaw) > BigInt(prev.posterRaw) ? BigInt(prev.totalRaw) - BigInt(prev.posterRaw) : 0n, proofTx: '' }] : [],
+        handle: prev.handle || str(acc?.handle),
+        complete: false
+      };
+    }
+    const handle = str(acc?.handle) || prev?.handle || '';
+    if (complete) {
+      st.holderCache.set(addr, {
+        totalRaw: totalRaw.toString(),
+        posterRaw: (bal ? bal.raw : 0n).toString(),
+        hasFunders: funders.length > 0,
+        mainAddr: funders[0]?.addr || '',
+        handle,
+        safeName: prev?.safeName || (handle ? `@${handle}` : ''),
+        ts: Date.now()
+      });
+      scheduleSnapSave();
     }
     return {
       totalRaw,
@@ -1488,32 +1562,76 @@
       mainAddr: funders[0]?.addr || '',
       proofTx: funders[0]?.proofTx || '',
       funders,
-      handle: str(acc?.handle)
+      handle,
+      complete
     };
+  }
+
+  function renderWeightBadgeHtml(addr, prefix = 'weight: ') {
+    const cached = CIRCLE_RE.test(addr || '') ? st.holderCache.get(addr) : null;
+    const prefAttr = prefix ? ` data-bal-prefix="${esc(prefix)}"` : '';
+    if (cached && typeof cached.totalRaw === 'string' && /^\d+$/.test(cached.totalRaw)) {
+      const txt = `${lowerText(prefix)}${fmtUnit(BigInt(cached.totalRaw), true)}`;
+      const title = cached.hasFunders && cached.mainAddr
+        ? `holder weight (forum wallet + linked wallet ${shortAddr(cached.mainAddr)})`
+        : 'holder weight';
+      return `<span class="badge bal" data-bal="${esc(addr)}"${prefAttr} title="${esc(title)}">${esc(txt)}</span>`;
+    }
+    return `<span class="badge bal hidden" data-bal="${esc(addr)}"${prefAttr}></span>`;
+  }
+
+  function renderAuthorLabelSync(addr, rawName, withShort = false) {
+    const cached = CIRCLE_RE.test(addr || '') ? st.holderCache.get(addr) : null;
+    const label = cached?.safeName || (cached?.handle ? `@${cached.handle}` : str(rawName));
+    if (withShort) {
+      return label
+        ? `${esc(label)}<span class="addr-parens"> <span class="mono nowrap">(${esc(shortAddr(addr))})</span></span>`
+        : `<span class="mono nowrap">${esc(shortAddr(addr))}</span>`;
+    }
+    return label ? esc(label) : `<span class="mono nowrap">${esc(shortAddr(addr))}</span>`;
   }
 
   async function hydrateAuthors(rootEl, infoMap = null) {
     const nodes = Array.from(rootEl.querySelectorAll('[data-author-id]'));
     if (!nodes.length) return;
     const addrs = [...new Set(nodes.map((n) => n.getAttribute('data-author-id')).filter((a) => CIRCLE_RE.test(a)))];
+    const resolved = new Map();
     await Promise.all(addrs.map(async (addr) => {
       let handle = infoMap?.get(addr)?.handle;
       if (handle === undefined) {
-        const acc = await findAccount(addr).catch(() => null);
-        handle = str(acc?.handle);
+        const cached = st.holderCache.get(addr);
+        if (cached && cached.handle) {
+          handle = cached.handle;
+        } else {
+          const acc = await findAccount(addr).catch(() => null);
+          handle = str(acc?.handle);
+        }
       }
       const matching = nodes.filter((el) => el.isConnected && el.getAttribute('data-author-id') === addr);
       for (const el of matching) {
         const raw = el.getAttribute('data-author-raw') || '';
         const safe = await resolveSafeAuthorLabel(addr, raw, handle);
-        if (!el.isConnected) continue;
-        if (el.getAttribute('data-author-short') === '1') {
-          el.innerHTML = `${esc(safe)}<span class="addr-parens"> <span class="mono nowrap">(${esc(shortAddr(addr))})</span></span>`;
-        } else {
-          el.textContent = safe;
+        resolved.set(`${addr}:${raw}`, safe);
+        const h = st.holderCache.get(addr);
+        if (h && safe && h.safeName !== safe) {
+          h.safeName = safe;
+          scheduleSnapSave();
         }
       }
     }));
+    for (const el of nodes) {
+      if (!el.isConnected) continue;
+      const addr = el.getAttribute('data-author-id') || '';
+      const raw = el.getAttribute('data-author-raw') || '';
+      const safe = resolved.get(`${addr}:${raw}`);
+      if (!safe) continue;
+      if (el.getAttribute('data-author-short') === '1') {
+        const want = `${esc(safe)}<span class="addr-parens"> <span class="mono nowrap">(${esc(shortAddr(addr))})</span></span>`;
+        if (el.innerHTML !== want) el.innerHTML = want;
+      } else if (el.textContent !== safe) {
+        el.textContent = safe;
+      }
+    }
   }
 
   async function hydrateBalances(rootEl, includeFunders = true) {
@@ -1526,19 +1644,22 @@
     await Promise.all(addrs.map(async (addr) => {
       const info = await resolveHolderInfo(addr, false, includeFunders);
       infoMap.set(addr, info);
-      const txt = fmtUnit(info.totalRaw, true);
-      for (const el of balNodes) {
-        if (!el.isConnected || el.getAttribute('data-bal') !== addr) continue;
-        const pref = el.getAttribute('data-bal-prefix') || '';
-        el.textContent = `${lowerText(pref)}${txt}`;
-        if (info.hasFunders) {
-          el.title = `holder weight (forum wallet + linked wallet ${shortAddr(info.mainAddr)}, informational, self-custody wallet only)`;
-        } else {
-          el.title = 'holder weight';
-        }
-        el.classList.remove('hidden');
-      }
     }));
+    for (const el of balNodes) {
+      if (!el.isConnected) continue;
+      const addr = el.getAttribute('data-bal') || '';
+      const info = infoMap.get(addr);
+      if (!info) continue;
+      if (!info.complete && !st.holderCache.has(addr)) continue;
+      const pref = el.getAttribute('data-bal-prefix') || '';
+      const nextText = `${lowerText(pref)}${fmtUnit(info.totalRaw, true)}`;
+      const nextTitle = info.hasFunders && info.mainAddr
+        ? `holder weight (forum wallet + linked wallet ${shortAddr(info.mainAddr)})`
+        : 'holder weight';
+      if (el.textContent !== nextText) el.textContent = nextText;
+      if (el.title !== nextTitle) el.title = nextTitle;
+      el.classList.remove('hidden');
+    }
     await hydrateAuthors(rootEl, infoMap);
   }
 
@@ -2275,7 +2396,7 @@
       const res = await waitTxConfirmed(item.txHash, 'circle_call', waitBehind);
       item.status = 'confirmed';
       item.targetEpoch = num(res?.receipt?.epoch);
-      evictCircleViews(item.circle);
+      evictCircleViews(item.circle, item.method === 'mod_action');
       st.balCache.delete(item.addr);
       if (item.evictAddr) st.balCache.delete(item.evictAddr);
       if (item.method === 'register_account') st.acctCache.clear();
@@ -2524,7 +2645,7 @@
         img.removeAttribute('src');
         img.hidden = true;
         clr.hidden = true;
-        info.textContent = `Attach or paste image (metadata stripped, max ${maxMediaKb} KB base64 onchain)`;
+        info.textContent = `markdown, code blocks, and pasted images supported (max ${maxMediaKb} KB, metadata stripped)`;
         if (fileIn) fileIn.value = '';
       }
     };
@@ -2819,6 +2940,7 @@
         if (!list[i].hidden) { picked = list[i]; break; }
       }
       st.lastReplyCache.set(key, picked);
+      scheduleSnapSave();
       return picked;
     } catch (_) {
       return null;
@@ -2827,7 +2949,7 @@
 
   function formatTopicLastCell(t, lastReply) {
     if (lastReply) {
-      const rName = lastReply.author_name ? esc(lastReply.author_name) : `<span class="mono nowrap">${esc(shortAddr(lastReply.author))}</span>`;
+      const rName = renderAuthorLabelSync(lastReply.author, lastReply.author_name, false);
       return `<div class="last-act"><a class="author-link" href="${esc(routeHref(`/u/${lastReply.author}`))}" data-author-id="${esc(lastReply.author)}" data-author-raw="${esc(lastReply.author_name)}">${rName}</a><div class="muted nowrap">epoch ${lastReply.created}</div></div>`;
     }
     return `<div class="last-act muted nowrap">epoch ${t.created}</div>`;
@@ -2836,14 +2958,10 @@
   function formatBoardLatestHtml(prefix, topic, titleText, lastReply) {
     const tLink = `<a href="${esc(routeHref(`${prefix}/t/${topic.tid}`))}">${esc(lowerText(titleText))}</a>`;
     if (lastReply) {
-      const rAuthor = lastReply.author_name
-        ? `<a class="author-link" href="${esc(routeHref(`/u/${lastReply.author}`))}" data-author-id="${esc(lastReply.author)}" data-author-raw="${esc(lastReply.author_name)}" data-author-short="1">${esc(lastReply.author_name)}<span class="addr-parens"> <span class="mono nowrap">(${esc(shortAddr(lastReply.author))})</span></span></a>`
-        : `<a class="mono nowrap" href="${esc(routeHref(`/u/${lastReply.author}`))}" data-author-id="${esc(lastReply.author)}" data-author-raw="">${esc(shortAddr(lastReply.author))}</a>`;
+      const rAuthor = `<a class="author-link" href="${esc(routeHref(`/u/${lastReply.author}`))}" data-author-id="${esc(lastReply.author)}" data-author-raw="${esc(lastReply.author_name)}" data-author-short="1">${renderAuthorLabelSync(lastReply.author, lastReply.author_name, true)}</a>`;
       return `${tLink} <span class="muted">last reply by ${rAuthor} | <span class="nowrap">epoch ${lastReply.created}</span></span>`;
     }
-    const oAuthor = topic.author_name
-      ? `<a class="author-link" href="${esc(routeHref(`/u/${topic.author}`))}" data-author-id="${esc(topic.author)}" data-author-raw="${esc(topic.author_name)}" data-author-short="1">${esc(topic.author_name)}<span class="addr-parens"> <span class="mono nowrap">(${esc(shortAddr(topic.author))})</span></span></a>`
-      : `<a class="mono nowrap" href="${esc(routeHref(`/u/${topic.author}`))}" data-author-id="${esc(topic.author)}" data-author-raw="">${esc(shortAddr(topic.author))}</a>`;
+    const oAuthor = `<a class="author-link" href="${esc(routeHref(`/u/${topic.author}`))}" data-author-id="${esc(topic.author)}" data-author-raw="${esc(topic.author_name)}" data-author-short="1">${renderAuthorLabelSync(topic.author, topic.author_name, true)}</a>`;
     return `${tLink} <span class="muted">by ${oAuthor} | <span class="nowrap">epoch ${topic.created}</span></span>`;
   }
 
@@ -2984,9 +3102,7 @@
         t.media ? '<span class="badge img">IMG</span>' : '',
         BigInt(t.tips) > 0n ? `<span class="badge tip">${esc(fmtUnit(t.tips, true))}</span>` : ''
       ].join('');
-      const authorLabel = t.author_name
-        ? `${esc(t.author_name)}<span class="addr-parens"> <span class="mono nowrap">(${esc(shortAddr(t.author))})</span></span>`
-        : `<span class="mono nowrap">${esc(shortAddr(t.author))}</span>`;
+      const authorLabel = renderAuthorLabelSync(t.author, t.author_name, true);
       const pinBtn = showModPin ? `<button type="button" class="btn btn-pin-quick" data-quick-pin="${t.tid}" data-pinned="${t.pinned ? '1' : '0'}">${t.pinned ? 'unpin' : 'pin'}</button>` : '';
       const cachedLast = t.replies > 0 ? (st.lastReplyCache.get(`${circle}:${t.tid}:${t.replies}`) || null) : null;
       const actEpoch = cachedLast ? cachedLast.created : t.created;
@@ -2998,7 +3114,7 @@
         <td class="num muted">#${t.tid}</td>
         <td>
           <div class="topic-title"><a href="${esc(routeHref(`${prefix}/t/${t.tid}`))}">${esc(dec.text)}</a>${badges}${pinBtn}</div>
-          <div class="topic-sub"><a href="${esc(routeHref(`${prefix}/c/${t.cat}`))}">${esc(cats[t.cat] || 'general')}</a> | by <a class="author-link" href="${esc(routeHref(`/u/${t.author}`))}" data-author-id="${esc(t.author)}" data-author-raw="${esc(t.author_name)}" data-author-short="1">${authorLabel}</a> <span class="badge bal hidden" data-bal="${esc(t.author)}" data-bal-prefix="weight: "></span></div>
+          <div class="topic-sub"><a href="${esc(routeHref(`${prefix}/c/${t.cat}`))}">${esc(cats[t.cat] || 'general')}</a> | by <a class="author-link" href="${esc(routeHref(`/u/${t.author}`))}" data-author-id="${esc(t.author)}" data-author-raw="${esc(t.author_name)}" data-author-short="1">${authorLabel}</a> ${renderWeightBadgeHtml(t.author, 'weight: ')}</div>
           <div class="topic-mobile-meta">#${t.tid} | ${t.replies} ${t.replies === 1 ? 'reply' : 'replies'} | score ${t.score}</div>
         </td>
         <td class="num">${t.replies}</td>
@@ -3104,6 +3220,16 @@
     const isMod = st.userRole >= 1 || (eff && eff === m.owner);
     const canPost = !m.archived && (!m.read_only || st.userRole >= 2);
     const mediaAllowed = m.media_enabled !== false || isMod;
+    const normThreads = threads.map(normThread).filter(Boolean);
+    const preTasks = [];
+    for (const t of normThreads) {
+      if (t.replies > 0 && !st.lastReplyCache.has(`${route.active.circle}:${t.tid}:${t.replies}`)) {
+        preTasks.push(fetchLastReply(route.active.circle, t.tid, t.replies).catch(() => null));
+      }
+    }
+    if (preTasks.length) {
+      await Promise.race([Promise.all(preTasks), wait(1500)]);
+    }
     const rowsHtml = await renderThreadRows(threads, cats, route.prefix, route.active.circle, m.privacy_mode, isMod && !m.archived);
     const catOpts = cats.map((c, i) => `<option value="${i}"${cat === i ? ' selected' : ''}>${esc(c)}</option>`).join('');
 
@@ -3120,19 +3246,40 @@
     for (let i = 0; i < cats.length; i++) {
       const b = boardList[i] || { cat: i, name: cats[i], count: 0, latest: null };
       const cnt = Math.max(0, num(b.count));
+      const cands = normThreads.filter((x) => x.cat === i);
       const latest = b.latest && typeof b.latest === 'object' ? b.latest : null;
-      let lastHtml = '<span class="muted">No topics yet</span>';
+      const blTid = Math.max(0, num(latest?.tid));
+      if (blTid && !cands.some((x) => x.tid === blTid)) {
+        cands.push({
+          tid: blTid,
+          cat: i,
+          author: str(latest.author),
+          author_name: str(latest.author_name),
+          created: Math.max(0, num(latest.created)),
+          title: str(latest.title),
+          hidden: Boolean(latest.hidden),
+          replies: -1
+        });
+      }
+      let lastHtml = '<span class="muted">no topics yet</span>';
       let ep = 0;
-      if (latest) {
-        const ltid = Math.max(0, num(latest.tid));
-        const lAuthor = str(latest.author);
-        const lName = str(latest.author_name);
-        const lCreated = Math.max(0, num(latest.created));
-        const dec = latest.hidden ? { text: '[hidden]' } : await e2eDecrypt(str(latest.title), route.active.circle, lAuthor, 'title');
-        const matched = threads.map(normThread).find((x) => x && x.tid === ltid);
-        const cachedLast = matched && matched.replies > 0 ? (st.lastReplyCache.get(`${route.active.circle}:${ltid}:${matched.replies}`) || null) : null;
-        ep = cachedLast ? cachedLast.created : lCreated;
-        lastHtml = formatBoardLatestHtml(route.prefix, { tid: ltid, author: lAuthor, author_name: lName, created: lCreated }, dec.text, cachedLast);
+      if (cands.length) {
+        let best = cands[0];
+        let bestReply = best.replies > 0 ? (st.lastReplyCache.get(`${route.active.circle}:${best.tid}:${best.replies}`) || null) : null;
+        let bestEpoch = bestReply ? bestReply.created : best.created;
+        for (let k = 1; k < cands.length; k++) {
+          const c = cands[k];
+          const r = c.replies > 0 ? (st.lastReplyCache.get(`${route.active.circle}:${c.tid}:${c.replies}`) || null) : null;
+          const cep = r ? r.created : c.created;
+          if (cep > bestEpoch || (cep === bestEpoch && c.tid > best.tid)) {
+            best = c;
+            bestReply = r;
+            bestEpoch = cep;
+          }
+        }
+        ep = bestEpoch;
+        const dec = best.hidden ? { text: '[hidden]' } : await e2eDecrypt(str(best.title), route.active.circle, best.author, 'title');
+        lastHtml = formatBoardLatestHtml(route.prefix, best, dec.text, bestReply);
       }
       bItems.push({
         idx: i,
@@ -3177,21 +3324,21 @@
       <div id="compose-panel" class="box form-grid" hidden>
         <div class="form-row">
           <select id="nt-cat" class="input input-inline">${catOpts}</select>
-          <input id="nt-title" class="input flex-1" type="text" maxlength="140" placeholder="Topic title">
+          <input id="nt-title" class="input flex-1" type="text" maxlength="140" placeholder="topic title">
         </div>
-        <textarea id="nt-body" class="input" rows="5" maxlength="4096" placeholder="Write your post (markdown &amp; \`\`\`lang code blocks supported${mediaAllowed ? ', paste an image directly' : ''})..."></textarea>
+        <textarea id="nt-body" class="input" rows="5" maxlength="4096" placeholder="write your post..."></textarea>
         ${mediaAllowed ? `
         <div class="attach-bar">
           <input id="nt-file" type="file" accept="image/*" hidden>
-          <button type="button" id="nt-attach" class="btn btn-sm">Attach Image</button>
-          <button type="button" id="nt-attach-clr" class="btn btn-sm btn-danger" hidden>Remove</button>
-          <span id="nt-attach-info" class="muted">Attach or paste image (metadata stripped, max ${m.max_media_kb} KB base64 onchain)</span>
+          <button type="button" id="nt-attach" class="btn">attach image</button>
+          <button type="button" id="nt-attach-clr" class="btn btn-danger" hidden>remove</button>
+          <span id="nt-attach-info" class="muted">markdown, code blocks, and pasted images supported (max ${m.max_media_kb} KB, metadata stripped)</span>
         </div>
-        <img id="nt-attach-img" class="attach-preview" alt="attachment preview" hidden>` : '<div class="muted">Image uploads are currently disabled by forum settings.</div>'}
+        <img id="nt-attach-img" class="attach-preview" alt="attachment preview" hidden>` : '<div class="muted">image uploads are currently disabled by forum settings.</div>'}
         <div class="form-row">
-          <button type="button" id="nt-submit" class="btn btn-primary">Publish Topic</button>
-          <button type="button" id="nt-cancel" class="btn">Cancel</button>
-          <span class="muted">${eff ? `Posting as ${st.account.handle ? '@' + esc(st.account.handle) : esc(shortAddr(eff))}` : 'Sign in or register to publish'}</span>
+          <button type="button" id="nt-submit" class="btn btn-primary">publish topic</button>
+          <button type="button" id="nt-cancel" class="btn">cancel</button>
+          <span class="muted">${eff ? `posting as ${st.account.handle ? '@' + esc(st.account.handle) : esc(shortAddr(eff))}` : 'sign in or register to publish'}</span>
         </div>
       </div>
       <div class="table-wrap"><table class="board topics-table">
@@ -3243,28 +3390,28 @@
         <tr class="post-head"><td colspan="2"><div class="post-head-flex"><span>${esc(opts.headLeft)}${unenc}</span><span>${esc(opts.headRight)}</span></div></td></tr>
         <tr>
           <td class="post-author">
-            <a class="uname" href="${esc(routeHref(`/u/${opts.author}`))}" data-author-id="${esc(opts.author)}" data-author-raw="${esc(opts.name)}">${esc(opts.name || shortAddr(opts.author))}</a>
-            <div class="rank">${esc(ROLE[opts.role] || 'Member')}</div>
-            <div class="stat"><span class="badge bal hidden" data-bal="${esc(opts.author)}" data-bal-prefix="Weight: "></span></div>
-            <div class="stat">Score: ${opts.score}</div>
-            <div class="stat">Tips: ${esc(fmtUnit(opts.tips))}</div>
+            <a class="uname" href="${esc(routeHref(`/u/${opts.author}`))}" data-author-id="${esc(opts.author)}" data-author-raw="${esc(opts.name)}">${renderAuthorLabelSync(opts.author, opts.name, false)}</a>
+            <div class="rank">${esc(ROLE[opts.role] || 'member')}</div>
+            <div class="stat weight-stat">${renderWeightBadgeHtml(opts.author, 'weight: ')}</div>
+            <div class="stat">score: ${opts.score}</div>
+            <div class="stat">tips: ${esc(fmtUnit(opts.tips))}</div>
             <div class="addr">${esc(opts.author)}</div>
           </td>
           <td class="post-body-cell">
             <div class="post-text">${opts.hidden ? esc(opts.body) : renderPostBody(opts.body)}</div>
-            ${!opts.hidden && opts.media ? `<div data-media="${esc(opts.media)}" class="muted">Loading onchain media...</div>` : ''}
+            ${!opts.hidden && opts.media ? `<div data-media="${esc(opts.media)}" class="muted">loading onchain media...</div>` : ''}
             <div class="post-actions">
-              <span class="vote-pill${opts.score > 0 ? ' pos' : opts.score < 0 ? ' neg' : ''}" title="Net upvotes">${opts.score >= 0 ? '▲' : '▼'} ${opts.score}</span>
-              ${writable && !isOwn ? `<button type="button" class="btn btn-sm" data-act="vote" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}" data-delta="1">Upvote</button>` : ''}
-              ${writable && !isOwn ? `<button type="button" class="btn btn-sm" data-act="vote" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}" data-delta="-1">Downvote</button>` : ''}
-              ${BigInt(opts.tips) > 0n ? `<span class="badge tip" title="Total tips received">Tipped ${esc(fmtUnit(opts.tips, true))}</span>` : ''}
-              ${writable && !isOwn ? `<button type="button" class="btn btn-sm" data-act="tip-toggle" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}">Tip ${esc(unit)}</button>` : ''}
-              ${writable && opts.tt === 1 && !th.locked ? `<button type="button" class="btn btn-sm" data-act="reply-to" data-seq="${opts.seq}">Reply</button>` : ''}
-              ${canEdit ? `<button type="button" class="btn btn-sm" data-act="edit-toggle" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}">Edit</button>` : ''}
-              ${writable ? `<button type="button" class="btn btn-sm" data-act="flag" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}">Flag</button>` : ''}
-              ${writable && isMod && opts.tt === 0 ? `<button type="button" class="btn btn-sm" data-act="mod" data-mact="${th.pinned ? 'unpin' : 'pin'}" data-a1="${th.tid}" data-a2="0">${th.pinned ? 'Unpin' : 'Pin'}</button>` : ''}
-              ${writable && isMod && opts.tt === 0 ? `<button type="button" class="btn btn-sm" data-act="mod" data-mact="${th.locked ? 'unlock' : 'lock'}" data-a1="${th.tid}" data-a2="0">${th.locked ? 'Unlock' : 'Lock'}</button>` : ''}
-              ${canHide ? `<button type="button" class="btn btn-sm btn-danger" data-act="mod" data-mact="${opts.hidden ? 'unhide' : 'hide'}" data-a1="${opts.tid}" data-a2="${opts.seq}">${opts.hidden ? 'Unhide' : 'Hide'}</button>` : ''}
+              <span class="vote-pill${opts.score > 0 ? ' pos' : opts.score < 0 ? ' neg' : ''}" title="net upvotes">${opts.score >= 0 ? '▲' : '▼'} ${opts.score}</span>
+              ${writable && !isOwn ? `<button type="button" class="btn btn-sm" data-act="vote" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}" data-delta="1">upvote</button>` : ''}
+              ${writable && !isOwn ? `<button type="button" class="btn btn-sm" data-act="vote" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}" data-delta="-1">downvote</button>` : ''}
+              ${BigInt(opts.tips) > 0n ? `<span class="tip-pill" title="total tips received">tips: ${esc(fmtUnit(opts.tips, true))}</span>` : ''}
+              ${writable && !isOwn ? `<button type="button" class="btn btn-sm" data-act="tip-toggle" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}">tip ${esc(unit)}</button>` : ''}
+              ${writable && opts.tt === 1 && !th.locked ? `<button type="button" class="btn btn-sm" data-act="reply-to" data-seq="${opts.seq}">reply</button>` : ''}
+              ${canEdit ? `<button type="button" class="btn btn-sm" data-act="edit-toggle" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}">edit</button>` : ''}
+              ${writable ? `<button type="button" class="btn btn-sm" data-act="flag" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}">flag</button>` : ''}
+              ${writable && isMod && opts.tt === 0 ? `<button type="button" class="btn btn-sm" data-act="mod" data-mact="${th.pinned ? 'unpin' : 'pin'}" data-a1="${th.tid}" data-a2="0">${th.pinned ? 'unpin' : 'pin'}</button>` : ''}
+              ${writable && isMod && opts.tt === 0 ? `<button type="button" class="btn btn-sm" data-act="mod" data-mact="${th.locked ? 'unlock' : 'lock'}" data-a1="${th.tid}" data-a2="0">${th.locked ? 'unlock' : 'lock'}</button>` : ''}
+              ${canHide ? `<button type="button" class="btn btn-sm btn-danger" data-act="mod" data-mact="${opts.hidden ? 'unhide' : 'hide'}" data-a1="${opts.tid}" data-a2="${opts.seq}">${opts.hidden ? 'unhide' : 'hide'}</button>` : ''}
             </div>
             ${writable && !isOwn ? `
             <div class="inline-edit" data-tip-box="${pKey}" hidden>
@@ -3272,8 +3419,8 @@
                 <button type="button" class="btn btn-sm" data-tip-send="0.05" data-tip-key="${pKey}" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}">0.05 ${esc(unit)}</button>
                 <button type="button" class="btn btn-sm" data-tip-send="0.1" data-tip-key="${pKey}" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}">0.1 ${esc(unit)}</button>
                 <button type="button" class="btn btn-sm" data-tip-send="0.5" data-tip-key="${pKey}" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}">0.5 ${esc(unit)}</button>
-                <input type="text" class="input input-inline input-sm" placeholder="Custom ${esc(unit)}" data-tip-custom="${pKey}">
-                <button type="button" class="btn btn-primary btn-sm" data-tip-custom-go="${pKey}" data-tip-key="${pKey}" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}">Send Tip</button>
+                <input type="text" class="input input-inline input-sm" placeholder="custom ${esc(unit)}" data-tip-custom="${pKey}">
+                <button type="button" class="btn btn-primary btn-sm" data-tip-custom-go="${pKey}" data-tip-key="${pKey}" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}">send tip</button>
               </div>
               <div class="tip-msg muted" data-tip-msg="${pKey}"></div>
             </div>` : ''}
@@ -3281,9 +3428,9 @@
             <div class="inline-edit form-grid" data-edit-box="${pKey}" hidden>
               ${opts.tt === 0 ? `<input type="text" class="input" data-edit-title value="${esc(opts.rawTitle || '')}">` : ''}
               <textarea class="input" rows="4" data-edit-body>${esc(opts.rawBody || '')}</textarea>
-              <input type="text" class="input" data-edit-media value="${esc(opts.media || '')}" placeholder="optional /kv/... or /media/... path">
+              <input type="text" class="input" data-edit-media value="${esc(opts.media || '')}" placeholder="optional media path">
               <div class="form-row">
-                <button type="button" class="btn btn-primary" data-edit-save="${pKey}" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}">Save Edit</button>
+                <button type="button" class="btn btn-primary" data-edit-save="${pKey}" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}">save edit</button>
               </div>
             </div>` : ''}
           </td>
@@ -3340,22 +3487,22 @@
       html += `
         <div class="box form-grid" id="reply-box">
           <div class="form-row">
-            <strong>Post a Reply</strong>
+            <strong>post a reply</strong>
             <span id="reply-parent-tag" class="badge ok" hidden></span>
-            <button type="button" id="reply-parent-clear" class="btn btn-sm" hidden>Clear parent</button>
+            <button type="button" id="reply-parent-clear" class="btn btn-sm" hidden>clear parent</button>
           </div>
-          <textarea id="rp-body" class="input" rows="4" maxlength="2048" placeholder="Write a reply (supports markdown &amp; \`\`\`lang code blocks${mediaAllowed ? ', or paste an image' : ''})..."></textarea>
+          <textarea id="rp-body" class="input" rows="4" maxlength="2048" placeholder="write a reply..."></textarea>
           ${mediaAllowed ? `
           <div class="attach-bar">
             <input id="rp-file" type="file" accept="image/*" hidden>
-            <button type="button" id="rp-attach" class="btn btn-sm">Attach Image</button>
-            <button type="button" id="rp-attach-clr" class="btn btn-sm btn-danger" hidden>Remove</button>
-            <span id="rp-attach-info" class="muted">Attach or paste image (metadata stripped, max ${m.max_media_kb} KB base64 onchain)</span>
+            <button type="button" id="rp-attach" class="btn">attach image</button>
+            <button type="button" id="rp-attach-clr" class="btn btn-danger" hidden>remove</button>
+            <span id="rp-attach-info" class="muted">markdown, code blocks, and pasted images supported (max ${m.max_media_kb} KB, metadata stripped)</span>
           </div>
           <img id="rp-attach-img" class="attach-preview" alt="attachment preview" hidden>` : ''}
           <div class="form-row">
-            <button type="button" id="rp-submit" class="btn btn-primary">${eff ? 'Post Reply' : 'Sign In / Register to Reply'}</button>
-            <span class="muted">${eff ? `Replying as ${st.account.handle ? '@' + esc(st.account.handle) : esc(shortAddr(eff))}` : 'Persistent onchain forum account, works across devices with zero downloads.'}</span>
+            <button type="button" id="rp-submit" class="btn btn-primary">${eff ? 'post reply' : 'sign in / register to reply'}</button>
+            <span class="muted">${eff ? `replying as ${st.account.handle ? '@' + esc(st.account.handle) : esc(shortAddr(eff))}` : 'persistent onchain forum account, works across devices with zero downloads.'}</span>
           </div>
         </div>`;
     }
@@ -3607,8 +3754,8 @@
       ${isSelf ? `
       <div class="box form-grid">
         <strong>Edit Profile</strong>
-        <input id="pr-name" class="input" type="text" maxlength="48" value="${esc(name)}" placeholder="Display name">
-        <input id="pr-bio" class="input" type="text" maxlength="200" value="${esc(bio)}" placeholder="Short bio">
+        <input id="pr-name" class="input" type="text" maxlength="48" value="${esc(name)}" placeholder="display name">
+        <input id="pr-bio" class="input" type="text" maxlength="200" value="${esc(bio)}" placeholder="short bio">
         <div class="form-row"><button type="button" id="pr-save" class="btn btn-primary">Save Profile Onchain</button></div>
       </div>` : ''}`;
     const sv = $('pr-save');
@@ -3682,7 +3829,7 @@
       <div class="box form-grid">
         <strong>Member Allowlist (Gated Forums)</strong>
         <div class="form-row">
-          <input id="mod-mem-addr" class="input flex-1" placeholder="Member wallet address (oct...)">
+          <input id="mod-mem-addr" class="input flex-1" placeholder="member wallet address (oct...)">
           <button type="button" id="mod-mem-add" class="btn btn-primary">Allow Member</button>
           <button type="button" id="mod-mem-del" class="btn btn-danger">Revoke</button>
         </div>
@@ -3823,7 +3970,7 @@
             <div class="user-mobile-meta">rep ${u.rep} | ${u.posts} ${u.posts === 1 ? 'post' : 'posts'} | epoch ${u.joined}</div>
           </td>
           <td><span class="badge ${roleCls}">${esc(roleLabel)}</span>${u.banned ? '<span class="badge err">banned</span>' : ''}</td>
-          <td><span class="badge bal hidden" data-bal="${esc(u.addr)}"></span></td>
+          <td>${renderWeightBadgeHtml(u.addr, '')}</td>
           <td class="num col-hide-sm">${u.rep}</td>
           <td class="num col-hide-sm">${u.posts}</td>
           <td class="num muted col-hide-sm">${u.joined}</td>
@@ -3837,7 +3984,7 @@
     app.innerHTML = `
       <div class="cat-bar"><span>Registered Users (Circle #${route.active.index})</span><span>${total} total</span></div>
       <div class="filter-bar">
-        <input id="usr-q" class="input input-inline flex-1" type="search" placeholder="Filter by username, display name, or address...">
+        <input id="usr-q" class="input input-inline flex-1" type="search" placeholder="filter by username, display name, or address...">
         <select id="usr-rf" class="input input-inline">
           <option value="all">All roles</option>
           <option value="admin">Admins &amp; Owner</option>
@@ -3996,7 +4143,7 @@
         <div id="boards-edit-list" class="form-grid">${boardRowsHtml}</div>
         ${isAdmin ? `
         <div class="form-row">
-          <input id="new-board-name" class="input flex-1" type="text" maxlength="32" placeholder="New board name (e.g. Governance, Releases)...">
+          <input id="new-board-name" class="input flex-1" type="text" maxlength="32" placeholder="new board name (e.g. governance, releases)...">
           <button type="button" id="add-board-btn" class="btn">+ Add Board</button>
         </div>
         <div class="form-row">
@@ -4212,7 +4359,7 @@
           <tr><th>Min Reputation (Topics)</th><td>${m.min_rep_topic}</td></tr>
           <tr><th>Min Reputation (Images)</th><td>${m.min_rep_media}</td></tr>
           <tr><th>Min Reputation (Voting)</th><td>${m.min_rep_vote}</td></tr>
-          <tr><th>Image Uploads</th><td>${m.media_enabled !== false ? `Enabled (max ${m.max_media_kb} KB base64 onchain)` : 'Disabled'}</td></tr>
+          <tr><th>Image Uploads</th><td>${m.media_enabled !== false ? `enabled (max ${m.max_media_kb} KB, metadata stripped)` : 'disabled'}</td></tr>
           <tr><th>Active Circle</th><td class="mono">${esc(route.active.circle)}</td></tr>
         </tbody>
       </table></div>`;
@@ -4549,64 +4696,72 @@
         const holder = await resolveHolderInfo(st.account.address, true, true);
         const warnThreshold = 5n * (10n ** BigInt(Math.max(0, num(st.cfg?.unit_decimals, 6))));
         const balWarnHtml = holder.posterRaw >= warnThreshold
-          ? `<div class="banner">notice: your forum wallet holds ${esc(fmtUnit(holder.posterRaw))}. encrypted vaults are public onchain forever, so keep only small spending amounts here for fees and tips and withdraw larger balances to your self-custody wallet.</div>`
+          ? `<div class="banner">your forum wallet holds ${esc(fmtUnit(holder.posterRaw))}. keep only small amounts here for fees and tips, and withdraw the rest to your main wallet.</div>`
           : '';
         const funderHtml = holder.funders.length
-          ? holder.funders.map((f) => `<div class="form-row"><span class="mono">${esc(f.addr)}</span> <strong>${esc(fmtUnit(f.raw, true))}</strong> <button type="button" class="btn btn-sm" data-use-wd="${esc(f.addr)}">use for withdraw</button>${st.account.handle ? ' <button type="button" class="btn btn-sm btn-danger" id="ac-unlink-main">unlink</button>' : ''}</div>`).join('')
-          : `<div class="muted">none linked onchain yet. send at least 0.1 ${esc(unit)} from your self-custody wallet to your forum address, then scan below to save it permanently onchain.</div>`;
+          ? holder.funders.map((f) => `<div class="linked-card">
+              <div class="linked-addr-row"><span class="mono">${esc(f.addr)}</span><strong>${esc(fmtUnit(f.raw, true))}</strong></div>
+              <div class="form-row">
+                <button type="button" class="btn" data-use-wd="${esc(f.addr)}">withdraw here</button>
+                ${st.account.handle ? '<button type="button" class="btn" id="ac-scan-funders">change wallet</button><button type="button" class="btn btn-danger" id="ac-unlink-main">unlink</button>' : ''}
+              </div>
+            </div>`).join('')
+          : `<div class="muted">no wallet linked yet. send at least 0.1 ${esc(unit)} from your main wallet to your forum address above, then click find wallet.</div>
+             ${st.account.handle ? '<div class="form-row"><button type="button" class="btn" id="ac-scan-funders">find wallet to link</button></div>' : ''}`;
         body.innerHTML = `
-          <div class="code-box">username: <strong>${esc(st.account.handle ? '@' + st.account.handle : '(imported key)')}</strong>
-forum wallet balance: <strong>${esc(fmtUnit(holder.posterRaw))}</strong> (spendable, shown only in top right)
-weight: <strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.hasFunders ? ' (forum wallet + linked primary wallet, shown in forum)' : ' (shown in forum)'}</div>
+          <div class="acct-summary">
+            <div class="acct-summary-row"><span class="acct-summary-label">balance</span><span class="acct-summary-val">${esc(fmtUnit(holder.posterRaw))}</span><span class="muted">for fees and tips</span></div>
+            <div class="acct-summary-row"><span class="acct-summary-label">weight</span><span class="acct-summary-val">${esc(fmtUnit(holder.totalRaw))}</span><span class="muted">${holder.hasFunders ? 'balance + linked wallet' : 'forum balance'}</span></div>
+          </div>
           ${balWarnHtml}
-          <div class="form-grid">
-            <strong>Top Up Balance or Link Primary Wallet</strong>
-            <ul class="help-list">
-              <li>Send small spending amounts of ${esc(unit)} to your forum address below for fees and tips (keep larger balances in your self-custody wallet).</li>
-              <li>Your linked primary self-custody wallet is stored permanently onchain so its public balance counts toward your forum <strong>Weight</strong> without exposing your main key and without dropping off after recent activity.</li>
-              <li>Random transfers from other users are never auto-linked. Never send from an exchange hot wallet.</li>
-            </ul>
+          <div class="acct-section">
+            <strong>forum address</strong>
+            <div class="muted">send small amounts of ${esc(unit)} here to cover fees and tips. never send from an exchange.</div>
             <div class="copy-row">
               <span class="copy-val">${esc(st.account.address)}</span>
-              <button type="button" id="ac-copy-addr" class="btn btn-sm">Copy</button>
+              <button type="button" id="ac-copy-addr" class="btn btn-sm">copy</button>
             </div>
             <div class="form-row">
-              <button type="button" id="ac-check-topup" class="btn btn-primary">Refresh Balance</button>
-              ${st.account.handle ? '<button type="button" id="ac-scan-funders" class="btn">Scan Transfers to Link Wallet</button>' : ''}
+              <button type="button" id="ac-check-topup" class="btn btn-primary">refresh balance</button>
             </div>
-            <div>
-              <div class="field-label">Linked Primary Wallet for Weight</div>
-              <div class="code-box funder-list">${funderHtml}</div>
-            </div>
+          </div>
+          <div class="acct-section">
+            <strong>linked wallet (optional)</strong>
+            <div class="muted">adds your main wallet's public balance to your forum weight without sharing its private key.</div>
+            ${funderHtml}
             <div id="ac-link-cands" class="form-grid" hidden></div>
           </div>
-          <div class="form-grid">
-            <strong>Withdraw ${esc(unit)}</strong>
-            <div class="muted">Enter a self-custody wallet address you control. Never withdraw directly to an exchange hot wallet.</div>
+          <div class="acct-section">
+            <strong>withdraw ${esc(unit)}</strong>
+            <div class="muted">send to a self-custody wallet you control (never an exchange).</div>
             <div class="form-row">
-              <input id="wd-to" class="input flex-1" type="text" placeholder="Destination self-custody address (oct...)" value="">
-              <input id="wd-amt" class="input input-inline" type="text" placeholder="${esc(unit)} (e.g. 0.5)">
-              <button type="button" id="wd-go" class="btn">Send</button>
+              <input id="wd-to" class="input flex-1" type="text" placeholder="destination wallet address (oct...)" value="">
+              <input id="wd-amt" class="input input-inline" type="text" placeholder="amount in ${esc(unit)} (e.g. 0.5)">
+              <button type="button" id="wd-go" class="btn">withdraw</button>
             </div>
           </div>
           ${st.account.handle ? `
-          <details>
-            <summary class="muted">Change forum passphrase (re-encrypts onchain vault)</summary>
-            <div class="form-grid mt-8">
-              <div class="muted">Note: older vault ciphertexts stay in immutable chain history. If your old passphrase was leaked, withdraw funds to a brand-new account instead.</div>
-              <div class="form-row">
-                <input id="cp-pass1" class="input flex-1" type="password" placeholder="new passphrase or generate" autocomplete="new-password">
-                <button type="button" id="cp-gen" class="btn">Generate</button>
+          <div class="acct-section">
+            <details>
+              <summary class="muted">change passphrase</summary>
+              <div class="form-grid mt-8">
+                <div class="muted">re-encrypts your onchain vault. if your old passphrase was leaked, withdraw to a new account instead.</div>
+                <div class="form-row">
+                  <input id="cp-pass1" class="input flex-1" type="password" placeholder="new passphrase" autocomplete="new-password">
+                  <button type="button" id="cp-gen" class="btn">generate</button>
+                </div>
+                <div id="cp-meter" class="pw-meter"></div>
+                <input id="cp-pass2" class="input" type="password" placeholder="confirm new passphrase" autocomplete="new-password">
+                <div id="cp-gen-show" class="code-box" hidden></div>
+                <div class="form-row"><button type="button" id="cp-go" class="btn">save passphrase</button></div>
               </div>
-              <div id="cp-meter" class="pw-meter"></div>
-              <input id="cp-pass2" class="input" type="password" placeholder="Confirm new passphrase" autocomplete="new-password">
-              <div id="cp-gen-show" class="code-box" hidden></div>
-              <div class="form-row"><button type="button" id="cp-go" class="btn">Update Onchain Vault</button></div>
+            </details>
+          </div>` : ''}
+          <div class="acct-section">
+            <div class="form-row">
+              <button type="button" id="ac-export" class="btn">export backup JSON</button>
+              <button type="button" id="ac-logout" class="btn btn-danger">sign out</button>
             </div>
-          </details>` : ''}
-          <div class="form-row">
-            <button type="button" id="ac-export" class="btn">Export Backup JSON</button>
-            <button type="button" id="ac-logout" class="btn btn-danger">Sign Out</button>
           </div>
           <div id="wm-msg"></div>`;
 
@@ -4668,7 +4823,7 @@ weight: <strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.hasFunders ? '
                 box.hidden = true;
                 setMsg(`No recent confirmed incoming transfers >= 0.1 ${unit} found. Send at least 0.1 ${unit} from your self-custody wallet first.`, 'status-wait');
               } else {
-                box.innerHTML = `<div class="field-label">Recent Incoming Self-Custody Senders (select yours to store onchain)</div><div class="code-box funder-list">${cands.map((c) => `<div class="form-row"><span class="mono">${esc(c.addr)}</span> <strong>${esc(fmtUnit(c.balRaw, true))}</strong> ${c.addr === holder.mainAddr ? '<span class="badge ok">linked</span>' : `<button type="button" class="btn btn-primary btn-sm" data-link-addr="${esc(c.addr)}" data-link-tx="${esc(c.txHash)}">link onchain</button>`}</div>`).join('')}</div>`;
+                box.innerHTML = `<div class="field-label">recent senders (pick your wallet to link)</div><div class="form-grid">${cands.map((c) => `<div class="linked-card"><div class="linked-addr-row"><span class="mono">${esc(c.addr)}</span><strong>${esc(fmtUnit(c.balRaw, true))}</strong></div><div class="form-row">${c.addr === holder.mainAddr ? '<span class="badge ok">linked</span>' : `<button type="button" class="btn btn-primary" data-link-addr="${esc(c.addr)}" data-link-tx="${esc(c.txHash)}">link wallet</button>`}</div></div>`).join('')}</div>`;
                 box.hidden = false;
                 normalizeCase(box);
                 setMsg(`Found ${cands.length} recent sender${cands.length > 1 ? 's' : ''}. Select your own self-custody wallet to save permanently onchain.`, 'status-ok');
@@ -4781,16 +4936,16 @@ weight: <strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.hasFunders ? '
       if (tab === 'signin') {
         pane.innerHTML = `
           <div class="form-grid">
-            <div class="muted">Your encrypted forum wallet lives permanently inside the onchain Circle. Sign in from any browser or device with your username and passphrase.</div>
+            <div class="muted">sign in from any browser with your forum username and passphrase.</div>
             <div>
-              <label class="field-label" for="si-user">Username or Account Address</label>
-              <input id="si-user" class="input" type="text" placeholder="Username or account address" autocomplete="username">
+              <label class="field-label" for="si-user">username or address</label>
+              <input id="si-user" class="input" type="text" placeholder="username or address" autocomplete="username">
             </div>
             <div>
-              <label class="field-label" for="si-pass">Passphrase</label>
+              <label class="field-label" for="si-pass">passphrase</label>
               <input id="si-pass" class="input" type="password" placeholder="your forum passphrase" autocomplete="current-password">
             </div>
-            <label><input type="checkbox" id="si-persist"> Stay signed in on this browser (uses localStorage, unchecked stays session only)</label>
+            <label><input type="checkbox" id="si-persist"> stay signed in on this browser</label>
             <div class="form-row">
               <button type="button" id="si-go" class="btn btn-primary">Sign In</button>
             </div>
@@ -4864,32 +5019,32 @@ weight: <strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.hasFunders ? '
         if (!pending) {
           pane.innerHTML = `
             <div class="form-grid">
-              <div class="muted"><strong>How registration works:</strong></div>
+              <div class="muted"><strong>how registration works:</strong></div>
               <ul class="help-list">
-                <li><strong>Step 1:</strong> Pick a username and strong unique passphrase (click Generate for 24 random chars). Your browser encrypts a dedicated forum wallet locally and stores the ciphertext publicly onchain.</li>
-                <li><strong>Step 2:</strong> Send <strong>1 ${esc(unit)}</strong> from your self-custody wallet (never an exchange) to the generated address. That wallet is saved permanently onchain for your forum <strong>Weight</strong> without exposing your main key.</li>
-                <li><strong>Step 3:</strong> Keep only small spending amounts in your forum wallet for fees and tips, storing larger balances in your self-custody wallet. Your 1 ${esc(unit)} stays yours and can be withdrawn anytime.</li>
+                <li><strong>1.</strong> pick a username and strong passphrase to create an encrypted forum wallet.</li>
+                <li><strong>2.</strong> send <strong>1 ${esc(unit)}</strong> from your own wallet (never an exchange) to activate your account and link your forum weight.</li>
+                <li><strong>3.</strong> your 1 ${esc(unit)} stays yours for fees and tips and can be withdrawn anytime.</li>
               </ul>
               <div>
-                <label class="field-label" for="rg-handle">Username (3-32 chars: letters, numbers, _ or -)</label>
-                <input id="rg-handle" class="input" type="text" maxlength="32" placeholder="Choose a username" autocomplete="username">
+                <label class="field-label" for="rg-handle">username (3-32 chars: letters, numbers, _ or -)</label>
+                <input id="rg-handle" class="input" type="text" maxlength="32" placeholder="choose a username" autocomplete="username">
               </div>
               <div>
-                <label class="field-label" for="rg-p1">Forum Passphrase (strong &amp; unique, save in a password manager)</label>
+                <label class="field-label" for="rg-p1">passphrase (save in a password manager)</label>
                 <div class="form-row">
-                  <input id="rg-p1" class="input flex-1" type="password" placeholder="strong passphrase or generate" autocomplete="new-password">
-                  <button type="button" id="rg-gen" class="btn">Generate</button>
+                  <input id="rg-p1" class="input flex-1" type="password" placeholder="strong passphrase" autocomplete="new-password">
+                  <button type="button" id="rg-gen" class="btn">generate</button>
                 </div>
                 <div id="rg-meter" class="pw-meter"></div>
               </div>
               <div>
-                <label class="field-label" for="rg-p2">Confirm Passphrase</label>
+                <label class="field-label" for="rg-p2">confirm passphrase</label>
                 <input id="rg-p2" class="input" type="password" placeholder="repeat passphrase" autocomplete="new-password">
               </div>
               <div id="rg-gen-show" class="code-box" hidden></div>
-              <label><input type="checkbox" id="rg-persist"> Stay signed in on this browser (unchecked = session only)</label>
+              <label><input type="checkbox" id="rg-persist"> stay signed in on this browser</label>
               <div class="form-row">
-                <button type="button" id="rg-next" class="btn btn-primary">Continue to Fund Account</button>
+                <button type="button" id="rg-next" class="btn btn-primary">continue</button>
               </div>
             </div>`;
 
@@ -4946,25 +5101,19 @@ weight: <strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.hasFunders ? '
           pane.innerHTML = `
             <div class="form-grid">
               ${!pending.persisted ? `<div class="banner err">Browser localStorage is blocked or unavailable. Download your Key Backup JSON first before sending any ${esc(unit)} so you cannot lose your funds if this tab closes.</div>` : ''}
-              <div class="muted">${pending.persisted ? `Send <strong>1 ${esc(unit)}</strong> from the self-custody wallet you want linked to your forum <strong>Weight</strong> (never an exchange). Your 1 ${esc(unit)} stays yours for fees and tips, and can be withdrawn anytime. Your pending key is saved in this browser until registration confirms onchain.` : `Click <strong>Export Key Backup</strong> below to unlock the funding address safely.`}</div>
+              <div class="muted">${pending.persisted ? `send <strong>1 ${esc(unit)}</strong> from your own wallet (never an exchange). registration completes automatically once confirmed (10-20s).` : `click <strong>export key backup</strong> below to reveal your funding address.`}</div>
               ${canRevealFunding ? `
               <div>
-                <div class="field-label">1. Send to Your New Forum Address</div>
+                <div class="field-label">1. send 1 ${esc(unit)} to your new forum address</div>
                 <div class="copy-row">
                   <span class="copy-val">${esc(pending.address)}</span>
-                  <button type="button" id="rg-cp-addr" class="btn btn-sm">Copy</button>
+                  <button type="button" id="rg-cp-addr" class="btn btn-sm">copy</button>
                 </div>
               </div>
-              <div>
-                <div class="field-label">2. Amount &amp; Username (@${esc(pending.handle)})</div>
-                <div class="copy-row">
-                  <span class="copy-val">1 ${esc(unit)} (minimum, from a self-custody wallet)</span>
-                </div>
-              </div>
-              <div class="muted">Once confirmed onchain (usually 10-20s), registration completes automatically and records your funding wallet permanently onchain for your Weight. You can change or unlink it anytime from your Account menu.</div>` : ''}
+              <div class="muted">your sending wallet will be linked for forum weight (changeable anytime in account settings), and your 1 ${esc(unit)} stays spendable for fees and tips.</div>` : ''}
               <div class="form-row">
-                <input id="rg-new-handle" class="input flex-1" type="text" maxlength="32" value="${esc(pending.handle)}" placeholder="Change username (keeps same funded key)">
-                <button type="button" id="rg-chg-handle" class="btn">Change Username</button>
+                <input id="rg-new-handle" class="input flex-1" type="text" maxlength="32" value="${esc(pending.handle)}" placeholder="change username">
+                <button type="button" id="rg-chg-handle" class="btn">change username</button>
               </div>
               <div id="rg-status" class="status-wait">${canRevealFunding ? `Waiting for 1 ${esc(unit)} transfer to confirm onchain...` : 'Download your Key Backup first to reveal your funding address.'}</div>
               <div class="form-row">
