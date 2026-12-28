@@ -11,6 +11,10 @@
   "unit_decimals": 6,
   "rpc_url": "https://octra.network/rpc",
   "rpc_urls": [
+    "/rpc",
+    "https://octra.network/rpc"
+  ],
+  "upstream_rpc_urls": [
     "https://octra.network/rpc"
   ],
   "root_circle": "oct9HApNZswpcf148oitmkkXFDkANw7bdPba7wvsh2s58cK",
@@ -29,19 +33,19 @@
     },
     {
       "q": "how do i register an account, and why does it ask for 1 OCT?",
-      "a": "1) click sign in / register and open register new account. 2) pick a username (3-32 characters) and a strong passphrase (12+ characters, save it in a password manager). your browser generates a dedicated forum wallet and encrypts it locally before storing it onchain. 3) send at least 1 OCT from a self-custody wallet you control (never an exchange) to the generated forum address. once confirmed onchain, registration finishes automatically. the 1 OCT is not a fee paid to anyone: it stays 100% yours inside your forum wallet for tiny network fees and tips, and can be withdrawn back anytime."
+      "a": "1) click sign in / register and open register new account. 2) pick a username (3-32 characters) and a strong unique passphrase (click generate for a 24-character random passphrase and save it in a password manager). your browser generates a dedicated forum wallet and encrypts it locally before storing it onchain. 3) send at least 1 OCT from a self-custody wallet you control (never an exchange) to the generated forum address. once confirmed onchain, registration finishes automatically. the 1 OCT is not a fee paid to anyone: it stays 100% yours inside your forum wallet for tiny network fees and tips, and can be withdrawn back anytime."
     },
     {
-      "q": "how does weight work, and how do i link wallets?",
-      "a": "weight signals public OCT holdings across the forum without ever connecting or sharing your main wallet's private key. your weight equals your forum wallet balance plus the live public OCT balance of every linked self-custody wallet. the wallet you send your initial 1 OCT registration transfer from is linked automatically and stored onchain. to link extra wallets (or top up), open your top-right account menu, copy your forum address, send at least 0.1 OCT from each self-custody wallet you want linked, and click refresh balance & linked wallets once confirmed. additional linked wallets are detected from recent incoming transfers. never send from or withdraw to an exchange hot wallet."
+      "q": "how does weight work, and how do i link a wallet?",
+      "a": "weight signals public OCT holdings across the forum without ever connecting or sharing your main wallet's private key. your weight equals your forum wallet balance plus the live public OCT balance of your primary linked self-custody wallet. the wallet you send your initial 1 OCT registration transfer from is recorded permanently onchain so it never drops off as you post, and random transfers from other users cannot inject balances onto your profile. you can update or unlink your primary wallet anytime from your top-right account menu. never send from or withdraw to an exchange hot wallet."
     },
     {
       "q": "what is the difference between balance in the top right and weight in the forum?",
       "a": "the top-right account button shows only your spendable forum wallet balance (used for posting fees and tips). everywhere inside the forum (topic lists, posts, users directory, and author profiles), your combined weight is shown instead."
     },
     {
-      "q": "can i sign in from another device, and what if my passphrase is ever leaked?",
-      "a": "yes. your account key is encrypted locally in your browser (V2: PBKDF2-SHA256 600k iterations + AES-256-GCM) and stored onchain inside the forum circle, so you can sign in from any browser with your username and passphrase. because historical onchain transactions are immutable, changing your passphrase does not delete older vault ciphertexts from chain history. if a passphrase is ever exposed, withdraw funds to a brand-new account."
+      "q": "can i sign in from another device, and how should i keep my forum wallet safe?",
+      "a": "yes. your account key is encrypted locally in your browser (V2: PBKDF2-SHA256 600k iterations + AES-256-GCM) and stored publicly onchain inside the forum circle, so you can sign in from any browser with your username and passphrase. because encrypted vaults are public forever onchain, always use a strong unique passphrase and keep only small spending amounts in your forum wallet for fees and tips, storing larger OCT balances in your linked self-custody wallet. changing your passphrase does not delete older vault ciphertexts from chain history. if a passphrase is ever exposed, withdraw funds to a brand-new account."
     },
     {
       "q": "how do upvotes, reputation, and tips work?",

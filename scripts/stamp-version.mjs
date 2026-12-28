@@ -74,9 +74,10 @@ let cfg = {};
 let connectOrigins = [];
 if (fs.existsSync(cfgPath)) {
   cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
-  const urls = [...(cfg.rpc_urls || []), cfg.rpc_url].filter(Boolean);
+  const urls = [...(cfg.rpc_urls || []), ...(cfg.upstream_rpc_urls || []), cfg.rpc_url].filter(Boolean);
   const set = new Set();
   for (const u of urls) {
+    if (!/^https?:\/\//i.test(String(u))) continue;
     try { set.add(new URL(u).origin); } catch (_) {}
   }
   connectOrigins = [...set];

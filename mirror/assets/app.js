@@ -21,7 +21,7 @@
   const FLAG_ST = ['open', 'resolved', 'dismissed'];
   const LOWER_TOKEN_RE = /((?:https?:\/\/|oct:\/\/)[^\s<>"')]+|\boct[1-9A-HJ-NP-Za-km-z]{30,52}\b|\boct[1-9A-HJ-NP-Za-km-z]{5,12}\.\.\.[1-9A-HJ-NP-Za-km-z]{4,8}\b|@[A-Za-z0-9_-]{3,32}\b|\b(?:0x)?[0-9a-fA-F]{16,}\b|[A-Za-z\u0400-\u04FF0-9]+)/g;
   const ACRONYM_RE = /^(?:[A-Z\u0410-\u042F\u0401]{2,}|(?=[A-Z\u0410-\u042F\u04010-9]*[A-Z\u0410-\u042F\u0401])(?=[A-Z\u0410-\u042F\u04010-9]*[0-9])[A-Z\u0410-\u042F\u04010-9]{2,})$/;
-  const FORCE_LOWER = new Set(['OCTRA', 'PIN', 'LOCKED', 'HIDDEN', 'BANNED', 'UNENCRYPTED', 'ACTIVE', 'ARCHIVED', 'IMG', 'OP']);
+  const FORCE_LOWER = new Set(['OCTRA', 'PIN', 'PINNED', 'LOCKED', 'HIDDEN', 'BANNED', 'UNENCRYPTED', 'ACTIVE', 'ARCHIVED', 'IMG', 'OP']);
   const SKIP_CASE_SEL = 'code, pre, textarea, script, style, svg, .code-box, .mono, .addr, .copy-val, .funder-list, .uname, .author-link';
 
   function lowerText(s) {
@@ -79,11 +79,14 @@
     chainTruncated: false,
     assetCache: new Map(),
     viewCache: new Map(),
+    mediaCache: new Map(),
+    circleFp: new Map(),
     balCache: new Map(),
     acctCache: new Map(),
     txProofCache: new Map(),
     txDetailCache: new Map(),
     lastReplyCache: new Map(),
+    usingSnapshot: false,
     e2eKey: null,
     e2eCircle: '',
     e2eWarn: '',
@@ -983,7 +986,109 @@
 
   let rpcInFlight = 0;
   const rpcWaiters = [];
-  const MAX_RPC_CONC = 3;
+  const MAX_RPC_CONC = 4;
+  const viewQueues = new Map();
+  const viewInflight = new Map();
+  const TX_STORE_KEY = 'octra_forum_tx_v1';
+  const MEDIA_STORE_KEY = 'octra_forum_media_v1';
+  const snapStoreKey = () => `octra_forum_snap_v1:${st.rootCircle}`;
+  let snapSaveTimer = null;
+
+  function loadPersistentCaches() {
+    try {
+      const txObj = JSON.parse(localStorage.getItem(TX_STORE_KEY) || 'null');
+      if (txObj && typeof txObj === 'object') {
+        for (const [h, v] of Object.entries(txObj)) {
+          if (v && v.status === 'confirmed') st.txDetailCache.set(h, v);
+        }
+      }
+    } catch (_) {}
+    try {
+      const medObj = JSON.parse(localStorage.getItem(MEDIA_STORE_KEY) || 'null');
+      if (medObj && typeof medObj === 'object') {
+        for (const [k, v] of Object.entries(medObj)) {
+          if (typeof v === 'string' && v.includes('\n')) st.mediaCache.set(k, v);
+        }
+      }
+    } catch (_) {}
+    try {
+      const snap = JSON.parse(localStorage.getItem(snapStoreKey()) || 'null');
+      if (snap && Array.isArray(snap.shards) && snap.shards.length && snap.views && typeof snap.views === 'object') {
+        const now = Date.now();
+        for (const [k, entry] of Object.entries(snap.views)) {
+          if (entry && 'val' in entry) st.viewCache.set(k, { ts: num(entry.ts, now), fp: str(entry.fp), val: entry.val });
+        }
+      }
+    } catch (_) {}
+  }
+
+  function saveTxCache() {
+    try {
+      const entries = Array.from(st.txDetailCache.entries()).slice(-200);
+      localStorage.setItem(TX_STORE_KEY, JSON.stringify(Object.fromEntries(entries)));
+    } catch (_) {}
+  }
+
+  function saveMediaCache() {
+    try {
+      const entries = Array.from(st.mediaCache.entries());
+      const out = {};
+      let total = 0;
+      for (let i = entries.length - 1; i >= 0; i--) {
+        const [k, v] = entries[i];
+        if (total + v.length > 1200000) continue;
+        out[k] = v;
+        total += v.length;
+      }
+      localStorage.setItem(MEDIA_STORE_KEY, JSON.stringify(out));
+    } catch (_) {}
+  }
+
+  function scheduleSnapSave() {
+    if (snapSaveTimer) return;
+    snapSaveTimer = setTimeout(() => {
+      snapSaveTimer = null;
+      try {
+        if (!st.rootCircle || !st.shards.length) return;
+        if (st.shards.some((s) => num(s.meta?.privacy_mode) !== 0)) return;
+        const views = {};
+        let bytes = 0;
+        const entries = Array.from(st.viewCache.entries()).reverse();
+        for (const [k, entry] of entries) {
+          if (k.startsWith('raw:') || !entry) continue;
+          const serialized = JSON.stringify(entry);
+          if (serialized.length > 64000 || bytes + serialized.length > 220000) continue;
+          views[k] = { ts: entry.ts, fp: entry.fp || '', val: entry.val };
+          bytes += serialized.length;
+        }
+        localStorage.setItem(snapStoreKey(), JSON.stringify({ ts: Date.now(), shards: st.shards, views }));
+      } catch (_) {}
+    }, 600);
+  }
+
+  function evictCircleViews(circle = '') {
+    if (!circle) {
+      st.viewCache.clear();
+      return;
+    }
+    const pref = `${circle}:`;
+    const rPref = `raw:${circle}:`;
+    for (const k of Array.from(st.viewCache.keys())) {
+      if (k.startsWith(pref) || k.startsWith(rPref)) st.viewCache.delete(k);
+    }
+  }
+
+  function runCircleViewQueued(circle, fn) {
+    const prev = viewQueues.get(circle) || Promise.resolve();
+    const run = prev.catch(() => {}).then(fn);
+    const tail = run.catch(() => {});
+    viewQueues.set(circle, tail);
+    tail.finally(() => {
+      if (viewQueues.get(circle) === tail) viewQueues.delete(circle);
+    });
+    return run;
+  }
+
   async function acquireRpcSlot() {
     if (rpcInFlight < MAX_RPC_CONC) { rpcInFlight++; return; }
     await new Promise((r) => rpcWaiters.push(r));
@@ -995,9 +1100,11 @@
     if (next) next();
   }
 
-  async function rpcCall(method, params = []) {
+  async function rpcCall(method, params = [], opts = null) {
     const urls = st.cfg.rpc_urls?.length ? st.cfg.rpc_urls : [st.cfg.rpc_url];
-    const maxAttempts = method === 'octra_submit' ? 1 : Math.max(urls.length, 6);
+    const maxAttempts = method === 'octra_submit' ? 1 : Math.max(urls.length * 2, 8);
+    const headers = { 'Content-Type': 'application/json' };
+    if (opts?.fresh) headers['X-Fresh'] = '1';
     let lastErr;
     await acquireRpcSlot();
     try {
@@ -1011,15 +1118,19 @@
           try {
             res = await fetch(urls[idx], {
               method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
+              headers,
               body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
               signal: ctrl.signal
             });
+            if ((res.status === 404 || res.status === 405) && urls.length > 1 && i + 1 < maxAttempts) {
+              lastErr = new Error(`rpc http ${res.status}`);
+              continue;
+            }
             if (res.status === 429 || res.status >= 500) {
               lastErr = new Error(`rpc http ${res.status}`);
               if (i + 1 < maxAttempts) {
                 const ra = Number(res.headers.get('retry-after') || 0);
-                const delay = ra > 0 ? Math.min(ra * 1000, 8000) : Math.min(4000, (350 * (2 ** i)) + Math.floor(Math.random() * 200));
+                const delay = ra > 0 ? Math.min(ra * 1000, 6000) : Math.min(3500, (250 * (2 ** Math.min(i, 4))) + Math.floor(Math.random() * 200));
                 await wait(delay);
                 continue;
               }
@@ -1038,7 +1149,7 @@
             const code = data.error.code;
             if ((code === -32012 || code === -32005) && i + 1 < maxAttempts) {
               lastErr = new Error(formatRpcError(data.error, 'rpc busy'));
-              await wait(250 * (2 ** i) + Math.floor(Math.random() * 120));
+              await wait(Math.min(3000, 220 * (2 ** Math.min(i, 4))) + Math.floor(Math.random() * 140));
               continue;
             }
             const perm = new Error(formatRpcError(data.error, 'rpc error'));
@@ -1052,7 +1163,7 @@
           if (err?.permanent) throw err;
           lastErr = err?.name === 'AbortError' ? new Error('rpc request timed out') : err;
           if (i + 1 < maxAttempts) {
-            await wait(300 * (2 ** i) + Math.floor(Math.random() * 150));
+            await wait(Math.min(3000, 250 * (2 ** Math.min(i, 4))) + Math.floor(Math.random() * 150));
           }
         }
       }
@@ -1063,28 +1174,78 @@
   }
 
   async function viewRaw(circle, method, params = [], fresh = false) {
+    if (method === 'get_media') {
+      const mKey = `${circle}:m:${params[0]}`;
+      if (!fresh && st.mediaCache.has(mKey)) return st.mediaCache.get(mKey);
+      const inflightKey = `raw:${mKey}`;
+      if (!fresh && viewInflight.has(inflightKey)) return viewInflight.get(inflightKey);
+      const p = runCircleViewQueued(circle, async () => {
+        const r = await rpcCall('circle_view', [circle, method, params], { fresh });
+        const raw = r && typeof r === 'object' && 'result' in r ? r.result : r;
+        if (typeof raw === 'string' && raw.includes('\n')) {
+          st.mediaCache.set(mKey, raw);
+          saveMediaCache();
+        }
+        return raw;
+      }).finally(() => viewInflight.delete(inflightKey));
+      viewInflight.set(inflightKey, p);
+      return p;
+    }
     const key = `raw:${circle}:${method}:${JSON.stringify(params)}`;
     const now = Date.now();
     const hit = st.viewCache.get(key);
-    const ttl = num(st.cfg?.cache_ttl_ms, 15000);
-    if (!fresh && hit && now - hit.ts < ttl) return hit.val;
-    const r = await rpcCall('circle_view', [circle, method, params]);
-    const raw = r && typeof r === 'object' && 'result' in r ? r.result : r;
-    st.viewCache.set(key, { ts: now, val: raw });
-    return raw;
+    const curFp = st.circleFp.get(circle) || '';
+    const ttl = num(st.cfg?.cache_ttl_ms, 30000);
+    if (!fresh && hit && ((curFp && hit.fp === curFp) || now - hit.ts < ttl)) return hit.val;
+    if (!fresh && viewInflight.has(key)) return viewInflight.get(key);
+    const p = runCircleViewQueued(circle, async () => {
+      try {
+        const r = await rpcCall('circle_view', [circle, method, params], { fresh });
+        const raw = r && typeof r === 'object' && 'result' in r ? r.result : r;
+        st.viewCache.set(key, { ts: Date.now(), fp: st.circleFp.get(circle) || curFp, val: raw });
+        return raw;
+      } catch (err) {
+        if (!fresh && hit) return hit.val;
+        throw err;
+      }
+    }).finally(() => viewInflight.delete(key));
+    viewInflight.set(key, p);
+    return p;
   }
 
   async function view(circle, method, params = [], fresh = false) {
     const key = `${circle}:${method}:${JSON.stringify(params)}`;
     const now = Date.now();
     const hit = st.viewCache.get(key);
-    const ttl = num(st.cfg?.cache_ttl_ms, 15000);
-    if (!fresh && hit && now - hit.ts < ttl) return hit.val;
-    const r = await rpcCall('circle_view', [circle, method, params]);
-    const raw = r && typeof r === 'object' && 'result' in r ? r.result : r;
-    const val = typeof raw === 'string' ? JSON.parse(raw) : raw;
-    st.viewCache.set(key, { ts: now, val });
-    return val;
+    const curFp = st.circleFp.get(circle) || '';
+    const ttl = num(st.cfg?.cache_ttl_ms, 30000);
+    const immutableByFp = method !== 'get_meta' && Boolean(curFp && hit && hit.fp === curFp);
+    if (!fresh && hit && (immutableByFp || now - hit.ts < ttl)) return hit.val;
+    if (!fresh && viewInflight.has(key)) return viewInflight.get(key);
+    const p = runCircleViewQueued(circle, async () => {
+      try {
+        const r = await rpcCall('circle_view', [circle, method, params], { fresh });
+        const raw = r && typeof r === 'object' && 'result' in r ? r.result : r;
+        const val = typeof raw === 'string' ? JSON.parse(raw) : raw;
+        let fp = st.circleFp.get(circle) || curFp;
+        if (method === 'get_meta' && val && typeof val === 'object') {
+          const nextFp = metaFingerprint(normMeta(val));
+          if (fp && nextFp && fp !== nextFp) evictCircleViews(circle);
+          if (nextFp) { st.circleFp.set(circle, nextFp); fp = nextFp; }
+        }
+        st.viewCache.set(key, { ts: Date.now(), fp, val });
+        scheduleSnapSave();
+        return val;
+      } catch (err) {
+        if (!fresh && hit) {
+          setTimeout(() => checkLiveUpdates(), 2500);
+          return hit.val;
+        }
+        throw err;
+      }
+    }).finally(() => viewInflight.delete(key));
+    viewInflight.set(key, p);
+    return p;
   }
 
   async function findAccount(query, fresh = false) {
@@ -1141,6 +1302,7 @@
         amount_raw: full.amount_raw
       };
       st.txDetailCache.set(hash, compact);
+      saveTxCache();
       return compact;
     }
     return full;
@@ -1231,7 +1393,7 @@
     const hit = st.balCache.get(addr);
     if (!fresh && hit && now - hit.ts < 30000) return hit.val;
     try {
-      const r = await rpcCall('octra_balance', [addr]);
+      const r = await rpcCall('octra_balance', [addr], { fresh });
       if (!r || typeof r !== 'object') return null;
       const rawStr = typeof r.balance_raw === 'string' || typeof r.balance_raw === 'number'
         ? String(r.balance_raw).trim() : '';
@@ -1614,7 +1776,7 @@
       const res = await waitTxConfirmed(txHash, 'circle_call');
       const targetEpoch = num(res?.receipt?.epoch);
       for (let attempt = 0; attempt < 4; attempt++) {
-        st.viewCache.clear();
+        evictCircleViews(cid);
         await walkShards(true);
         const cur = st.shards.find((s) => s.circle === cid) || st.shards[st.shards.length - 1];
         if (cur && ((targetEpoch > 0 && cur.meta.epoch >= targetEpoch) || metaFingerprint(cur.meta) !== prevFp)) break;
@@ -1846,11 +2008,14 @@
     for (let i = 0; i < maxHops && cur && !seen.has(cur); i++) {
       seen.add(cur);
       const meta = normMeta(await view(cur, 'get_meta', [], fresh));
+      st.circleFp.set(cur, metaFingerprint(meta));
       out.push({ index: meta.shard_index || (i + 1), circle: cur, meta });
       cur = CIRCLE_RE.test(meta.next_circle) ? meta.next_circle : '';
     }
     st.chainTruncated = Boolean(cur && !seen.has(cur));
     st.shards = out;
+    st.usingSnapshot = false;
+    scheduleSnapSave();
   }
 
   function applyTheme() {
@@ -2150,7 +2315,7 @@
       const dec = t.hidden ? { text: '[hidden]', ok: true, plaintext: false } : await e2eDecrypt(t.title, circle, t.author, 'title');
       const unencBadge = pmode === 1 && !t.hidden && dec.plaintext ? '<span class="badge err">UNENCRYPTED</span>' : '';
       const badges = [
-        t.pinned ? '<span class="badge ok">PIN</span>' : '',
+        t.pinned ? '<span class="badge ok">pinned</span>' : '',
         t.locked ? '<span class="badge arch">LOCKED</span>' : '',
         t.hidden ? '<span class="badge err">HIDDEN</span>' : '',
         unencBadge,
@@ -2447,7 +2612,7 @@
     html += buildPost({
       tt: 0, tid: th.tid, seq: 0, nested: false,
       headLeft: `OP #${th.tid} | epoch ${th.created}${th.edited ? ` (edited ${th.edited})` : ''}`,
-      headRight: `${th.pinned ? '[PIN] ' : ''}${th.locked ? '[LOCKED]' : ''}`,
+      headRight: `${th.pinned ? '[pinned] ' : ''}${th.locked ? '[LOCKED]' : ''}`,
       author: th.author, name: th.author_name, role: th.author_role,
       score: th.score, tips: th.tips, body: decThBody.text, rawTitle: decThTitle.text, rawBody: decThBody.text,
       decryptOk: decThTitle.ok && decThBody.ok, plaintext: decThTitle.plaintext || decThBody.plaintext,
@@ -4302,19 +4467,26 @@ weight: <strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.hasFunders ? '
     try {
       const freshMeta = normMeta(await view(st.active.circle, 'get_meta', [], true));
       const fp = metaFingerprint(freshMeta);
+      const wasSnap = st.usingSnapshot;
+      if (wasSnap) {
+        st.usingSnapshot = false;
+        flashBanner('tx-banner', '');
+      }
       if (!st.liveFp) {
         st.liveFp = fp;
         return;
       }
-      if (fp === st.liveFp) return;
+      if (fp === st.liveFp && !wasSnap) return;
       if (isUserBusy()) return;
       st.liveFp = fp;
-      st.viewCache.clear();
+      evictCircleViews(st.active.circle);
       if (st.account.signedIn) st.balCache.delete(st.account.address);
       if (freshMeta.next_circle && freshMeta.next_circle !== st.active.meta.next_circle) {
         await walkShards(true);
       } else {
         st.active.meta = freshMeta;
+        st.circleFp.set(st.active.circle, fp);
+        scheduleSnapSave();
       }
       const y = window.scrollY;
       await render();
@@ -4350,8 +4522,25 @@ weight: <strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.hasFunders ? '
       } else {
         st.rootCircle = st.cfg.root_circle;
       }
+      loadPersistentCaches();
       await restoreSession();
-      await walkShards();
+      try {
+        await walkShards();
+      } catch (bootErr) {
+        let restored = false;
+        try {
+          const snap = JSON.parse(localStorage.getItem(snapStoreKey()) || 'null');
+          if (snap && Array.isArray(snap.shards) && snap.shards.length) {
+            st.shards = snap.shards;
+            for (const s of st.shards) st.circleFp.set(s.circle, metaFingerprint(s.meta));
+            st.usingSnapshot = true;
+            restored = true;
+            flashBanner('tx-banner', 'RPC busy, showing cached snapshot while reconnecting in background...');
+            setTimeout(() => checkLiveUpdates(), 2500);
+          }
+        } catch (_) {}
+        if (!restored) throw bootErr;
+      }
       st.active = st.shards[st.shards.length - 1];
       st.liveFp = metaFingerprint(st.active?.meta);
       await refreshAccountContext();

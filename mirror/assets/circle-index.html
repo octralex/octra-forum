@@ -8,6 +8,7 @@
 :root{--bg:#f6f7f9;--card:#fff;--bar:#e2e8f0;--border:#cbd5e1;--text:#1e293b;--muted:#64748b;--accent:#2b4f81}
 @media(prefers-color-scheme:dark){:root{--bg:#16191f;--card:#1e222a;--bar:#272c36;--border:#384152;--text:#e6edf7;--muted:#94a3b8;--accent:#516e9a}}
 *{box-sizing:border-box}
+html{-webkit-text-size-adjust:100%;text-size-adjust:100%}
 [hidden]{display:none!important}
 body{margin:0;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;background:var(--bg);color:var(--text);font-size:13px}
 .wrap{max-width:900px;margin:0 auto;padding:14px}
@@ -220,7 +221,7 @@ img.media{max-width:100%;max-height:360px;border-radius:4px;border:1px solid var
       el.onclick = () => { st.replyStack = []; openThread(t.tid, 0).catch((e) => setStatus(e.message)); };
       const ti = document.createElement('div');
       ti.className = 't-title';
-      ti.textContent = `${t.pinned ? '[pin] ' : ''}${t.locked ? '[locked] ' : ''}${t.hidden ? '[hidden]' : t.title}`;
+      ti.textContent = `${t.pinned ? '[pinned] ' : ''}${t.locked ? '[locked] ' : ''}${t.hidden ? '[hidden]' : t.title}`;
       const me = document.createElement('div');
       me.className = 'meta';
       me.textContent = `#${t.tid} | ${cats[t.cat] || 'General'} | ${t.author_name || shortAddr(t.author)} | score ${t.score} | tips ${fmtOct(t.tips)} | ${t.replies} replies`;

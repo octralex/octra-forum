@@ -30,6 +30,21 @@ function lowerText(s) {
 const memMetaCache = new Map();
 const memCardCache = new Map();
 const memAcctCache = new Map();
+const memRpcCache = new Map();
+const RPC_ALLOWED_METHODS = new Set([
+  'circle_view',
+  'circle_asset',
+  'octra_balance',
+  'octra_account',
+  'octra_transaction',
+  'contract_receipt',
+  'octra_submit',
+  'octra_runtimeVersion',
+  'octra_recommendedFee',
+  'node_status',
+  'epoch_summaries'
+]);
+const RPC_PASS_THROUGH = new Set(['octra_submit', 'contract_receipt', 'octra_account', 'circle_asset']);
 
 function putLru(map, key, val, ttlMs, maxEntries = 64) {
   if (map.size >= maxEntries) {
@@ -99,9 +114,10 @@ function isPreviewClient(request, url) {
 }
 
 function buildSecurityHeaders(cfg, extra = {}) {
-  const urls = [...(Array.isArray(cfg?.rpc_urls) ? cfg.rpc_urls : []), cfg?.rpc_url].filter(Boolean);
+  const urls = [...(Array.isArray(cfg?.rpc_urls) ? cfg.rpc_urls : []), ...(Array.isArray(cfg?.upstream_rpc_urls) ? cfg.upstream_rpc_urls : []), cfg?.rpc_url].filter(Boolean);
   const origins = new Set();
   for (const u of urls) {
+    if (!/^https?:\/\//i.test(String(u))) continue;
     try { origins.add(new URL(u).origin); } catch (_) {}
   }
   const connectSrc = ["'self'", ...origins].join(' ');
@@ -157,46 +173,224 @@ function rewriteMeta(html, meta) {
   return out;
 }
 
-function getRpcUrls(cfg) {
-  const list = Array.isArray(cfg?.rpc_urls) && cfg.rpc_urls.length ? cfg.rpc_urls : (cfg?.rpc_url ? [cfg.rpc_url] : []);
-  return list.filter((u) => typeof u === 'string' && /^https?:\/\//i.test(u));
+function getRpcTargets(cfg, env = null) {
+  const out = [];
+  const seen = new Set();
+  const add = (u, token = '') => {
+    const s = typeof u === 'string' ? u.trim() : '';
+    if (!/^https?:\/\//i.test(s) || seen.has(s)) return;
+    seen.add(s);
+    out.push({ url: s, token: String(token || '') });
+  };
+  if (env && typeof env.FORUM_RPC_UPSTREAM === 'string' && env.FORUM_RPC_UPSTREAM.trim()) {
+    add(env.FORUM_RPC_UPSTREAM, env.FORUM_RPC_TOKEN || '');
+  }
+  const ups = Array.isArray(cfg?.upstream_rpc_urls) ? cfg.upstream_rpc_urls : [];
+  for (const u of ups) add(u, '');
+  const list = Array.isArray(cfg?.rpc_urls) ? cfg.rpc_urls : [];
+  for (const u of list) add(u, '');
+  if (cfg?.rpc_url) add(cfg.rpc_url, '');
+  return out;
 }
 
-async function rpcViewRaw(rpcUrls, circle, method, params = [], timeoutMs = 3000) {
-  if (!rpcUrls.length || !CIRCLE_RE.test(circle)) return null;
-  const maxAttempts = 6;
+async function rpcPostUpstream(targets, payload, opts = {}) {
+  const isSubmit = opts.isSubmit === true;
+  const timeoutMs = opts.timeoutMs || (isSubmit ? 12000 : 4000);
+  const maxAttempts = isSubmit ? Math.max(1, targets.length) : Math.max(targets.length * 2, 6);
+  let lastErr = null;
   for (let i = 0; i < maxAttempts; i++) {
-    const endpoint = rpcUrls[i % rpcUrls.length];
+    const target = targets[i % targets.length];
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    const headers = { 'Content-Type': 'application/json' };
+    if (target.token) headers['X-RPC-Token'] = target.token;
     try {
-      const res = await fetch(endpoint, {
+      const res = await fetch(target.url, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'circle_view', params: [circle, method, params] }),
+        headers,
+        body: payload,
         signal: ctrl.signal
       });
+      if (isSubmit) {
+        if (res.status === 502 || res.status === 503 || res.status === 504) {
+          lastErr = { code: -32000, message: `upstream http ${res.status}` };
+          continue;
+        }
+        const data = await res.json().catch(() => null);
+        if (data && typeof data === 'object') return { ok: true, data };
+        return { ok: false, error: { code: -32000, message: `upstream http ${res.status}` } };
+      }
       if (!res.ok) {
-        if (i + 1 < maxAttempts) await new Promise((r) => setTimeout(r, 220 * (i + 1) + Math.floor(Math.random() * 120)));
+        lastErr = { code: -32000, message: `upstream http ${res.status}` };
+        if (i + 1 < maxAttempts) await new Promise((r) => setTimeout(r, 180 * (i + 1) + Math.floor(Math.random() * 100)));
         continue;
       }
       const data = await res.json();
       if (data?.error) {
         if ((data.error.code === -32005 || data.error.code === -32012) && i + 1 < maxAttempts) {
-          await new Promise((r) => setTimeout(r, 240 * (i + 1) + Math.floor(Math.random() * 140)));
+          lastErr = data.error;
+          await new Promise((r) => setTimeout(r, 200 * (i + 1) + Math.floor(Math.random() * 120)));
           continue;
         }
-        return null;
+        return { ok: true, data };
       }
-      const r = data?.result;
-      return r && typeof r === 'object' && 'result' in r ? r.result : r;
-    } catch (_) {
-      if (i + 1 < maxAttempts) await new Promise((r) => setTimeout(r, 220 * (i + 1) + Math.floor(Math.random() * 120)));
+      return { ok: true, data };
+    } catch (err) {
+      lastErr = { code: -32000, message: err?.name === 'AbortError' ? 'rpc timeout' : 'rpc unavailable' };
+      if (isSubmit && err?.name === 'AbortError') break;
+      if (i + 1 < maxAttempts) await new Promise((r) => setTimeout(r, 180 * (i + 1) + Math.floor(Math.random() * 100)));
     } finally {
       clearTimeout(timer);
     }
   }
-  return null;
+  return { ok: false, error: lastErr || { code: -32000, message: 'rpc unavailable' } };
+}
+
+async function rpcViewRaw(targets, circle, method, params = [], timeoutMs = 3000) {
+  if (!targets.length || !CIRCLE_RE.test(circle)) return null;
+  const payload = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'circle_view', params: [circle, method, params] });
+  const r = await rpcPostUpstream(targets, payload, { timeoutMs });
+  if (!r.ok || !r.data || r.data.error) return null;
+  const res = r.data.result;
+  return res && typeof res === 'object' && 'result' in res ? res.result : res;
+}
+
+async function sha256Hex(text) {
+  const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+  return Array.from(new Uint8Array(buf), (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+function rpcCacheTtlSec(method, params, result) {
+  if (RPC_PASS_THROUGH.has(method)) return 0;
+  if (method === 'circle_view') {
+    const sub = Array.isArray(params) ? String(params[1] || '') : '';
+    if (sub === 'get_media') return 3600;
+    if (sub === 'get_meta') return 4;
+    return 8;
+  }
+  if (method === 'octra_transaction') {
+    return result && result.status === 'confirmed' ? 3600 : 0;
+  }
+  if (method === 'octra_runtimeVersion') return 300;
+  if (method === 'octra_recommendedFee') return 30;
+  if (method === 'node_status' || method === 'epoch_summaries') return 6;
+  if (method === 'octra_balance') return 4;
+  return 0;
+}
+
+function rpcJsonResponse(bodyObj, cacheStatus = 'BYPASS', status = 200) {
+  return new Response(JSON.stringify(bodyObj), {
+    status,
+    headers: {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+      'X-RPC-Cache': cacheStatus
+    }
+  });
+}
+
+async function handleRpcProxy(context, url) {
+  const { request, env } = context;
+  if (request.method !== 'POST') {
+    return rpcJsonResponse({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'POST required' } }, 'BYPASS', 405);
+  }
+  const rawBody = await request.text();
+  if (!rawBody || rawBody.length > 131072) {
+    return rpcJsonResponse({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'invalid request size' } }, 'BYPASS', 413);
+  }
+  let reqObj;
+  try { reqObj = JSON.parse(rawBody); } catch (_) {
+    return rpcJsonResponse({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'parse error' } }, 'BYPASS', 400);
+  }
+  const method = typeof reqObj?.method === 'string' ? reqObj.method : '';
+  const params = Array.isArray(reqObj?.params) ? reqObj.params : [];
+  const reqId = reqObj?.id ?? 1;
+  if (!RPC_ALLOWED_METHODS.has(method)) {
+    return rpcJsonResponse({ jsonrpc: '2.0', id: reqId, error: { code: -32601, message: 'method not allowed' } }, 'BYPASS', 403);
+  }
+
+  const cfg = await loadAssetJson(env, url.origin, '/forum.config.json') || {};
+  const targets = getRpcTargets(cfg, env);
+  if (!targets.length) {
+    return rpcJsonResponse({ jsonrpc: '2.0', id: reqId, error: { code: -32000, message: 'no upstream RPC configured' } }, 'BYPASS', 503);
+  }
+
+  const isSubmit = method === 'octra_submit';
+  const fresh = request.headers.get('x-fresh') === '1';
+  const cacheableReq = !RPC_PASS_THROUGH.has(method) && !(fresh && method !== 'octra_transaction' && !(method === 'circle_view' && params[1] === 'get_media'));
+  const cache = typeof caches !== 'undefined' ? caches.default : null;
+  let memKey = '';
+  let edgeKey = null;
+  let staleEntry = null;
+
+  if (!RPC_PASS_THROUGH.has(method)) {
+    const dig = await sha256Hex(JSON.stringify([method, params]));
+    memKey = `rpc:${method}:${dig}`;
+    edgeKey = cache ? new Request(`${url.origin}/__rpc_v1/${method}/${dig}`, { method: 'GET' }) : null;
+    const rawMem = memRpcCache.get(memKey);
+    if (rawMem) {
+      const now = Date.now();
+      if (cacheableReq && now < rawMem.exp) {
+        return rpcJsonResponse({ jsonrpc: '2.0', id: reqId, result: rawMem.result }, 'HIT-MEM');
+      }
+      if (now < rawMem.staleExp) staleEntry = rawMem;
+    }
+    if (cacheableReq && cache && edgeKey) {
+      const edgeHit = await cache.match(edgeKey);
+      if (edgeHit) {
+        try {
+          const parsed = await edgeHit.json();
+          if (parsed && 'result' in parsed) {
+            const ttl = rpcCacheTtlSec(method, params, parsed.result);
+            if (ttl > 0) {
+              const now = Date.now();
+              if (memRpcCache.size >= 256) {
+                const first = memRpcCache.keys().next().value;
+                if (first !== undefined) memRpcCache.delete(first);
+              }
+              memRpcCache.set(memKey, { exp: now + ttl * 1000, staleExp: now + Math.max(ttl, 60) * 1000, result: parsed.result });
+            }
+            return rpcJsonResponse({ jsonrpc: '2.0', id: reqId, result: parsed.result }, 'HIT-EDGE');
+          }
+        } catch (_) {}
+      }
+    }
+  }
+
+  const fwdBody = JSON.stringify({ jsonrpc: '2.0', id: 1, method, params });
+  const up = await rpcPostUpstream(targets, fwdBody, { isSubmit, timeoutMs: isSubmit ? 12000 : 4500 });
+  if (!up.ok) {
+    if (staleEntry) return rpcJsonResponse({ jsonrpc: '2.0', id: reqId, result: staleEntry.result }, 'STALE');
+    return rpcJsonResponse({ jsonrpc: '2.0', id: reqId, error: up.error }, 'ERR', 502);
+  }
+  const data = up.data;
+  if (data.error) {
+    if (staleEntry && (data.error.code === -32005 || data.error.code === -32012)) {
+      return rpcJsonResponse({ jsonrpc: '2.0', id: reqId, result: staleEntry.result }, 'STALE');
+    }
+    return rpcJsonResponse({ jsonrpc: '2.0', id: reqId, error: data.error }, 'MISS-ERR');
+  }
+
+  const ttl = rpcCacheTtlSec(method, params, data.result);
+  if (ttl > 0 && memKey) {
+    const now = Date.now();
+    if (memRpcCache.size >= 256) {
+      const first = memRpcCache.keys().next().value;
+      if (first !== undefined) memRpcCache.delete(first);
+    }
+    memRpcCache.set(memKey, { exp: now + ttl * 1000, staleExp: now + Math.max(ttl, 60) * 1000, result: data.result });
+    if (cache && edgeKey) {
+      const putRes = new Response(JSON.stringify({ result: data.result }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json', 'Cache-Control': `public, max-age=${ttl}` }
+      });
+      const p = cache.put(edgeKey, putRes);
+      if (typeof context.waitUntil === 'function') context.waitUntil(p);
+      else await p.catch(() => {});
+    }
+  }
+  return rpcJsonResponse({ jsonrpc: '2.0', id: reqId, result: data.result }, 'MISS');
 }
 
 async function rpcViewJson(rpcUrls, circle, method, params = [], timeoutMs = 3000) {
@@ -452,7 +646,7 @@ async function handleMediaProxy(context, url, m) {
   }
 
   const cfg = await loadAssetJson(context.env, url.origin, '/forum.config.json');
-  const rpcUrls = getRpcUrls(cfg);
+  const rpcUrls = getRpcTargets(cfg, context.env);
   const shards = await walkShards(rpcUrls, cfg, url.origin, circle);
   const found = shards.find((s) => s.circle === circle);
   if (!found || Number(found.meta?.privacy_mode) === 1) {
@@ -517,7 +711,7 @@ async function handleDynamicCard(context, url, cm) {
   const origin = String(cfg.site_url || url.origin).replace(/\/+$/, '');
   let host = url.host;
   try { host = new URL(origin).host; } catch (_) {}
-  const rpcUrls = getRpcUrls(cfg);
+  const rpcUrls = getRpcTargets(cfg, context.env);
 
   const { active, data } = await resolveShardAndPayload(rpcUrls, cfg, url.origin, shardIdx, kind, arg, false);
   const cardOpts = active ? buildCardOpts(kind, arg, active, data, cfg, host) : null;
@@ -588,7 +782,7 @@ async function resolveRouteMeta(context, url, cfg, ver) {
     return { meta: base, cacheable: true };
   }
 
-  const rpcUrls = getRpcUrls(cfg);
+  const rpcUrls = getRpcTargets(cfg, context.env);
   const tm = p.match(/^\/t\/(\d+)$/);
   const cm = p.match(/^\/c\/(\d+)$/);
   const um = p.match(/^\/u\/(oct[1-9A-HJ-NP-Za-km-z]{40,48})$/);
@@ -702,11 +896,13 @@ async function resolveRouteMeta(context, url, cfg, ver) {
 
 export async function onRequest(context) {
   const { request, env } = context;
+  const url = new URL(request.url);
+  if (url.pathname === '/rpc') return handleRpcProxy(context, url);
+
   if (request.method !== 'GET' && request.method !== 'HEAD') {
     return new Response('Method not allowed', { status: 405, headers: { Allow: 'GET, HEAD' } });
   }
 
-  const url = new URL(request.url);
   const mm = url.pathname.match(MEDIA_ROUTE_RE);
   if (mm) return handleMediaProxy(context, url, mm);
 

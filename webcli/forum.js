@@ -589,7 +589,7 @@ async function loadFeed() {
     row.onclick = () => { state.replyStack = []; openThread(t.tid, 0); };
     const title = document.createElement('div');
     title.className = 'f-title';
-    title.textContent = `${t.pinned ? '[pin] ' : ''}${t.locked ? '[locked] ' : ''}${t.hidden ? '[hidden] ' : ''}${dec.text}`;
+    title.textContent = `${t.pinned ? '[pinned] ' : ''}${t.locked ? '[locked] ' : ''}${t.hidden ? '[hidden] ' : ''}${dec.text}`;
     const meta = document.createElement('div');
     meta.className = 'f-meta';
     meta.textContent = `#${t.tid} | ${cats[t.cat] || 'General'} | ${t.author_name || shortAddr(t.author)} (${shortAddr(t.author)}) | score ${t.score} | tips ${fmtOct(t.tips)} | ${t.replies} replies`;

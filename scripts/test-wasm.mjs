@@ -649,7 +649,8 @@ test('CSP origins in mirror/_headers and mirror/index.html match mirror/forum.co
   const cfg = JSON.parse(fs.readFileSync(path.join(ROOT, 'mirror', 'forum.config.json'), 'utf8'));
   const hdr = fs.readFileSync(path.join(ROOT, 'mirror', '_headers'), 'utf8');
   const html = fs.readFileSync(path.join(ROOT, 'mirror', 'index.html'), 'utf8');
-  for (const u of (cfg.rpc_urls || [cfg.rpc_url])) {
+  for (const u of [...(cfg.rpc_urls || []), ...(cfg.upstream_rpc_urls || []), cfg.rpc_url].filter(Boolean)) {
+    if (!/^https?:\/\//i.test(String(u))) continue;
     const origin = new URL(u).origin;
     assert.ok(hdr.includes(origin), `_headers missing ${origin}`);
     assert.ok(html.includes(origin), `index.html meta CSP missing ${origin}`);
@@ -828,6 +829,115 @@ test('social preview edge function renders dynamic metadata, protects E2E privac
     };
     const privMedia = await onRequest({ request: new Request(`https://octra.forum/og/media/${privCircle}/1.webp`), env: { ASSETS: privAssets } });
     assert.equal(privMedia.status, 404);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('edge /rpc proxy enforces allowlist, caches reads, uses private upstream with token, and fails over cleanly', async () => {
+  const { onRequest } = await import('../functions/[[path]].js');
+  const cfgRaw = fs.readFileSync(path.join(ROOT, 'mirror', 'forum.config.json'), 'utf8');
+  const mockAssets = {
+    async fetch(req) {
+      if (new URL(req.url).pathname === '/forum.config.json') {
+        return new Response(cfgRaw, { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      return new Response('Not found', { status: 404 });
+    }
+  };
+  const calls = [];
+  let failPrimary = false;
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    const body = JSON.parse(init.body);
+    const tok = init.headers?.['X-RPC-Token'] || '';
+    calls.push({ url, method: body.method, tok });
+    if (url === 'https://rpc.example.internal/rpc' && failPrimary) {
+      return new Response('bad gateway', { status: 502 });
+    }
+    if (body.method === 'circle_view') {
+      return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { result: '{"ok":true}' } }), { status: 200 });
+    }
+    if (body.method === 'octra_transaction') {
+      return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { status: 'confirmed', from: ALICE, to: BOB, amount_raw: '1000000' } }), { status: 200 });
+    }
+    if (body.method === 'octra_submit') {
+      return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { tx_hash: 'deadbeef' } }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: {} }), { status: 200 });
+  };
+
+  const env = {
+    ASSETS: mockAssets,
+    FORUM_RPC_UPSTREAM: 'https://rpc.example.internal/rpc',
+    FORUM_RPC_TOKEN: 'secret-token-xyz'
+  };
+
+  try {
+    const blocked = await onRequest({
+      request: new Request('https://octra.forum/rpc', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'admin_shutdown', params: [] })
+      }),
+      env
+    });
+    assert.equal(blocked.status, 403);
+
+    const r1 = await onRequest({
+      request: new Request('https://octra.forum/rpc', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 7, method: 'circle_view', params: [CHILD, 'get_boards', []] })
+      }),
+      env
+    });
+    assert.equal(r1.status, 200);
+    assert.equal(r1.headers.get('X-RPC-Cache'), 'MISS');
+    assert.equal((await r1.json()).id, 7);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].url, 'https://rpc.example.internal/rpc');
+    assert.equal(calls[0].tok, 'secret-token-xyz');
+
+    const r2 = await onRequest({
+      request: new Request('https://octra.forum/rpc', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 8, method: 'circle_view', params: [CHILD, 'get_boards', []] })
+      }),
+      env
+    });
+    assert.equal(r2.status, 200);
+    assert.equal(r2.headers.get('X-RPC-Cache'), 'HIT-MEM');
+    assert.equal((await r2.json()).id, 8);
+    assert.equal(calls.length, 1);
+
+    failPrimary = true;
+    const r3 = await onRequest({
+      request: new Request('https://octra.forum/rpc', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 9, method: 'octra_transaction', params: ['tx123'] })
+      }),
+      env
+    });
+    assert.equal(r3.status, 200);
+    assert.equal((await r3.json()).result.status, 'confirmed');
+    const fallbackCall = calls.find((c) => c.url === 'https://octra.network/rpc');
+    assert.ok(fallbackCall, 'should fail over to public upstream when primary fails');
+    assert.equal(fallbackCall.tok, '', 'must never send private token to public fallback upstream');
+
+    const sub = await onRequest({
+      request: new Request('https://octra.forum/rpc', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 10, method: 'octra_submit', params: [{}] })
+      }),
+      env
+    });
+    assert.equal(sub.status, 200);
+    assert.equal(sub.headers.get('X-RPC-Cache'), 'MISS');
+    assert.equal((await sub.json()).result.tx_hash, 'deadbeef');
   } finally {
     globalThis.fetch = origFetch;
   }
