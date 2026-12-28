@@ -15,6 +15,34 @@ const MIME_TO_EXT = {
 const LOWER_TOKEN_RE = /((?:https?:\/\/|oct:\/\/)[^\s<>"')]+|\boct[1-9A-HJ-NP-Za-km-z]{30,52}\b|\boct[1-9A-HJ-NP-Za-km-z]{5,12}\.\.\.[1-9A-HJ-NP-Za-km-z]{4,8}\b|@[A-Za-z0-9_-]{3,32}\b|\b(?:0x)?[0-9a-fA-F]{16,}\b|[A-Za-z\u0400-\u04FF0-9]+)/g;
 const ACRONYM_RE = /^(?:[A-Z\u0410-\u042F\u0401]{2,}|(?=[A-Z\u0410-\u042F\u04010-9]*[A-Z\u0410-\u042F\u0401])(?=[A-Z\u0410-\u042F\u04010-9]*[0-9])[A-Z\u0410-\u042F\u04010-9]{2,})$/;
 const FORCE_LOWER = new Set(['OCTRA', 'PIN', 'LOCKED', 'HIDDEN', 'BANNED', 'UNENCRYPTED', 'ACTIVE', 'ARCHIVED', 'IMG', 'OP']);
+const CONFUSABLE_MAP = {
+  'а':'a','в':'b','е':'e','ё':'e','і':'i','ј':'j','к':'k','м':'m','н':'h','о':'o','р':'p','с':'c','т':'t','у':'y','х':'x','ѕ':'s',
+  'А':'a','В':'b','Е':'e','Ё':'e','І':'i','Ј':'j','К':'k','М':'m','Н':'h','О':'o','Р':'p','С':'c','Т':'t','У':'y','Х':'x','Ѕ':'s',
+  'α':'a','β':'b','ε':'e','ι':'i','κ':'k','ν':'v','ο':'o','ρ':'p','τ':'t','υ':'u','χ':'x',
+  'Α':'a','Β':'b','Ε':'e','Ι':'i','Κ':'k','Ν':'v','Ο':'o','Ρ':'p','Τ':'t','Υ':'u','Χ':'x'
+};
+const CONFUSABLE_RE = new RegExp(`[${Object.keys(CONFUSABLE_MAP).join('')}]`, 'g');
+const INVIS_RE = /[\u00ad\u034f\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/g;
+
+function foldConfusables(s) {
+  return String(s || '')
+    .replace(INVIS_RE, '')
+    .replace(CONFUSABLE_RE, (ch) => CONFUSABLE_MAP[ch] || ch);
+}
+
+function handleCandidates(rawName) {
+  const name = String(rawName || '').trim();
+  const out = new Set();
+  if (!name) return out;
+  const folded = foldConfusables(name);
+  const cleanFold = folded.replace(/[^a-zA-Z0-9_-]+/g, '');
+  const leet = cleanFold.toLowerCase().replace(/0/g, 'o').replace(/1/g, 'l').replace(/3/g, 'e').replace(/4/g, 'a').replace(/5/g, 's').replace(/7/g, 't');
+  const leetI = cleanFold.toLowerCase().replace(/0/g, 'o').replace(/1/g, 'i').replace(/3/g, 'e').replace(/4/g, 'a').replace(/5/g, 's').replace(/7/g, 't');
+  for (const c of [name, folded, cleanFold, leet, leetI]) {
+    if (c && /^[a-zA-Z0-9_-]{3,32}$/.test(c)) out.add(c.toLowerCase());
+  }
+  return out;
+}
 
 function lowerText(s) {
   return String(s ?? '').replace(LOWER_TOKEN_RE, (tok) => {
@@ -362,12 +390,12 @@ async function handleRpcProxy(context, url) {
   const fwdBody = JSON.stringify({ jsonrpc: '2.0', id: 1, method, params });
   const up = await rpcPostUpstream(targets, fwdBody, { isSubmit, timeoutMs: isSubmit ? 12000 : 4500 });
   if (!up.ok) {
-    if (staleEntry) return rpcJsonResponse({ jsonrpc: '2.0', id: reqId, result: staleEntry.result }, 'STALE');
+    if (!fresh && staleEntry) return rpcJsonResponse({ jsonrpc: '2.0', id: reqId, result: staleEntry.result }, 'STALE');
     return rpcJsonResponse({ jsonrpc: '2.0', id: reqId, error: up.error }, 'ERR', 502);
   }
   const data = up.data;
   if (data.error) {
-    if (staleEntry && (data.error.code === -32005 || data.error.code === -32012)) {
+    if (!fresh && staleEntry && (data.error.code === -32005 || data.error.code === -32012)) {
       return rpcJsonResponse({ jsonrpc: '2.0', id: reqId, result: staleEntry.result }, 'STALE');
     }
     return rpcJsonResponse({ jsonrpc: '2.0', id: reqId, error: data.error }, 'MISS-ERR');
@@ -468,15 +496,17 @@ async function resolveCanonicalAuthor(rpcUrls, circle, addr, rawName) {
     return `@${cleanText(acc.handle.trim(), 32)}`;
   }
   const clean = cleanText(rawName, 32);
-  if (clean && /^[a-zA-Z0-9_-]{3,32}$/.test(clean)) {
-    const hKey = `handle:${circle}:${clean.toLowerCase()}`;
-    let hAcc = getLru(memAcctCache, hKey);
-    if (hAcc === null) {
-      hAcc = await rpcViewJson(rpcUrls, circle, 'get_account', [clean], 2000);
-      if (hAcc && typeof hAcc === 'object') putLru(memAcctCache, hKey, hAcc, 60000, 128);
-    }
-    if (hAcc && hAcc.exists && hAcc.poster && hAcc.poster !== addr) {
-      return shortAddr(addr);
+  if (clean) {
+    for (const cand of handleCandidates(clean)) {
+      const hKey = `handle:${circle}:${cand}`;
+      let hAcc = getLru(memAcctCache, hKey);
+      if (hAcc === null) {
+        hAcc = await rpcViewJson(rpcUrls, circle, 'get_account', [cand], 2000);
+        if (hAcc && typeof hAcc === 'object') putLru(memAcctCache, hKey, hAcc, 60000, 128);
+      }
+      if (hAcc && hAcc.exists && hAcc.poster && hAcc.poster !== addr) {
+        return shortAddr(addr);
+      }
     }
   }
   return clean ? clean : shortAddr(addr);

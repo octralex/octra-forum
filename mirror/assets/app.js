@@ -7,14 +7,19 @@
     'octrateam', 'octraadmin', 'octraofficial', 'octrasupport'
   ]);
   const CYR_MAP = {
-    'а':'a','в':'b','е':'e','м':'m','о':'o','р':'p','с':'c','т':'t','х':'x',
-    'А':'a','В':'b','Е':'e','М':'m','О':'o','Р':'p','С':'c','Т':'t','Х':'x'
+    'а':'a','в':'b','е':'e','ё':'e','і':'i','ј':'j','к':'k','м':'m','н':'h','о':'o','р':'p','с':'c','т':'t','у':'y','х':'x','ѕ':'s',
+    'А':'a','В':'b','Е':'e','Ё':'e','І':'i','Ј':'j','К':'k','М':'m','Н':'h','О':'o','Р':'p','С':'c','Т':'t','У':'y','Х':'x','Ѕ':'s',
+    'α':'a','β':'b','ε':'e','ι':'i','κ':'k','ν':'v','ο':'o','ρ':'p','τ':'t','υ':'u','χ':'x',
+    'Α':'a','Β':'b','Ε':'e','Ι':'i','Κ':'k','Ν':'v','Ο':'o','Ρ':'p','Τ':'t','Υ':'u','Χ':'x'
   };
-  const normReserved = (s) => String(s || '')
-    .replace(/[\u00ad\u200b-\u200f\u202a-\u202e\u2060\ufeff]/g, '')
-    .replace(/[авеморстхАВЕМОРСТХ]/g, (ch) => CYR_MAP[ch] || ch)
+  const CYR_RE = new RegExp(`[${Object.keys(CYR_MAP).join('')}]`, 'g');
+  const INVIS_RE = /[\u00ad\u034f\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/g;
+  const foldConfusables = (s) => String(s || '')
+    .replace(INVIS_RE, '')
+    .replace(CYR_RE, (ch) => CYR_MAP[ch] || ch);
+  const normReserved = (s) => foldConfusables(s)
     .toLowerCase()
-    .replace(/0/g, 'o').replace(/1/g, 'l').replace(/3/g, 'e').replace(/4/g, 'a').replace(/5/g, 's')
+    .replace(/0/g, 'o').replace(/1/g, 'l').replace(/3/g, 'e').replace(/4/g, 'a').replace(/5/g, 's').replace(/7/g, 't')
     .replace(/[^a-z0-9]+/g, '');
   const isReservedName = (s) => RESERVED_NAMES.has(normReserved(s));
   const ROLE = ['member', 'moderator', 'admin'];
@@ -1347,10 +1352,14 @@
   async function checkHandleCollision(rawName, ownerAddr) {
     const name = String(rawName || '').trim();
     if (!name) return null;
+    const folded = foldConfusables(name);
+    const cleanFold = folded.replace(/[^a-zA-Z0-9_-]+/g, '');
+    const leetL = cleanFold.toLowerCase().replace(/0/g, 'o').replace(/1/g, 'l').replace(/3/g, 'e').replace(/4/g, 'a').replace(/5/g, 's').replace(/7/g, 't');
+    const leetI = cleanFold.toLowerCase().replace(/0/g, 'o').replace(/1/g, 'i').replace(/3/g, 'e').replace(/4/g, 'a').replace(/5/g, 's').replace(/7/g, 't');
     const candidates = new Set();
-    if (HANDLE_RE.test(name)) candidates.add(name);
-    const stripped = name.replace(/[^a-zA-Z0-9_-]+/g, '');
-    if (stripped && HANDLE_RE.test(stripped)) candidates.add(stripped);
+    for (const c of [name, folded, cleanFold, leetL, leetI]) {
+      if (c && HANDLE_RE.test(c)) candidates.add(c.toLowerCase());
+    }
     for (const cand of candidates) {
       const acc = await findAccount(cand).catch(() => null);
       if (acc && acc.exists && acc.poster && acc.poster !== ownerAddr) {
@@ -1364,11 +1373,12 @@
     const handle = str(ownHandle).trim();
     const raw = str(rawName).trim();
     if (handle) {
-      if (!raw || raw.toLowerCase() === handle.toLowerCase()) return `@${handle}`;
+      if (!raw || raw.toLowerCase() === handle.toLowerCase() || isReservedName(raw)) return `@${handle}`;
       const col = await checkHandleCollision(raw, addr);
       return col ? `@${handle}` : `@${handle} (${raw})`;
     }
     if (raw) {
+      if (isReservedName(raw)) return shortAddr(addr);
       const col = await checkHandleCollision(raw, addr);
       if (col) return shortAddr(addr);
       return raw;
@@ -3678,8 +3688,8 @@
     const list = [];
     const seen = new Set();
     let total = 0;
-    const pageSize = 50;
-    const maxPages = 10;
+    const pageSize = 25;
+    const maxPages = 20;
     for (let pg = 1; pg <= maxPages; pg++) {
       const data = await view(route.active.circle, 'get_threads', [-1, pg, pageSize]);
       if (pg === 1) total = Math.max(0, num(data?.total));

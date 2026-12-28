@@ -710,6 +710,13 @@ test('social preview edge function renders dynamic metadata, protects E2E privac
         result: { result: JSON.stringify({ tid: 5, cat: 0, author: BOB, author_name: 'lambda0xe', created: 2924650, edited: 0, replies: 0, hidden: false, title: 'Spoof attempt', body: 'Impersonation test', media: '' }) }
       }), { status: 200 });
     }
+    const spoofAddr = 'oct44444444444444444444444444444444444444444444';
+    if (method === 'get_thread' && params[0] === 6) {
+      return new Response(JSON.stringify({
+        jsonrpc: '2.0', id: 1,
+        result: { result: JSON.stringify({ tid: 6, cat: 0, author: spoofAddr, author_name: 'l\u0430mbda0xe', created: 2924660, edited: 0, replies: 0, hidden: false, title: 'Homoglyph spoof', body: 'Cyrillic a test', media: '' }) }
+      }), { status: 200 });
+    }
     if (method === 'get_account' && params[0] === ALICE) {
       return new Response(JSON.stringify({
         jsonrpc: '2.0', id: 1,
@@ -765,6 +772,11 @@ test('social preview edge function renders dynamic metadata, protects E2E privac
     const bot5Html = await bot5Res.text();
     assert.ok(bot5Html.includes('by @realbob'), 'edge preview should show canonical @handle instead of spoofed display name');
     assert.ok(!bot5Html.includes('@lambda0xe'), 'edge preview leaked spoofed handle');
+
+    const bot6Res = await onRequest({ request: new Request('https://octra.forum/t/6', { headers: { 'User-Agent': 'TelegramBot (like TwitterBot)' } }), env: { ASSETS: mockAssets } });
+    const bot6Html = await bot6Res.text();
+    assert.ok(!bot6Html.includes('l\u0430mbda0xe'), 'edge preview leaked Cyrillic homoglyph spoof');
+    assert.ok(bot6Html.includes('oct444444...44444'), 'edge preview should fall back to short address on homoglyph spoof');
 
     const cardRes = await onRequest({ request: new Request('https://octra.forum/og/card/t/4.png?v=test'), env: { ASSETS: mockAssets } });
     assert.equal(cardRes.status, 200);
@@ -847,13 +859,20 @@ test('edge /rpc proxy enforces allowlist, caches reads, uses private upstream wi
   };
   const calls = [];
   let failPrimary = false;
+  let failAll = false;
+  let busyAll = false;
   const origFetch = globalThis.fetch;
   globalThis.fetch = async (url, init) => {
     const body = JSON.parse(init.body);
     const tok = init.headers?.['X-RPC-Token'] || '';
     calls.push({ url, method: body.method, tok });
+    if (failAll) return new Response('bad gateway', { status: 502 });
+    if (busyAll) return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, error: { code: -32005, message: 'Program view busy' } }), { status: 200 });
     if (url === 'https://rpc.example.internal/rpc' && failPrimary) {
       return new Response('bad gateway', { status: 502 });
+    }
+    if (body.method === 'octra_balance') {
+      return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { balance_raw: '1000000', nonce: 5, pending_nonce: 5 } }), { status: 200 });
     }
     if (body.method === 'circle_view') {
       return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { result: '{"ok":true}' } }), { status: 200 });
@@ -965,6 +984,55 @@ test('edge /rpc proxy enforces allowlist, caches reads, uses private upstream wi
     const batchBody = await batch.json();
     assert.equal(batchBody.result.accepted, 3);
     assert.equal(batchBody.result.results[2].tx_hash, 'batchhash2');
+
+    failPrimary = false;
+    const b1 = await onRequest({
+      request: new Request('https://octra.forum/rpc', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 12, method: 'octra_balance', params: [ALICE] })
+      }),
+      env
+    });
+    assert.equal(b1.status, 200);
+    assert.equal(b1.headers.get('X-RPC-Cache'), 'MISS');
+
+    failAll = true;
+    const bFreshFail = await onRequest({
+      request: new Request('https://octra.forum/rpc', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Fresh': '1' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 13, method: 'octra_balance', params: [ALICE] })
+      }),
+      env
+    });
+    assert.equal(bFreshFail.status, 502);
+    assert.equal(bFreshFail.headers.get('X-RPC-Cache'), 'ERR');
+
+    failAll = false;
+    busyAll = true;
+    const bFreshBusy = await onRequest({
+      request: new Request('https://octra.forum/rpc', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Fresh': '1' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 14, method: 'octra_balance', params: [ALICE] })
+      }),
+      env
+    });
+    assert.equal(bFreshBusy.headers.get('X-RPC-Cache'), 'MISS-ERR');
+    assert.equal((await bFreshBusy.json()).error.code, -32005);
+
+    const bStale = await onRequest({
+      request: new Request('https://octra.forum/rpc', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 15, method: 'octra_balance', params: [ALICE] })
+      }),
+      env
+    });
+    assert.equal(bStale.status, 200);
+    assert.equal(bStale.headers.get('X-RPC-Cache'), 'STALE');
+    busyAll = false;
   } finally {
     globalThis.fetch = origFetch;
   }
