@@ -36,8 +36,8 @@
       "a": "Yes. Your account key is encrypted locally in your browser (V2: PBKDF2-SHA256 600k iterations + AES-256-GCM) and stored onchain inside the forum Circle. Because historical onchain transactions are immutable, changing your passphrase does not delete older vault ciphertexts from chain history. If a passphrase is ever exposed, withdraw funds to a brand-new account."
     },
     {
-      "q": "What is the difference between Wallet Balance in the header and Weight in posts?",
-      "a": "The top-right header displays your forum account spendable balance used for posting fees and tips. Weight shown next to posts and inside your Account panel sums your forum balance plus wallets that sent at least 0.1 OCT to your forum address (informational, self-custody wallets only, never fund from or withdraw directly to an exchange hot wallet)."
+      "q": "What is the difference between Wallet Balance in the header and Weight in the forum?",
+      "a": "The top-right profile button displays your own forum account spendable balance used for posting fees and tips. Everywhere in the forum (topic lists, posts, users directory, and author profiles), holder Weight is shown, summing the forum wallet plus self-custody wallets that sent at least 0.1 OCT to that forum address (informational only, never fund from or withdraw directly to an exchange hot wallet)."
     },
     {
       "q": "How do upvotes, reputation, and tips work?",

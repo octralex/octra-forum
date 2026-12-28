@@ -41,7 +41,9 @@
     balCache: new Map(),
     acctCache: new Map(),
     txProofCache: new Map(),
+    txDetailCache: new Map(),
     funderCache: new Map(),
+    funderInflight: new Map(),
     e2eKey: null,
     e2eCircle: '',
     e2eWarn: '',
@@ -1029,32 +1031,57 @@
     return canonical;
   }
 
+  async function fetchTxDetail(hash) {
+    if (!hash) return null;
+    if (st.txDetailCache.has(hash)) return st.txDetailCache.get(hash);
+    const full = await rpcCall('octra_transaction', [hash]).catch(() => null);
+    if (full && full.status === 'confirmed') {
+      const compact = {
+        status: full.status,
+        op_type: full.op_type,
+        from: full.from,
+        to: full.to,
+        amount_raw: full.amount_raw
+      };
+      st.txDetailCache.set(hash, compact);
+      return compact;
+    }
+    return full;
+  }
+
   async function findAllFunders(addr, fresh = false) {
     if (!CIRCLE_RE.test(addr || '')) return [];
     const now = Date.now();
     const hit = st.funderCache.get(addr);
-    if (!fresh && hit && now - hit.ts < 30000) return hit.val;
-    try {
-      const acctInfo = await rpcCall('octra_account', [addr, 30]);
-      const shardSet = new Set(st.shards.map((s) => s.circle));
-      const txs = [...(acctInfo?.recent_txs || [])].sort((a, b) => num(a.epoch) - num(b.epoch));
-      const seen = new Set();
-      const funders = [];
-      for (const t of txs) {
-        const full = await rpcCall('octra_transaction', [t.hash]).catch(() => null);
-        if (!full || full.status !== 'confirmed' || full.op_type !== 'standard' || full.to !== addr) continue;
-        if (!CIRCLE_RE.test(full.from || '') || full.from === addr || shardSet.has(full.from)) continue;
-        const amt = BigInt(bigStr(full.amount_raw));
-        if (amt >= 100000n && !seen.has(full.from)) {
-          seen.add(full.from);
-          funders.push(full.from);
+    if (!fresh && hit && now - hit.ts < 300000) return hit.val;
+    if (!fresh && st.funderInflight.has(addr)) return st.funderInflight.get(addr);
+    const run = (async () => {
+      try {
+        const acctInfo = await rpcCall('octra_account', [addr, 30]);
+        const shardSet = new Set(st.shards.map((s) => s.circle));
+        const txs = [...(acctInfo?.recent_txs || [])].sort((a, b) => num(a.epoch) - num(b.epoch));
+        const seen = new Set();
+        const funders = [];
+        for (const t of txs) {
+          const full = await fetchTxDetail(t.hash);
+          if (!full || full.status !== 'confirmed' || full.op_type !== 'standard' || full.to !== addr) continue;
+          if (!CIRCLE_RE.test(full.from || '') || full.from === addr || shardSet.has(full.from)) continue;
+          const amt = BigInt(bigStr(full.amount_raw));
+          if (amt >= 100000n && !seen.has(full.from)) {
+            seen.add(full.from);
+            funders.push(full.from);
+          }
         }
+        st.funderCache.set(addr, { ts: Date.now(), val: funders });
+        return funders;
+      } catch (_) {
+        return hit ? hit.val : [];
+      } finally {
+        st.funderInflight.delete(addr);
       }
-      st.funderCache.set(addr, { ts: now, val: funders });
-      return funders;
-    } catch (_) {
-      return [];
-    }
+    })();
+    if (!fresh) st.funderInflight.set(addr, run);
+    return run;
   }
 
   async function verifyFundingProof(acc) {
@@ -1063,7 +1090,7 @@
     const key = `${acc.poster}:${acc.main_addr}:${acc.proof_tx}`;
     if (st.txProofCache.has(key)) return st.txProofCache.get(key);
     try {
-      const tx = await rpcCall('octra_transaction', [acc.proof_tx]);
+      const tx = await fetchTxDetail(acc.proof_tx);
       const ok = Boolean(
         tx && tx.status === 'confirmed' &&
         tx.from === acc.main_addr &&
@@ -1104,17 +1131,17 @@
     }
   }
 
-  async function resolveHolderInfo(addr, fresh = false, includeFunders = true) {
+  async function resolveHolderInfo(addr, fresh = false, includeFunders = true, scanRecent = true) {
     const [bal, acc] = await Promise.all([fetchBalance(addr, fresh), includeFunders ? findAccount(addr, fresh) : Promise.resolve(null)]);
     let totalRaw = bal ? bal.raw : 0n;
     const funderAddrs = [];
     const seen = new Set([addr]);
-    if (includeFunders && acc && acc.exists) {
-      if (acc.main_addr && acc.proof_tx && !seen.has(acc.main_addr) && await verifyFundingProof(acc)) {
+    if (includeFunders) {
+      if (acc && acc.exists && acc.main_addr && acc.proof_tx && !seen.has(acc.main_addr) && await verifyFundingProof(acc)) {
         seen.add(acc.main_addr);
         funderAddrs.push(acc.main_addr);
       }
-      const scanned = await findAllFunders(addr, fresh);
+      const scanned = scanRecent ? await findAllFunders(addr, fresh) : (st.funderCache.get(addr)?.val || []);
       for (const f of scanned) {
         if (!seen.has(f)) {
           seen.add(f);
@@ -1122,13 +1149,12 @@
         }
       }
     }
-    const funders = [];
-    for (const f of funderAddrs) {
-      const fb = await fetchBalance(f, fresh);
-      const raw = fb ? fb.raw : 0n;
+    const bals = await Promise.all(funderAddrs.map((f) => fetchBalance(f, fresh)));
+    const funders = funderAddrs.map((f, i) => {
+      const raw = bals[i] ? bals[i].raw : 0n;
       totalRaw += raw;
-      funders.push({ addr: f, raw });
-    }
+      return { addr: f, raw };
+    });
     return {
       totalRaw,
       posterRaw: bal ? bal.raw : 0n,
@@ -1142,22 +1168,37 @@
   async function hydrateBalances(rootEl, includeFunders = true) {
     const nodes = Array.from(rootEl.querySelectorAll('[data-bal]'));
     const addrs = [...new Set(nodes.map((n) => n.getAttribute('data-bal')).filter((a) => CIRCLE_RE.test(a)))];
-    await Promise.all(addrs.map(async (addr) => {
-      const info = await resolveHolderInfo(addr, false, includeFunders);
+    const paint = (addr, info) => {
       const txt = fmtUnit(info.totalRaw, true);
       for (const el of nodes) {
-        if (el.getAttribute('data-bal') === addr) {
-          const pref = el.getAttribute('data-bal-prefix') || '';
-          el.textContent = `${pref}${txt}`;
-          if (info.hasFunders) {
-            el.title = `Combined balance (forum + ${info.funders.length} funding sender${info.funders.length > 1 ? 's' : ''}: ${info.funders.map((f) => shortAddr(f.addr)).join(', ')}, informational, self-custody wallets only)`;
-          } else {
-            el.title = 'Forum wallet balance';
-          }
-          el.classList.remove('hidden');
+        if (!el.isConnected || el.getAttribute('data-bal') !== addr) continue;
+        const pref = el.getAttribute('data-bal-prefix') || '';
+        el.textContent = `${pref}${txt}`;
+        if (info.hasFunders) {
+          el.title = `Holder weight (forum + ${info.funders.length} funding sender${info.funders.length > 1 ? 's' : ''}: ${info.funders.map((f) => shortAddr(f.addr)).join(', ')}, informational, self-custody wallets only)`;
+        } else {
+          el.title = 'Holder weight';
         }
+        el.classList.remove('hidden');
       }
+    };
+    await Promise.all(addrs.map(async (addr) => {
+      const info = await resolveHolderInfo(addr, false, includeFunders, false);
+      paint(addr, info);
     }));
+    if (includeFunders) {
+      const now = Date.now();
+      const stale = addrs.filter((a) => {
+        const hit = st.funderCache.get(a);
+        return !hit || now - hit.ts >= 300000;
+      });
+      if (stale.length) {
+        Promise.all(stale.map(async (addr) => {
+          const full = await resolveHolderInfo(addr, false, true, true);
+          paint(addr, full);
+        })).catch(() => {});
+      }
+    }
   }
 
   async function refreshAccountContext() {
@@ -1798,7 +1839,7 @@
         <td class="num muted">#${t.tid}</td>
         <td>
           <div class="topic-title"><a href="${esc(routeHref(`${prefix}/t/${t.tid}`))}">${esc(dec.text)}</a>${badges}${pinBtn}</div>
-          <div class="topic-sub"><a href="${esc(routeHref(`${prefix}/c/${t.cat}`))}">${esc(cats[t.cat] || 'General')}</a> | by <a href="${esc(routeHref(`/u/${t.author}`))}">${authorLabel}</a> <span class="badge bal hidden" data-bal="${esc(t.author)}"></span></div>
+          <div class="topic-sub"><a href="${esc(routeHref(`${prefix}/c/${t.cat}`))}">${esc(cats[t.cat] || 'General')}</a> | by <a href="${esc(routeHref(`/u/${t.author}`))}">${authorLabel}</a> <span class="badge bal hidden" data-bal="${esc(t.author)}" data-bal-prefix="Weight: "></span></div>
         </td>
         <td class="num">${t.replies}</td>
         <td class="num">${t.score}</td>
@@ -1988,7 +2029,7 @@
       </div>`;
 
     wireFeedComposer(route);
-    await hydrateBalances(app, false);
+    await hydrateBalances(app, true);
   }
 
   async function renderThread(route, tid) {
@@ -2316,7 +2357,7 @@
     const app = $('app');
     const [results, holder] = await Promise.all([
       Promise.all(st.shards.map((s) => view(s.circle, 'get_user', [addr]).then(normUser).catch(() => null))),
-      resolveHolderInfo(addr, false, true)
+      resolveHolderInfo(addr, false, true, false)
     ]);
     const newestOk = Boolean(results.length && results[results.length - 1] !== null);
     let name = '';
@@ -2345,9 +2386,8 @@
       <table class="board">
         <tr><th class="th-label">Display Name</th><td>${esc(name || '(unset)')}</td></tr>
         <tr><th>Forum Account Address</th><td class="mono">${esc(addr)}</td></tr>
-        <tr><th>Combined Balance</th><td><strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.hasFunders ? ` <span class="badge">${holder.funders.length} funding sender${holder.funders.length > 1 ? 's' : ''} (informational)</span>` : ''}</td></tr>
-        <tr><th>Forum Wallet Balance</th><td>${esc(fmtUnit(holder.posterRaw))}</td></tr>
-        ${holder.funders.length ? `<tr><th>Funding Sender Wallets</th><td><div class="funder-list">${holder.funders.map((f) => `<div>${esc(f.addr)} (${esc(fmtUnit(f.raw, true))})</div>`).join('')}</div></td></tr>` : ''}
+        <tr><th>Weight</th><td id="u-weight-cell"><strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.hasFunders ? ` <span class="badge">${holder.funders.length} funding sender${holder.funders.length > 1 ? 's' : ''} (informational)</span>` : ''}</td></tr>
+        <tr id="u-funders-row"${holder.funders.length ? '' : ' hidden'}><th>Funding Sender Wallets</th><td><div id="u-funders-list" class="funder-list">${holder.funders.map((f) => `<div>${esc(f.addr)}</div>`).join('')}</div></td></tr>
         <tr><th>Bio</th><td>${esc(bio || '(none)')}</td></tr>
         <tr><th>Lifetime Posts</th><td>${posts}</td></tr>
         <tr><th>Lifetime Reputation</th><td>${rep}</td></tr>
@@ -2361,6 +2401,20 @@
         <input id="pr-bio" class="input" type="text" maxlength="200" value="${esc(bio)}" placeholder="Short bio">
         <div class="form-row"><button type="button" id="pr-save" class="btn btn-primary">Save Profile Onchain</button></div>
       </div>` : ''}`;
+    const hitF = st.funderCache.get(addr);
+    if (!hitF || Date.now() - hitF.ts >= 300000) {
+      resolveHolderInfo(addr, false, true, true).then((full) => {
+        const wCell = $('u-weight-cell');
+        if (!wCell || !wCell.isConnected) return;
+        wCell.innerHTML = `<strong>${esc(fmtUnit(full.totalRaw))}</strong>${full.hasFunders ? ` <span class="badge">${full.funders.length} funding sender${full.funders.length > 1 ? 's' : ''} (informational)</span>` : ''}`;
+        const fRow = $('u-funders-row');
+        const fList = $('u-funders-list');
+        if (fRow && fList && full.funders.length) {
+          fList.innerHTML = full.funders.map((f) => `<div>${esc(f.addr)}</div>`).join('');
+          fRow.hidden = false;
+        }
+      }).catch(() => {});
+    }
     const sv = $('pr-save');
     if (sv) {
       sv.onclick = async () => {
@@ -2472,7 +2526,7 @@
       <div class="cat-bar"><span>Search: ${esc(q)}</span><span>${hits.length} matches (latest ${list.length} topics in Circle #${route.active.index})</span></div>
       <table class="board"><thead><tr><th class="num">ID</th><th>Topic</th><th class="num">Replies</th><th class="num">Score</th><th class="num">Epoch</th></tr></thead>
       <tbody>${await renderThreadRows(hits, cats, route.prefix, route.active.circle, route.active.meta.privacy_mode)}</tbody></table>`;
-    await hydrateBalances($('app'), false);
+    await hydrateBalances($('app'), true);
   }
 
   async function renderUsers(route) {
@@ -2539,7 +2593,7 @@
           ${isMod ? `<td>${actHtml}</td>` : ''}
         </tr>`;
       }).join('');
-      hydrateBalances(tbody, false);
+      hydrateBalances(tbody, true);
     };
 
     app.innerHTML = `
@@ -2554,7 +2608,7 @@
         </select>
       </div>
       <table class="board">
-        <thead><tr><th>User</th><th>Role</th><th>Forum Balance</th><th class="num">Rep</th><th class="num">Posts</th><th class="num">Joined</th>${isMod ? '<th>Actions</th>' : ''}</tr></thead>
+        <thead><tr><th>User</th><th>Role</th><th>Weight</th><th class="num">Rep</th><th class="num">Posts</th><th class="num">Joined</th>${isMod ? '<th>Actions</th>' : ''}</tr></thead>
         <tbody id="users-tbody"></tbody>
       </table>
       ${totalPages > 1 ? `<div class="pager"><span>Page ${route.page} of ${totalPages}</span><div>
@@ -2837,8 +2891,8 @@
         a: 'Yes. Your account key is encrypted locally in your browser (PBKDF2-SHA256 600k iterations + AES-256-GCM) and stored onchain inside the forum Circle. Because historical onchain transactions are immutable, changing your password does not erase older vault ciphertexts from chain history. If a password is ever leaked, withdraw your funds to a brand-new account.'
       },
       {
-        q: 'What is the difference between Wallet Balance in the header and Weight in posts?',
-        a: `The top-right header displays your forum account spendable balance used for posting fees and tips. Weight shown next to posts and inside your Account panel sums your forum balance plus wallets that have sent at least 0.1 ${unit} to your forum address (informational, self-custody wallets only, never fund or withdraw via an exchange hot wallet).`
+        q: 'What is the difference between Wallet Balance in the header and Weight in the forum?',
+        a: `The top-right profile button displays your own forum account spendable balance used for posting fees and tips. Everywhere in the forum (topic lists, posts, users directory, and author profiles), holder Weight is shown, summing the forum wallet plus self-custody wallets that have sent at least 0.1 ${unit} to that forum address (informational only, never fund or withdraw via an exchange hot wallet).`
       },
       {
         q: `How do upvotes, reputation, and ${unit} tips work?`,
@@ -3213,7 +3267,7 @@
         body.innerHTML = `
           <div class="code-box">Username: <strong>${esc(st.account.handle ? '@' + st.account.handle : '(imported key)')}</strong>
 Forum Wallet Balance: <strong>${esc(fmtUnit(holder.posterRaw))}</strong> (for fees and tipping)
-Combined Balance: <strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.hasFunders ? ` (${holder.funders.length} funding sender${holder.funders.length > 1 ? 's' : ''})` : ''}</div>
+Weight: <strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.hasFunders ? ` (${holder.funders.length} funding sender${holder.funders.length > 1 ? 's' : ''})` : ''}</div>
           <div class="form-grid">
             <strong>Add ${esc(unit)} (Top Up)</strong>
             <div class="muted">Send ${esc(unit)} from any self-custody wallet you control to your forum address below.</div>
