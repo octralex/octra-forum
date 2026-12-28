@@ -1054,22 +1054,26 @@
 
   async function waitTxConfirmed(txHash, opType = 'circle_call') {
     let lastTx = null;
-    for (let i = 0; i < 45; i++) {
-      await wait(2800);
-      const tx = await rpcCall('octra_transaction', [txHash]).catch(() => null);
-      if (tx && tx.status) lastTx = tx;
+    for (let i = 0; i < 60; i++) {
+      await wait(1200);
       if (opType === 'circle_call') {
         const rcpt = await rpcCall('contract_receipt', [txHash]).catch(() => null);
         if (rcpt && typeof rcpt === 'object' && typeof rcpt.success === 'boolean') {
           if (rcpt.success === false) throw new Error(formatRpcError(rcpt.error, 'program execution failed'));
           return { tx: lastTx || { status: 'confirmed', epoch: rcpt.epoch }, receipt: rcpt };
         }
+        const tx = await rpcCall('octra_transaction', [txHash]).catch(() => null);
+        if (tx && tx.status) lastTx = tx;
         if (tx && tx.status && tx.status !== 'pending' && tx.status !== 'confirmed') {
           throw new Error(formatRpcError(tx.error, `tx ${tx.status}`));
         }
-      } else if (tx && tx.status && tx.status !== 'pending') {
-        if (tx.status !== 'confirmed') throw new Error(formatRpcError(tx.error, `tx ${tx.status}`));
-        return { tx, receipt: null };
+      } else {
+        const tx = await rpcCall('octra_transaction', [txHash]).catch(() => null);
+        if (tx && tx.status) lastTx = tx;
+        if (tx && tx.status && tx.status !== 'pending') {
+          if (tx.status !== 'confirmed') throw new Error(formatRpcError(tx.error, `tx ${tx.status}`));
+          return { tx, receipt: null };
+        }
       }
     }
     if (opType === 'circle_call' && lastTx?.status === 'confirmed') {
@@ -1107,6 +1111,11 @@
     return txHash;
   }
 
+  function metaFingerprint(m) {
+    if (!m) return '';
+    return `${m.thread_count}:${m.post_count}:${m.flag_count}:${m.mod_count}:${m.user_count}:${m.kv_entries}:${m.kv_bytes}:${m.next_circle}:${m.read_only ? 1 : 0}:${m.reg_paused ? 1 : 0}:${(m.categories || []).join(',')}`;
+  }
+
   async function executeCircleCall(method, params, amountRaw = '0', ou = '10000', targetCircle = null) {
     const cid = targetCircle || st.active?.circle;
     if (!cid) throw new Error('no active circle');
@@ -1114,19 +1123,36 @@
       openAccountModal('signin');
       throw new Error('sign in or register first');
     }
-    flashBanner('tx-banner', `Submitting ${method}...`);
-    const txHash = await submitSignedTx(st.account, cid, amountRaw, ou, 'circle_call', method, JSON.stringify(params));
-    flashBanner('tx-banner', `${method} submitted (${txHash.slice(0, 12)}...), confirming onchain...`);
-    const res = await waitTxConfirmed(txHash, 'circle_call');
-    st.viewCache.clear();
-    st.balCache.clear();
-    st.acctCache.clear();
-    await walkShards();
-    await refreshAccountContext();
-    flashBanner('tx-banner', `${method} confirmed onchain.`, 'ok');
-    setTimeout(() => flashBanner('tx-banner', ''), 5000);
-    await render();
-    return res;
+    st.txBusy = true;
+    const prevFp = metaFingerprint(st.active?.meta);
+    try {
+      flashBanner('tx-banner', `Submitting ${method}...`);
+      const txHash = await submitSignedTx(st.account, cid, amountRaw, ou, 'circle_call', method, JSON.stringify(params));
+      flashBanner('tx-banner', `${method} submitted (${txHash.slice(0, 12)}...), confirming onchain...`);
+      const res = await waitTxConfirmed(txHash, 'circle_call');
+      const targetEpoch = num(res?.receipt?.epoch);
+      for (let attempt = 0; attempt < 6; attempt++) {
+        st.viewCache.clear();
+        await walkShards(true);
+        const cur = st.shards.find((s) => s.circle === cid) || st.shards[st.shards.length - 1];
+        if (cur && (metaFingerprint(cur.meta) !== prevFp || (targetEpoch > 0 && cur.meta.epoch >= targetEpoch))) break;
+        await wait(600);
+      }
+      st.viewCache.clear();
+      st.balCache.clear();
+      st.acctCache.clear();
+      st.funderCache.clear();
+      await refreshAccountContext();
+      const scrollY = window.scrollY;
+      flashBanner('tx-banner', `${method} confirmed onchain.`, 'ok');
+      setTimeout(() => flashBanner('tx-banner', ''), 4000);
+      await render();
+      st.liveFp = metaFingerprint(st.active?.meta);
+      if (method !== 'create_thread') window.scrollTo(0, scrollY);
+      return res;
+    } finally {
+      st.txBusy = false;
+    }
   }
 
   async function compressImageFile(file, maxMediaKb = 60, isE2e = false) {
@@ -1325,14 +1351,14 @@
     }));
   }
 
-  async function walkShards() {
+  async function walkShards(fresh = false) {
     const out = [];
     const seen = new Set();
     let cur = st.rootCircle;
     const maxHops = num(st.cfg.max_shards_walk, 64);
     for (let i = 0; i < maxHops && cur && !seen.has(cur); i++) {
       seen.add(cur);
-      const meta = normMeta(await view(cur, 'get_meta', []));
+      const meta = normMeta(await view(cur, 'get_meta', [], fresh));
       out.push({ index: meta.shard_index || (i + 1), circle: cur, meta });
       cur = CIRCLE_RE.test(meta.next_circle) ? meta.next_circle : '';
     }
@@ -3473,6 +3499,62 @@ Combined Balance: <strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.hasF
   $('wm-close').onclick = closeAccountModal;
   $('wallet-modal').onclick = (e) => { if (e.target === $('wallet-modal')) closeAccountModal(); };
 
+  function isUserBusy() {
+    if (!$('wallet-modal').classList.contains('hidden')) return true;
+    if (!$('confirm-modal').classList.contains('hidden')) return true;
+    const cp = $('compose-panel');
+    if (cp && !cp.hidden) return true;
+    const rp = $('rp-body');
+    if (rp && rp.value.trim()) return true;
+    const app = $('app');
+    if (app) {
+      if (app.querySelector('[data-edit-box]:not([hidden]), [data-tip-box]:not([hidden])')) return true;
+      const ae = document.activeElement;
+      if (ae && app.contains(ae) && /^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName)) return true;
+    }
+    return false;
+  }
+
+  async function checkLiveUpdates() {
+    if (st.liveBusy || st.txBusy || document.visibilityState !== 'visible' || !st.active?.circle) return;
+    const route = parseRoute();
+    if (route.p === '/launch' || route.p === '/docs' || route.p === '/admin') return;
+    st.liveBusy = true;
+    try {
+      const freshMeta = normMeta(await view(st.active.circle, 'get_meta', [], true));
+      const fp = metaFingerprint(freshMeta);
+      if (!st.liveFp) {
+        st.liveFp = fp;
+        return;
+      }
+      if (fp === st.liveFp) return;
+      if (isUserBusy()) return;
+      st.liveFp = fp;
+      st.viewCache.clear();
+      st.balCache.clear();
+      if (freshMeta.next_circle && freshMeta.next_circle !== st.active.meta.next_circle) {
+        await walkShards(true);
+      } else {
+        st.active.meta = freshMeta;
+      }
+      await refreshAccountContext();
+      const y = window.scrollY;
+      await render();
+      window.scrollTo(0, y);
+    } catch (_) {
+    } finally {
+      st.liveBusy = false;
+    }
+  }
+
+  function startLivePoll() {
+    if (st.liveTimer) clearInterval(st.liveTimer);
+    st.liveTimer = setInterval(checkLiveUpdates, 12000);
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') checkLiveUpdates();
+    });
+  }
+
   (async () => {
     try {
       const [res, vRes] = await Promise.all([
@@ -3492,8 +3574,10 @@ Combined Balance: <strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.hasF
       await restoreSession();
       await walkShards();
       st.active = st.shards[st.shards.length - 1];
+      st.liveFp = metaFingerprint(st.active?.meta);
       await refreshAccountContext();
       await render();
+      startLivePoll();
     } catch (err) {
       $('app').innerHTML = `<div class="box">Failed to boot client: ${esc(err.message || err)}</div>`;
     }
