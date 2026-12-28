@@ -628,7 +628,7 @@
 
   let rpcInFlight = 0;
   const rpcWaiters = [];
-  const MAX_RPC_CONC = 4;
+  const MAX_RPC_CONC = 2;
   async function acquireRpcSlot() {
     if (rpcInFlight < MAX_RPC_CONC) { rpcInFlight++; return; }
     await new Promise((r) => rpcWaiters.push(r));
@@ -642,7 +642,7 @@
 
   async function rpcCall(method, params = []) {
     const urls = st.cfg.rpc_urls?.length ? st.cfg.rpc_urls : [st.cfg.rpc_url];
-    const maxAttempts = method === 'octra_submit' ? 1 : Math.max(urls.length, 4);
+    const maxAttempts = method === 'octra_submit' ? 1 : Math.max(urls.length, 6);
     let lastErr;
     await acquireRpcSlot();
     try {
@@ -682,11 +682,13 @@
           if (data.error) {
             const code = data.error.code;
             if ((code === -32012 || code === -32005) && i + 1 < maxAttempts) {
+              lastErr = new Error(formatRpcError(data.error, 'rpc busy'));
               await wait(350 * (2 ** i) + Math.floor(Math.random() * 150));
               continue;
             }
             const perm = new Error(formatRpcError(data.error, 'rpc error'));
             perm.permanent = true;
+            perm.rpcCode = code;
             throw perm;
           }
           st.rpcIdx = idx;
@@ -835,7 +837,12 @@
       };
       st.balCache.set(addr, { ts: now, val });
       return val;
-    } catch (_) {
+    } catch (err) {
+      if (err?.rpcCode === 100 || /sender not found|account not found/i.test(err?.message || '')) {
+        const zero = { raw: 0n, nonce: 0 };
+        st.balCache.set(addr, { ts: now, val: zero });
+        return zero;
+      }
       return null;
     }
   }
@@ -967,11 +974,78 @@
     });
   }
 
+  function formatTimestamp(ts) {
+    const s = String(ts);
+    return /[.eE]/.test(s) ? s : `${s}.0`;
+  }
+
   function canonicalTx(tx) {
-    let s = `{"from":${JSON.stringify(tx.from)},"to_":${JSON.stringify(tx.to_)},"amount":${JSON.stringify(tx.amount)},"nonce":${tx.nonce},"ou":${JSON.stringify(tx.ou)},"timestamp":${tx.timestamp},"op_type":${JSON.stringify(tx.op_type || 'standard')}`;
+    let s = `{"from":${JSON.stringify(tx.from)},"to_":${JSON.stringify(tx.to_)},"amount":${JSON.stringify(tx.amount)},"nonce":${tx.nonce},"ou":${JSON.stringify(tx.ou)},"timestamp":${formatTimestamp(tx.timestamp)},"op_type":${JSON.stringify(tx.op_type || 'standard')}`;
     if (tx.encrypted_data) s += `,"encrypted_data":${JSON.stringify(tx.encrypted_data)}`;
     if (tx.message) s += `,"message":${JSON.stringify(tx.message)}`;
     return s + '}';
+  }
+
+  function oce1Frame(fields) {
+    const enc = new TextEncoder();
+    const parts = fields.map((f) => enc.encode(String(f)));
+    const total = parts.reduce((a, b) => a + 4 + b.length, 0);
+    const out = new Uint8Array(total);
+    const dv = new DataView(out.buffer);
+    let off = 0;
+    for (const p of parts) {
+      dv.setUint32(off, p.length, false);
+      off += 4;
+      out.set(p, off);
+      off += p.length;
+    }
+    return out;
+  }
+
+  function txSigningPayload(tx, runtime) {
+    const body = canonicalTx(tx);
+    if (runtime?.tx_signing?.mode !== 'opening') {
+      return new TextEncoder().encode(body);
+    }
+    const chain = str(runtime.chain_id);
+    const domain = str(runtime.tx_signing.domain) || chain;
+    if (!chain || !domain) throw new Error('RPC runtimeVersion is missing chain_id or signing domain.');
+    const op = tx.op_type || 'standard';
+    const isCircle = op === 'deploy_circle' || op.startsWith('circle_');
+    if (isCircle) return oce1Frame(['octra:transaction:circle', chain, domain, body]);
+    if (chain === domain) return oce1Frame(['octra:transaction:network', chain, body]);
+    return oce1Frame(['octra:transaction:scope', chain, domain, body]);
+  }
+
+  let runtimeCache = { ts: 0, val: null };
+  async function getRuntimeVersion(fresh = false) {
+    const now = Date.now();
+    if (!fresh && runtimeCache.val && now - runtimeCache.ts < 60000) return runtimeCache.val;
+    const rt = await rpcCall('octra_runtimeVersion', []);
+    if (!rt || typeof rt !== 'object') throw new Error('Unable to read RPC runtimeVersion.');
+    runtimeCache = { ts: now, val: rt };
+    return rt;
+  }
+
+  async function resolveFee(opType, fallbackOu, wireLen = 0) {
+    const rt = await getRuntimeVersion();
+    if (rt?.tx_signing?.mode !== 'opening') return String(fallbackOu);
+    const sized = opType === 'circle_asset_put' || opType === 'circle_asset_put_encrypted';
+    const params = sized ? [opType, Math.max(0, num(wireLen))] : [opType];
+    const q = await rpcCall('octra_recommendedFee', params);
+    if (!q || typeof q !== 'object') throw new Error(`Unable to fetch fee quote for ${opType}.`);
+    const min = BigInt(bigStr(q.minimum));
+    const rec = BigInt(bigStr(q.recommended || q.minimum));
+    const lim = q.limit ? BigInt(bigStr(q.limit)) : 0n;
+    let want = rec;
+    if (opType === 'circle_call') {
+      const wpr = q.work_per_raw ? BigInt(bigStr(q.work_per_raw)) : 1000n;
+      const workFloor = wpr > 0n ? ((2000000n + wpr - 1n) / wpr) : 2000n;
+      if (want < workFloor) want = workFloor;
+    }
+    if (want < min) want = min;
+    if (lim > 0n && want > lim) want = lim;
+    return want.toString();
   }
 
   async function waitTxConfirmed(txHash, opType = 'circle_call') {
@@ -1001,24 +1075,27 @@
   }
 
   async function submitSignedTx(signer, to, amountRaw, ou, opType, encryptedData = null, message = null, nonceOverride = null) {
+    const rt = await getRuntimeVersion();
+    const useOu = await resolveFee(opType, ou, encryptedData ? encryptedData.length : 0);
     let nonce = nonceOverride;
     if (nonce === null || nonce === undefined) {
       const bal = await fetchBalance(signer.address, true);
       if (!bal) throw new Error('Unable to fetch current account nonce from RPC. Please retry.');
       nonce = bal.nonce + 1;
     }
+    const nowMs = Date.now();
     const tx = {
       from: signer.address,
       to_: to,
       amount: String(amountRaw),
       nonce,
-      ou: String(ou),
-      timestamp: Date.now() / 1000,
+      ou: useOu,
+      timestamp: (nowMs % 1000 === 0 ? nowMs + 1 : nowMs) / 1000,
       op_type: opType
     };
     if (encryptedData) tx.encrypted_data = encryptedData;
     if (message) tx.message = message;
-    const sigBuf = new Uint8Array(await crypto.subtle.sign('Ed25519', signer.cryptoKey, new TextEncoder().encode(canonicalTx(tx))));
+    const sigBuf = new Uint8Array(await crypto.subtle.sign('Ed25519', signer.cryptoKey, txSigningPayload(tx, rt)));
     const env = { ...tx, signature: bytesToB64(sigBuf), public_key: signer.pubB64 };
     const sub = await rpcCall('octra_submit', [env]);
     const txHash = sub?.tx_hash || sub?.hash;
@@ -1812,8 +1889,11 @@
             if (msgEl) msgEl.textContent = `Enter a valid ${unit} tip amount.`;
             return flashBanner('tx-banner', `Enter a valid ${unit} tip amount.`, 'err');
           }
-          const bal = await fetchBalance(st.account.address, true);
-          if (!bal || bal.raw < BigInt(micro) + 10000n) {
+          const [bal, tipFee] = await Promise.all([
+            fetchBalance(st.account.address, true),
+            resolveFee('circle_call', 10000)
+          ]);
+          if (!bal || bal.raw < BigInt(micro) + BigInt(tipFee)) {
             const errTxt = `Insufficient forum account balance (${fmtUnit(bal?.raw || 0n)}). Open your Account menu to Add ${unit}.`;
             if (msgEl) msgEl.textContent = errTxt;
             return flashBanner('tx-banner', errTxt, 'err');
@@ -1823,7 +1903,7 @@
             `Recipient: ${postMeta?.name || shortAddr(postMeta?.author || '')} (${postMeta?.author || 'unknown'})`,
             `Target: ${num(btn.getAttribute('data-tt')) === 0 ? `Topic #${num(btn.getAttribute('data-tid'))}` : `Reply #${num(btn.getAttribute('data-seq'))} in Topic #${num(btn.getAttribute('data-tid'))}`}`,
             `Circle: ${route.active.circle}`,
-            `Network fee: 0.01 ${unit} (10000 ou)`
+            `Network fee: ${fmtUnit(tipFee)} (${tipFee} ou)`
           ], `Send ${fmtUnit(micro)}`);
           if (!okConfirm) return;
           if (boxEl) boxEl.querySelectorAll('button').forEach((b) => { b.disabled = true; });
@@ -1834,7 +1914,7 @@
               num(btn.getAttribute('data-tt')),
               num(btn.getAttribute('data-tid')),
               num(btn.getAttribute('data-seq'))
-            ], micro, '10000');
+            ], micro, tipFee);
           } catch (err) {
             let warn = err.message || String(err);
             if (!err?.permanent) {
@@ -2629,7 +2709,7 @@
         <label class="check-row" id="ln-ui-wrap"><input id="ln-ui" type="checkbox" checked> Upload built-in onchain Circle UI (/index.html)</label>
         <div class="form-row">
           <button type="button" id="ln-go" class="btn btn-primary">${eff ? 'Deploy Forum Onchain' : 'Sign In to Deploy'}</button>
-          <span class="muted">Deploys compact ~26.9 KB wasm_v1 program (~0.58 ${esc(unit)} deploy + init + UI).</span>
+          <span class="muted">Deploys compact ~26.9 KB wasm_v1 program onchain.</span>
         </div>
         <div id="ln-out" class="code-box" hidden></div>
         <div id="ln-cfg-wrap" class="form-grid" hidden>
@@ -3234,16 +3314,27 @@ Combined Balance: <strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.hasF
             if (busy || !pending || !canRevealFunding) return;
             busy = true;
             try {
-              const acctInfo = await rpcCall('octra_account', [pending.address, 10]).catch(() => null);
-              const rawBalStr = typeof acctInfo?.balance_raw === 'string' || typeof acctInfo?.balance_raw === 'number'
-                ? String(acctInfo.balance_raw).trim() : '';
-              if (!acctInfo || typeof acctInfo !== 'object' || !/^\d+$/.test(rawBalStr)) {
-                const sEl = $('rg-status');
-                if (sEl) sEl.textContent = 'Checking balance (RPC temporarily unavailable, retrying)...';
-                busy = false;
-                return;
+              let acctInfo = null;
+              let notFound = false;
+              try {
+                acctInfo = await rpcCall('octra_account', [pending.address, 10]);
+              } catch (err) {
+                if (err?.rpcCode === 100 || /sender not found|account not found/i.test(err?.message || '')) {
+                  notFound = true;
+                }
               }
-              const balRaw = BigInt(rawBalStr);
+              let balRaw = 0n;
+              if (!notFound) {
+                const rawBalStr = typeof acctInfo?.balance_raw === 'string' || typeof acctInfo?.balance_raw === 'number'
+                  ? String(acctInfo.balance_raw).trim() : '';
+                if (!acctInfo || typeof acctInfo !== 'object' || !/^\d+$/.test(rawBalStr)) {
+                  const sEl = $('rg-status');
+                  if (sEl) sEl.textContent = 'Checking balance (RPC temporarily unavailable, retrying)...';
+                  busy = false;
+                  return;
+                }
+                balRaw = BigInt(rawBalStr);
+              }
               lastBalKnown = true;
               lastBalRaw = balRaw;
               const reqRaw = 10n ** BigInt(Math.max(0, num(st.cfg?.unit_decimals, 6)));

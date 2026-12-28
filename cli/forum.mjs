@@ -186,17 +186,84 @@ function assetOu(b64Len) {
   return 640000;
 }
 
+export function formatTimestamp(ts) {
+  const s = String(ts);
+  return /[.eE]/.test(s) ? s : `${s}.0`;
+}
+
 function canonicalTx(tx) {
-  let s = `{"from":${JSON.stringify(tx.from)},"to_":${JSON.stringify(tx.to_)},"amount":${JSON.stringify(tx.amount)},"nonce":${tx.nonce},"ou":${JSON.stringify(tx.ou)},"timestamp":${tx.timestamp},"op_type":${JSON.stringify(tx.op_type || 'standard')}`;
+  let s = `{"from":${JSON.stringify(tx.from)},"to_":${JSON.stringify(tx.to_)},"amount":${JSON.stringify(tx.amount)},"nonce":${tx.nonce},"ou":${JSON.stringify(tx.ou)},"timestamp":${formatTimestamp(tx.timestamp)},"op_type":${JSON.stringify(tx.op_type || 'standard')}`;
   if (tx.encrypted_data) s += `,"encrypted_data":${JSON.stringify(tx.encrypted_data)}`;
   if (tx.message) s += `,"message":${JSON.stringify(tx.message)}`;
   return s + '}';
+}
+
+export function oce1Frame(fields) {
+  const chunks = [];
+  for (const f of fields) {
+    const b = Buffer.from(String(f), 'utf8');
+    const len = Buffer.alloc(4);
+    len.writeUInt32BE(b.length, 0);
+    chunks.push(len, b);
+  }
+  return Buffer.concat(chunks);
+}
+
+export function txSigningPayload(tx, runtime = null) {
+  const body = canonicalTx(tx);
+  if (runtime?.tx_signing?.mode !== 'opening') {
+    return Buffer.from(body, 'utf8');
+  }
+  const chain = String(runtime.chain_id || '');
+  const domain = String(runtime.tx_signing.domain || chain);
+  if (!chain || !domain) throw new Error('missing chain_id or signing domain from RPC runtimeVersion');
+  const op = tx.op_type || 'standard';
+  const isCircle = op === 'deploy_circle' || op.startsWith('circle_');
+  if (isCircle) return oce1Frame(['octra:transaction:circle', chain, domain, body]);
+  if (chain === domain) return oce1Frame(['octra:transaction:network', chain, body]);
+  return oce1Frame(['octra:transaction:scope', chain, domain, body]);
 }
 
 export class Rpc {
   constructor(urls) {
     this.urls = (Array.isArray(urls) ? urls : [urls]).filter(Boolean);
     if (!this.urls.length) throw new Error('at least one rpc url required');
+    this._runtime = null;
+    this._runtimeTs = 0;
+  }
+
+  async runtimeVersion(fresh = false) {
+    const now = Date.now();
+    if (!fresh && this._runtime && now - this._runtimeTs < 60000) return this._runtime;
+    const r = await this.call('octra_runtimeVersion', []);
+    if (r.error || !r.result) throw new Error(`octra_runtimeVersion failed: ${JSON.stringify(r.error || r)}`);
+    this._runtime = r.result;
+    this._runtimeTs = now;
+    return this._runtime;
+  }
+
+  async resolveFee(opType, fallbackOu, wireLen = 0) {
+    const rt = await this.runtimeVersion();
+    if (rt?.tx_signing?.mode !== 'opening') return String(fallbackOu);
+    const sized = opType === 'circle_asset_put' || opType === 'circle_asset_put_encrypted';
+    const params = sized ? [opType, Math.max(0, Number(wireLen) || 0)] : [opType];
+    const r = await this.call('octra_recommendedFee', params);
+    if (r.error || !r.result || typeof r.result !== 'object') {
+      throw new Error(`octra_recommendedFee(${opType}) failed: ${JSON.stringify(r.error || r)}`);
+    }
+    const q = r.result;
+    const min = BigInt(q.minimum || 0);
+    const rec = BigInt(q.recommended || min);
+    const lim = q.limit ? BigInt(q.limit) : 0n;
+    let want = rec;
+    if (opType === 'circle_call') {
+      const wpr = q.work_per_raw ? BigInt(q.work_per_raw) : 1000n;
+      const workFloor = wpr > 0n ? ((2000000n + wpr - 1n) / wpr) : 2000n;
+      if (want < workFloor) want = workFloor;
+    }
+    if (want < min) want = min;
+    if (lim > 0n && want > lim) want = lim;
+    return want.toString();
   }
 
   async call(method, params = [], retries = 5) {
@@ -320,21 +387,24 @@ export class Signer {
     return Math.max(Number(b.nonce || 0), Number(b.pending_nonce || 0)) + 1;
   }
 
-  async submit(to, amount, ou, opType = 'standard', encryptedData = null, message = null, nonce = null) {
+  async submit(to, amount, ou, opType = 'standard', encryptedData = null, message = null, nonce = null, explicitOu = false) {
     const t0 = Date.now();
+    const rt = await this.rpc.runtimeVersion();
+    const useOu = explicitOu ? String(ou) : await this.rpc.resolveFee(opType, ou, encryptedData ? encryptedData.length : 0);
     const useNonce = nonce ?? await this.nextNonce();
+    const nowMs = Date.now();
     const tx = {
       from: this.address,
       to_: to,
       amount: String(amount),
       nonce: useNonce,
-      ou: String(ou),
-      timestamp: Date.now() / 1000,
+      ou: useOu,
+      timestamp: (nowMs % 1000 === 0 ? nowMs + 1 : nowMs) / 1000,
       op_type: opType
     };
     if (encryptedData) tx.encrypted_data = encryptedData;
     if (message) tx.message = message;
-    const sig = crypto.sign(null, Buffer.from(canonicalTx(tx), 'utf8'), this.key).toString('base64');
+    const sig = crypto.sign(null, txSigningPayload(tx, rt), this.key).toString('base64');
     const env = { ...tx, signature: sig, public_key: this.pubB64 };
     const sub = await this.rpc.call('octra_submit', [env]);
     if (sub.error) return { ok: false, stage: 'submit', state: 'failed', error: sub.error, elapsed_ms: Date.now() - t0 };
@@ -364,7 +434,7 @@ export class Signer {
       state: 'unknown',
       tx_hash: txHash,
       nonce: useNonce,
-      ou,
+      ou: useOu,
       op_type: opType,
       status: last.status || 'pending',
       epoch: last.epoch,

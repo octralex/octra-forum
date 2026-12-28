@@ -620,6 +620,31 @@ test('CLI rollover completion guard and strict OCT amount parsing', async () => 
   assert.throws(() => parseOctRaw('0.0000001', false));
 });
 
+test('mainnet opening-mode OCE1 transaction signing and historical devnet compatibility', async () => {
+  const { formatTimestamp, oce1Frame, txSigningPayload } = await import('../cli/forum.mjs');
+  assert.equal(formatTimestamp(1798430563), '1798430563.0');
+  assert.equal(formatTimestamp(1798430563.25), '1798430563.25');
+  const circleTx = {
+    from: ALICE, to_: CHILD, amount: '0', nonce: 1, ou: '2000',
+    timestamp: 1798430563, op_type: 'circle_call', encrypted_data: 'create_thread', message: '[0,"a","b",""]'
+  };
+  const stdTx = {
+    from: ALICE, to_: BOB, amount: '1000000', nonce: 2, ou: '1125',
+    timestamp: 1798430563.5, op_type: 'standard'
+  };
+  const hist = txSigningPayload(circleTx, { chain_id: 'octra-devnet-9871-cluster' });
+  assert.ok(hist.toString('utf8').startsWith('{"from":') && hist.toString('utf8').includes('"timestamp":1798430563.0'));
+  const rtMain = { chain_id: 'octra-mainnet', tx_signing: { mode: 'opening', domain: 'octra-mainnet' } };
+  const openCircle = txSigningPayload(circleTx, rtMain);
+  assert.deepEqual(openCircle, oce1Frame(['octra:transaction:circle', 'octra-mainnet', 'octra-mainnet', hist.toString('utf8')]));
+  const openStd = txSigningPayload(stdTx, rtMain);
+  const stdBody = txSigningPayload(stdTx, null).toString('utf8');
+  assert.deepEqual(openStd, oce1Frame(['octra:transaction:network', 'octra-mainnet', stdBody]));
+  const rtScoped = { chain_id: 'octra-mainnet', tx_signing: { mode: 'opening', domain: 'custom-domain' } };
+  assert.deepEqual(txSigningPayload(stdTx, rtScoped), oce1Frame(['octra:transaction:scope', 'octra-mainnet', 'custom-domain', stdBody]));
+  assert.deepEqual(txSigningPayload(circleTx, rtScoped), oce1Frame(['octra:transaction:circle', 'octra-mainnet', 'custom-domain', hist.toString('utf8')]));
+});
+
 test('CSP origins in mirror/_headers and mirror/index.html match mirror/forum.config.json', () => {
   const cfg = JSON.parse(fs.readFileSync(path.join(ROOT, 'mirror', 'forum.config.json'), 'utf8'));
   const hdr = fs.readFileSync(path.join(ROOT, 'mirror', '_headers'), 'utf8');
