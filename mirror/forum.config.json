@@ -1,7 +1,9 @@
 {
   "title": "Octra Forum",
   "subtitle": "Community Discussion",
-  "description": "Community Discussion",
+  "description": "Community discussions stored directly onchain on the Octra network.",
+  "site_url": "https://octra.forum",
+  "og_image": "/assets/og-card.png",
   "disclaimer": "Independent open-source interface provided as is, with no warranty, endorsement, or operator liability. All transactions are signed locally in your browser.",
   "source_url": "https://github.com/octralex/octra-forum",
   "network": "mainnet",

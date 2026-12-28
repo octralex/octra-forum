@@ -654,4 +654,107 @@ test('CSP origins in mirror/_headers and mirror/index.html match mirror/forum.co
     assert.ok(hdr.includes(origin), `_headers missing ${origin}`);
     assert.ok(html.includes(origin), `index.html meta CSP missing ${origin}`);
   }
+  assert.ok(html.includes('property="og:image"'), 'index.html missing og:image');
+  assert.ok(html.includes('name="twitter:card" content="summary_large_image"'), 'index.html missing twitter:card');
+  assert.ok(hdr.includes('/assets/og-card.png') && hdr.includes('Cross-Origin-Resource-Policy: cross-origin'), '_headers missing cross-origin CORP for og-card.png');
+});
+
+test('social preview edge function renders dynamic metadata, protects E2E privacy, and scopes media proxy', async () => {
+  const { onRequest } = await import('../functions/[[path]].js');
+  const cfgRaw = fs.readFileSync(path.join(ROOT, 'mirror', 'forum.config.json'), 'utf8');
+  const cfg = JSON.parse(cfgRaw);
+  const idxHtml = fs.readFileSync(path.join(ROOT, 'mirror', 'index.html'), 'utf8');
+  const verRaw = fs.readFileSync(path.join(ROOT, 'mirror', 'version.json'), 'utf8');
+  const rootCircle = cfg.root_circle;
+  const foreignCircle = 'oct22222222222222222222222222222222222222222222';
+  const tinyWebpB64 = 'UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAfQ//73v/+BiOh/AAA=';
+
+  const mockAssets = {
+    async fetch(req) {
+      const p = new URL(req.url).pathname;
+      if (p === '/forum.config.json') return new Response(cfgRaw, { status: 200, headers: { 'Content-Type': 'application/json' } });
+      if (p === '/version.json') return new Response(verRaw, { status: 200, headers: { 'Content-Type': 'application/json' } });
+      if (p === '/index.html') return new Response(idxHtml, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } });
+      return new Response('Not found', { status: 404 });
+    }
+  };
+
+  let privacyMode = 0;
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    const body = JSON.parse(init.body);
+    const [cid, method, params] = body.params;
+    if (cid !== rootCircle) return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, error: { code: -32000, message: 'unknown' } }), { status: 200 });
+    if (method === 'get_meta') {
+      return new Response(JSON.stringify({
+        jsonrpc: '2.0', id: 1,
+        result: { result: JSON.stringify({ shard_index: 1, title: 'Octra Forum', categories: ['General', 'Dev'], privacy_mode: privacyMode, thread_count: 5, post_count: 12, next_circle: '' }) }
+      }), { status: 200 });
+    }
+    if (method === 'get_thread' && params[0] === 2) {
+      return new Response(JSON.stringify({
+        jsonrpc: '2.0', id: 1,
+        result: { result: JSON.stringify({ tid: 2, cat: 1, author: ALICE, author_name: 'lambda0xe', replies: 7, hidden: false, title: 'Price $& <test>', body: '```py\nprint(1)\n```\nHello world', media: '/kv/1' }) }
+      }), { status: 200 });
+    }
+    if (method === 'get_thread' && params[0] === 9) {
+      return new Response(JSON.stringify({
+        jsonrpc: '2.0', id: 1,
+        result: { result: JSON.stringify({ tid: 9, cat: 0, author: ALICE, author_name: 'alice', replies: 0, hidden: false, title: 'E2E2:ciphertext', body: 'E2E2:secretbody', media: '/kv/1' }) }
+      }), { status: 200 });
+    }
+    if (method === 'get_media' && params[0] === 1) {
+      return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { result: `image/webp\n${tinyWebpB64}` } }), { status: 200 });
+    }
+    if (method === 'get_media' && params[0] === 2) {
+      return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { result: 'image/svg+xml\nPHN2Zz48L3N2Zz4=' } }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { result: '{}' } }), { status: 200 });
+  };
+
+  try {
+    const botReq = new Request('https://octra.forum/t/2', { headers: { 'User-Agent': 'TelegramBot (like TwitterBot)' } });
+    const botRes = await onRequest({ request: botReq, env: { ASSETS: mockAssets } });
+    assert.equal(botRes.status, 200);
+    assert.ok(botRes.headers.get('Content-Security-Policy').includes('https://octra.network'));
+    assert.equal(botRes.headers.get('X-Frame-Options'), 'DENY');
+    const botHtml = await botRes.text();
+    assert.ok(botHtml.includes('<title>Price $&amp; &lt;test&gt; | Octra Forum</title>'));
+    assert.ok(botHtml.includes(`property="og:image" content="https://octra.forum/og/media/${rootCircle}/1.webp"`));
+    assert.ok(botHtml.includes('property="og:type" content="article"'));
+    assert.ok(!botHtml.includes('property="og:image:width"'));
+
+    const e2eRes = await onRequest({ request: new Request('https://octra.forum/t/9', { headers: { 'User-Agent': 'Twitterbot/1.0' } }), env: { ASSETS: mockAssets } });
+    const e2eHtml = await e2eRes.text();
+    assert.ok(e2eHtml.includes('Encrypted Topic | Octra Forum'));
+    assert.ok(!e2eHtml.includes('ciphertext') && !e2eHtml.includes('secretbody'));
+    assert.ok(e2eHtml.includes('/assets/og-card.png'));
+
+    const humanRes = await onRequest({
+      request: new Request('https://octra.forum/t/2', { headers: { 'User-Agent': 'Mozilla/5.0 Chrome/130.0', 'Sec-Fetch-Dest': 'document' } }),
+      env: { ASSETS: mockAssets }
+    });
+    assert.equal(humanRes.status, 200);
+    assert.ok(humanRes.headers.get('Content-Security-Policy').includes("default-src 'none'"));
+    const humanHtml = await humanRes.text();
+    assert.ok(humanHtml.includes('<title>Octra Forum</title>'));
+
+    const okMedia = await onRequest({ request: new Request(`https://octra.forum/og/media/${rootCircle}/1.webp`), env: { ASSETS: mockAssets } });
+    assert.equal(okMedia.status, 200);
+    assert.equal(okMedia.headers.get('Content-Type'), 'image/webp');
+    assert.equal(okMedia.headers.get('Cross-Origin-Resource-Policy'), 'cross-origin');
+    assert.equal((await okMedia.arrayBuffer()).byteLength, Buffer.from(tinyWebpB64, 'base64').length);
+
+    const badCircle = await onRequest({ request: new Request(`https://octra.forum/og/media/${foreignCircle}/1.webp`), env: { ASSETS: mockAssets } });
+    assert.equal(badCircle.status, 404);
+
+    const badSvg = await onRequest({ request: new Request(`https://octra.forum/og/media/${rootCircle}/2.png`), env: { ASSETS: mockAssets } });
+    assert.equal(badSvg.status, 404);
+
+    privacyMode = 1;
+    const privMedia = await onRequest({ request: new Request(`https://octra.forum/og/media/${rootCircle}/1.webp`), env: { ASSETS: mockAssets } });
+    assert.equal(privMedia.status, 404);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
 });

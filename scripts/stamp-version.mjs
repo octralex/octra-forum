@@ -16,6 +16,20 @@ function sha8(filePath) {
   return crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex').slice(0, 8);
 }
 
+function escAttr(s) {
+  return String(s || '')
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function setMetaTag(html, attr, key, val) {
+  const re = new RegExp(`(<meta\\s+${attr}="${key}"\\s+content=")[^"]*(")`, 'i');
+  const safe = escAttr(val);
+  return html.replace(re, (_, a, b) => `${a}${safe}${b}`);
+}
+
 const preCommit = process.argv.includes('--pre-commit');
 const versionFile = path.join(ROOT, 'VERSION');
 const version = fs.existsSync(versionFile) ? fs.readFileSync(versionFile, 'utf8').trim() : '0.3.25';
@@ -37,16 +51,19 @@ if (fs.existsSync(wasmPath)) {
 
 const cssPath = path.join(ROOT, 'mirror', 'assets', 'style.css');
 const jsPath = path.join(ROOT, 'mirror', 'assets', 'app.js');
+const ogPath = path.join(ROOT, 'mirror', 'assets', 'og-card.png');
 const cssHash = fs.existsSync(cssPath) ? sha8(cssPath) : version;
 const jsHash = fs.existsSync(jsPath) ? sha8(jsPath) : version;
-out.assets = { style_css: cssHash, app_js: jsHash };
+const ogHash = fs.existsSync(ogPath) ? sha8(ogPath) : version;
+out.assets = { style_css: cssHash, app_js: jsHash, og_card: ogHash };
 
 fs.writeFileSync(path.join(ROOT, 'mirror', 'version.json'), JSON.stringify(out, null, 2) + '\n');
 
 const cfgPath = path.join(ROOT, 'mirror', 'forum.config.json');
+let cfg = {};
 let connectOrigins = [];
 if (fs.existsSync(cfgPath)) {
-  const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+  cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
   const urls = [...(cfg.rpc_urls || []), cfg.rpc_url].filter(Boolean);
   const set = new Set();
   for (const u of urls) {
@@ -58,6 +75,15 @@ const connectSrc = ["'self'", ...connectOrigins].join(' ');
 const metaCsp = `default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; connect-src ${connectSrc}; object-src 'none'; base-uri 'none'; form-action 'self'`;
 const headerCsp = `${metaCsp}; frame-ancestors 'none'; upgrade-insecure-requests`;
 
+const siteTitle = String(cfg.title || 'Forum').trim();
+const siteDesc = String(cfg.description || cfg.subtitle || siteTitle).trim();
+const themeColor = String(cfg.theme?.header_bg || '#243f6b').trim();
+const siteOrigin = String(cfg.site_url || '').replace(/\/+$/, '');
+const rawOgImg = String(cfg.og_image || '/assets/og-card.png').trim();
+const ogImgRel = rawOgImg.includes('?') ? rawOgImg : `${rawOgImg}?v=${ogHash}`;
+const ogImgUrl = /^https?:\/\//i.test(ogImgRel) ? ogImgRel : (siteOrigin ? `${siteOrigin}${ogImgRel.startsWith('/') ? '' : '/'}${ogImgRel}` : ogImgRel);
+const siteUrl = siteOrigin ? `${siteOrigin}/` : '/';
+
 const idxPath = path.join(ROOT, 'mirror', 'index.html');
 if (fs.existsSync(idxPath)) {
   let html = fs.readFileSync(idxPath, 'utf8');
@@ -65,8 +91,20 @@ if (fs.existsSync(idxPath)) {
   html = html.replace(/(\/assets\/app\.js)\?v=[^"']+/g, `$1?v=${jsHash}`);
   html = html.replace(
     /(<meta\s+http-equiv="Content-Security-Policy"\s+content=")[^"]*(")/i,
-    `$1${metaCsp}$2`
+    (_, a, b) => `${a}${metaCsp}${b}`
   );
+  html = html.replace(/<title>[^<]*<\/title>/i, () => `<title>${escAttr(siteTitle)}</title>`);
+  html = setMetaTag(html, 'name', 'description', siteDesc);
+  html = setMetaTag(html, 'name', 'theme-color', themeColor);
+  html = setMetaTag(html, 'property', 'og:site_name', siteTitle);
+  html = setMetaTag(html, 'property', 'og:title', siteTitle);
+  html = setMetaTag(html, 'property', 'og:description', siteDesc);
+  html = setMetaTag(html, 'property', 'og:url', siteUrl);
+  html = setMetaTag(html, 'property', 'og:image', ogImgUrl);
+  html = setMetaTag(html, 'property', 'og:image:alt', siteTitle);
+  html = setMetaTag(html, 'name', 'twitter:title', siteTitle);
+  html = setMetaTag(html, 'name', 'twitter:description', siteDesc);
+  html = setMetaTag(html, 'name', 'twitter:image', ogImgUrl);
   fs.writeFileSync(idxPath, html);
 }
 

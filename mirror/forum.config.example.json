@@ -2,6 +2,8 @@
   "title": "Community Forum",
   "subtitle": "Open-Source Onchain Discussion Board",
   "description": "Stateless static interface reading linked WASM Circles directly via JSON-RPC.",
+  "site_url": "https://forum.example",
+  "og_image": "/assets/og-card.png",
   "disclaimer": "Independent open-source interface provided as is, with no warranty, endorsement, or operator liability. All posts and media are submitted independently onchain by users.",
   "source_url": "https://github.com/octralex/octra-forum",
   "network": "mainnet",

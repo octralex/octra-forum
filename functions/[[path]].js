@@ -1,0 +1,428 @@
+const CIRCLE_RE = /^oct[1-9A-HJ-NP-Za-km-z]{40,48}$/;
+const MEDIA_ROUTE_RE = /^\/og\/media\/(oct[1-9A-HJ-NP-Za-km-z]{40,48})\/(\d+)\.(webp|png|jpg|jpeg|gif)$/;
+const KV_MEDIA_RE = /^\/kv\/(\d+)$/;
+const CRAWLER_RE = /bot|crawl|spider|slurp|telegram|twitter|discord|slack|whatsapp|facebookexternalhit|facebot|linkedin|vkshare|pinterest|skypeuripreview|embedly|iframely|opengraph|metainspector|applebot|cardyb|mastodon|synapse|reddit|viber|line\/|micromessenger|snapchat|notion|unfurl|preview|headless|curl|wget|httpie|python-requests|go-http-client/i;
+const ROLE = ['Member', 'Moderator', 'Admin'];
+const MIME_TO_EXT = {
+  'image/webp': 'webp',
+  'image/png': 'png',
+  'image/jpeg': 'jpg',
+  'image/gif': 'gif'
+};
+
+function escAttr(s) {
+  return String(s || '')
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function cleanText(s, maxLen = 160) {
+  const flat = String(s || '').replace(/\s+/g, ' ').trim();
+  if (flat.length <= maxLen) return flat;
+  return flat.slice(0, Math.max(0, maxLen - 3)).trimEnd() + '...';
+}
+
+function stripMarkdown(raw) {
+  return String(raw || '')
+    .replace(/```[a-zA-Z0-9_+-]*[ \t]*\r?\n([\s\S]*?)```/g, (_, code) => ` ${String(code || '').replace(/\s+/g, ' ').trim()} `)
+    .replace(/`([^`\n]+)`/g, '$1')
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '$1')
+    .replace(/\*\*([^*\n]+)\*\*/g, '$1')
+    .replace(/(^|[^*])\*([^*\n]+)\*/g, '$1$2')
+    .replace(/^#{1,3}\s+/gm, '')
+    .replace(/^>\s?/gm, '');
+}
+
+function shortAddr(addr) {
+  const s = String(addr || '');
+  return s.length > 16 ? `${s.slice(0, 8)}...${s.slice(-6)}` : s;
+}
+
+function isEncryptedText(s) {
+  return typeof s === 'string' && (s.startsWith('E2E1:') || s.startsWith('E2E2:'));
+}
+
+function isPreviewClient(request, url) {
+  if (url.searchParams.has('og')) return true;
+  const ua = request.headers.get('user-agent') || '';
+  if (CRAWLER_RE.test(ua)) return true;
+  if (!request.headers.get('sec-fetch-dest') && !/mozilla\/5\.0/i.test(ua)) return true;
+  return false;
+}
+
+function buildSecurityHeaders(cfg, extra = {}) {
+  const urls = [...(Array.isArray(cfg?.rpc_urls) ? cfg.rpc_urls : []), cfg?.rpc_url].filter(Boolean);
+  const origins = new Set();
+  for (const u of urls) {
+    try { origins.add(new URL(u).origin); } catch (_) {}
+  }
+  const connectSrc = ["'self'", ...origins].join(' ');
+  const csp = `default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; connect-src ${connectSrc}; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; upgrade-insecure-requests`;
+  return {
+    'Content-Type': 'text/html; charset=utf-8',
+    'Strict-Transport-Security': 'max-age=31536000; includeSubDomains',
+    'X-Content-Type-Options': 'nosniff',
+    'X-Frame-Options': 'DENY',
+    'Referrer-Policy': 'no-referrer',
+    'Permissions-Policy': 'camera=(), microphone=(), geolocation=(), payment=(), usb=()',
+    'Cross-Origin-Opener-Policy': 'same-origin-allow-popups',
+    'Cross-Origin-Resource-Policy': 'same-origin',
+    'Content-Security-Policy': csp,
+    'Vary': 'User-Agent',
+    ...extra
+  };
+}
+
+function setMetaTag(html, attr, key, val) {
+  const re = new RegExp(`(<meta\\s+${attr}="${key}"\\s+content=")[^"]*(")`, 'i');
+  const safe = escAttr(val);
+  return html.replace(re, (_, a, b) => `${a}${safe}${b}`);
+}
+
+function removeMetaTag(html, attr, key) {
+  const re = new RegExp(`\\n?[ \\t]*<meta\\s+${attr}="${key}"\\s+content="[^"]*">`, 'i');
+  return html.replace(re, '');
+}
+
+function rewriteMeta(html, meta) {
+  let out = html.replace(/<title>[^<]*<\/title>/i, () => `<title>${escAttr(meta.title)}</title>`);
+  out = setMetaTag(out, 'name', 'description', meta.description);
+  out = setMetaTag(out, 'property', 'og:type', meta.type || 'website');
+  out = setMetaTag(out, 'property', 'og:site_name', meta.siteName);
+  out = setMetaTag(out, 'property', 'og:title', meta.title);
+  out = setMetaTag(out, 'property', 'og:description', meta.description);
+  out = setMetaTag(out, 'property', 'og:url', meta.url);
+  out = setMetaTag(out, 'property', 'og:image', meta.image);
+  out = setMetaTag(out, 'property', 'og:image:type', meta.imageType || 'image/png');
+  if (meta.imageWidth && meta.imageHeight) {
+    out = setMetaTag(out, 'property', 'og:image:width', String(meta.imageWidth));
+    out = setMetaTag(out, 'property', 'og:image:height', String(meta.imageHeight));
+  } else {
+    out = removeMetaTag(out, 'property', 'og:image:width');
+    out = removeMetaTag(out, 'property', 'og:image:height');
+  }
+  out = setMetaTag(out, 'property', 'og:image:alt', meta.imageAlt || meta.title);
+  out = setMetaTag(out, 'name', 'twitter:card', meta.card || 'summary_large_image');
+  out = setMetaTag(out, 'name', 'twitter:title', meta.title);
+  out = setMetaTag(out, 'name', 'twitter:description', meta.description);
+  out = setMetaTag(out, 'name', 'twitter:image', meta.image);
+  return out;
+}
+
+function getRpcUrls(cfg) {
+  const list = Array.isArray(cfg?.rpc_urls) && cfg.rpc_urls.length ? cfg.rpc_urls : (cfg?.rpc_url ? [cfg.rpc_url] : []);
+  return list.filter((u) => typeof u === 'string' && /^https?:\/\//i.test(u));
+}
+
+async function rpcViewRaw(rpcUrls, circle, method, params = [], timeoutMs = 2500) {
+  if (!rpcUrls.length || !CIRCLE_RE.test(circle)) return null;
+  const maxAttempts = Math.min(3, Math.max(rpcUrls.length, 2));
+  for (let i = 0; i < maxAttempts; i++) {
+    const endpoint = rpcUrls[i % rpcUrls.length];
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    try {
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'circle_view', params: [circle, method, params] }),
+        signal: ctrl.signal
+      });
+      if (!res.ok) continue;
+      const data = await res.json();
+      if (data?.error) {
+        if (data.error.code === -32005 || data.error.code === -32012) continue;
+        return null;
+      }
+      const r = data?.result;
+      return r && typeof r === 'object' && 'result' in r ? r.result : r;
+    } catch (_) {
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  return null;
+}
+
+async function rpcViewJson(rpcUrls, circle, method, params = [], timeoutMs = 2500) {
+  const raw = await rpcViewRaw(rpcUrls, circle, method, params, timeoutMs);
+  if (raw == null) return null;
+  if (typeof raw === 'string') {
+    try { return JSON.parse(raw); } catch (_) { return null; }
+  }
+  return typeof raw === 'object' ? raw : null;
+}
+
+async function walkShards(rpcUrls, cfg, stopCircle = '') {
+  const root = String(cfg?.root_circle || '').trim();
+  if (!CIRCLE_RE.test(root)) return [];
+  const maxHops = Math.min(64, Math.max(1, Number(cfg?.max_shards_walk) || 64));
+  const out = [];
+  const seen = new Set();
+  let cur = root;
+  for (let i = 0; i < maxHops && cur && !seen.has(cur); i++) {
+    seen.add(cur);
+    const meta = await rpcViewJson(rpcUrls, cur, 'get_meta', [], 2500);
+    if (!meta || typeof meta !== 'object') break;
+    const entry = { index: Number(meta.shard_index) || (i + 1), circle: cur, meta };
+    out.push(entry);
+    if (stopCircle && cur === stopCircle) break;
+    const next = typeof meta.next_circle === 'string' ? meta.next_circle : '';
+    cur = CIRCLE_RE.test(next) ? next : '';
+  }
+  return out;
+}
+
+function b64ToBytes(b64) {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+function parseOnchainMedia(raw) {
+  if (typeof raw !== 'string') return null;
+  const nl = raw.indexOf('\n');
+  if (nl < 1) return null;
+  const ct = raw.slice(0, nl).trim().toLowerCase();
+  const ext = MIME_TO_EXT[ct];
+  if (!ext) return null;
+  return { ct, ext, b64: raw.slice(nl + 1).trim() };
+}
+
+async function loadAssetJson(env, origin, assetPath) {
+  const res = await env.ASSETS.fetch(new Request(`${origin}${assetPath}`, { method: 'GET' }));
+  if (!res.ok) return null;
+  try { return await res.json(); } catch (_) { return null; }
+}
+
+async function handleMediaProxy(context, url, m) {
+  const [, circle, idStr, reqExt] = m;
+  const kvId = Number(idStr);
+  if (!Number.isSafeInteger(kvId) || kvId < 1) return new Response('Not found', { status: 404 });
+
+  const cache = typeof caches !== 'undefined' ? caches.default : null;
+  const cacheKey = new Request(`${url.origin}${url.pathname}`, { method: 'GET' });
+  if (cache) {
+    const cached = await cache.match(cacheKey);
+    if (cached) return context.request.method === 'HEAD' ? new Response(null, { status: cached.status, headers: cached.headers }) : cached;
+  }
+
+  const cfg = await loadAssetJson(context.env, url.origin, '/forum.config.json');
+  const rpcUrls = getRpcUrls(cfg);
+  const shards = await walkShards(rpcUrls, cfg, circle);
+  const found = shards.find((s) => s.circle === circle);
+  if (!found || Number(found.meta?.privacy_mode) === 1) {
+    return new Response('Not found', { status: 404 });
+  }
+
+  const raw = await rpcViewRaw(rpcUrls, circle, 'get_media', [kvId], 3000);
+  const parsed = parseOnchainMedia(raw);
+  if (!parsed) return new Response('Not found', { status: 404 });
+  const normReqExt = reqExt === 'jpeg' ? 'jpg' : reqExt;
+  if (normReqExt !== parsed.ext) return new Response('Not found', { status: 404 });
+
+  let bytes;
+  try { bytes = b64ToBytes(parsed.b64); } catch (_) { return new Response('Not found', { status: 404 }); }
+  if (!bytes.length || bytes.length > 128 * 1024) return new Response('Not found', { status: 404 });
+
+  const headers = {
+    'Content-Type': parsed.ct,
+    'Content-Length': String(bytes.length),
+    'X-Content-Type-Options': 'nosniff',
+    'Content-Security-Policy': "default-src 'none'",
+    'Cross-Origin-Resource-Policy': 'cross-origin',
+    'Cache-Control': 'public, max-age=3600'
+  };
+  const res = new Response(bytes, { status: 200, headers });
+  if (cache && typeof context.waitUntil === 'function') {
+    context.waitUntil(cache.put(cacheKey, res.clone()));
+  }
+  return context.request.method === 'HEAD' ? new Response(null, { status: 200, headers }) : res;
+}
+
+async function resolveRouteMeta(url, cfg, ver) {
+  const origin = String(cfg?.site_url || url.origin).replace(/\/+$/, '');
+  const siteTitle = String(cfg?.title || 'Forum').trim();
+  const siteDesc = String(cfg?.description || cfg?.subtitle || siteTitle).trim();
+  const rawOg = String(cfg?.og_image || '/assets/og-card.png').trim();
+  const ogHash = ver?.assets?.og_card || '';
+  const ogRel = ogHash && !rawOg.includes('?') ? `${rawOg}?v=${ogHash}` : rawOg;
+  const defaultImg = /^https?:\/\//i.test(ogRel) ? ogRel : `${origin}${ogRel.startsWith('/') ? '' : '/'}${ogRel}`;
+
+  const base = {
+    type: 'website',
+    siteName: siteTitle,
+    title: siteTitle,
+    description: siteDesc,
+    url: `${origin}${url.pathname}`,
+    image: defaultImg,
+    imageType: 'image/png',
+    imageWidth: 1200,
+    imageHeight: 630,
+    imageAlt: siteTitle,
+    card: 'summary_large_image'
+  };
+
+  let p = url.pathname || '/';
+  let shardIdx = null;
+  const sm = p.match(/^\/s\/(\d+)(\/.*)?$/);
+  if (sm) {
+    shardIdx = Number(sm[1]);
+    p = sm[2] || '/';
+  }
+
+  const staticPages = {
+    '/faq': [`FAQ | ${siteTitle}`, `Frequently asked questions about ${siteTitle}.`],
+    '/docs': [`Documentation | ${siteTitle}`, `Architecture, protocol details, and usage documentation for ${siteTitle}.`],
+    '/circles': [`Linked Circles | ${siteTitle}`, `Inspect active and archived onchain Circles powering ${siteTitle}.`],
+    '/shards': [`Linked Circles | ${siteTitle}`, `Inspect active and archived onchain Circles powering ${siteTitle}.`],
+    '/users': [`Members | ${siteTitle}`, `Registered accounts, roles, and reputation on ${siteTitle}.`],
+    '/mod': [`Moderation Log | ${siteTitle}`, `Public onchain moderation history and reports on ${siteTitle}.`],
+    '/launch': [`Launch Your Own Forum | ${siteTitle}`, `Deploy an independent onchain discussion forum using linked WASM Circles.`]
+  };
+  if (staticPages[p]) {
+    base.title = staticPages[p][0];
+    base.description = staticPages[p][1];
+    return base;
+  }
+
+  const rpcUrls = getRpcUrls(cfg);
+  const tm = p.match(/^\/t\/(\d+)$/);
+  const cm = p.match(/^\/c\/(\d+)$/);
+  const um = p.match(/^\/u\/(oct[1-9A-HJ-NP-Za-km-z]{40,48})$/);
+  if (!tm && !cm && !um) return base;
+
+  const shards = await walkShards(rpcUrls, cfg);
+  if (!shards.length) return base;
+  const tip = shards[shards.length - 1];
+  const active = shardIdx ? (shards.find((s) => s.index === shardIdx) || tip) : tip;
+  const m = active.meta || {};
+  const cats = Array.isArray(m.categories) && m.categories.length ? m.categories : ['General'];
+  const pmode = Number(m.privacy_mode) || 0;
+  const forumName = String(m.title || siteTitle).trim();
+  base.siteName = forumName;
+
+  if (tm) {
+    const tid = Number(tm[1]);
+    const th = await rpcViewJson(rpcUrls, active.circle, 'get_thread', [tid], 2500);
+    if (!th || typeof th !== 'object') return base;
+    if (pmode === 1 || isEncryptedText(th.title) || isEncryptedText(th.body)) {
+      base.title = `Encrypted Topic | ${forumName}`;
+      base.description = `Passphrase-encrypted discussion on ${forumName}.`;
+      return base;
+    }
+    if (th.hidden) {
+      base.title = `Topic #${tid} | ${forumName}`;
+      base.description = siteDesc;
+      return base;
+    }
+    const tTitle = cleanText(th.title || `Topic #${tid}`, 100);
+    const author = th.author_name ? `@${cleanText(th.author_name, 32)}` : shortAddr(th.author);
+    const board = cleanText(cats[Number(th.cat) || 0] || 'General', 40);
+    const replies = Math.max(0, Number(th.replies) || 0);
+    const stats = `${board} | by ${author} | ${replies} ${replies === 1 ? 'reply' : 'replies'}`;
+    const excerpt = cleanText(stripMarkdown(th.body), 160);
+    base.type = 'article';
+    base.title = `${tTitle} | ${forumName}`;
+    base.description = excerpt ? cleanText(`${stats} - ${excerpt}`, 240) : stats;
+    base.imageAlt = tTitle;
+
+    const mediaPath = typeof th.media === 'string' ? th.media.trim() : '';
+    const km = mediaPath.match(KV_MEDIA_RE);
+    if (km) {
+      const kvId = Number(km[1]);
+      const rawMedia = await rpcViewRaw(rpcUrls, active.circle, 'get_media', [kvId], 1800);
+      const parsed = parseOnchainMedia(rawMedia);
+      if (parsed) {
+        base.image = `${origin}/og/media/${active.circle}/${kvId}.${parsed.ext}`;
+        base.imageType = parsed.ct;
+        base.imageWidth = 0;
+        base.imageHeight = 0;
+      }
+    }
+    return base;
+  }
+
+  if (cm) {
+    const cat = Number(cm[1]);
+    const bName = cleanText(cats[cat] || `Board #${cat}`, 60);
+    const tc = Math.max(0, Number(m.thread_count) || 0);
+    const pc = Math.max(0, Number(m.post_count) || 0);
+    base.title = `${bName} | ${forumName}`;
+    base.description = `Topics in ${bName} on ${forumName} (${tc} topics, ${pc} replies).`;
+    return base;
+  }
+
+  if (um) {
+    const addr = um[1];
+    const u = await rpcViewJson(rpcUrls, active.circle, 'get_user', [addr], 2500);
+    if (!u || !u.exists) {
+      base.title = `${shortAddr(addr)} | ${forumName}`;
+      base.description = `Member profile on ${forumName}.`;
+      return base;
+    }
+    const uname = u.name ? `@${cleanText(u.name, 32)}` : shortAddr(addr);
+    const role = ROLE[Math.max(0, Math.min(2, Number(u.role) || 0))] || 'Member';
+    const posts = Math.max(0, Number(u.posts) || 0);
+    const rep = Number(u.rep) || 0;
+    const bio = cleanText(u.bio, 160);
+    base.type = 'profile';
+    base.title = `${uname} | ${forumName}`;
+    base.description = bio ? cleanText(`${role} on ${forumName} - ${bio}`, 220) : `${role} on ${forumName} | ${posts} posts | Reputation ${rep}`;
+    return base;
+  }
+
+  return base;
+}
+
+export async function onRequest(context) {
+  const { request, env } = context;
+  if (request.method !== 'GET' && request.method !== 'HEAD') {
+    return new Response('Method not allowed', { status: 405, headers: { Allow: 'GET, HEAD' } });
+  }
+
+  const url = new URL(request.url);
+  const mm = url.pathname.match(MEDIA_ROUTE_RE);
+  if (mm) return handleMediaProxy(context, url, mm);
+
+  const [cfg, indexRes] = await Promise.all([
+    loadAssetJson(env, url.origin, '/forum.config.json'),
+    env.ASSETS.fetch(new Request(`${url.origin}/index.html`, { method: 'GET' }))
+  ]);
+
+  if (!indexRes.ok) return new Response('Not found', { status: indexRes.status });
+
+  if (!isPreviewClient(request, url)) {
+    const headers = buildSecurityHeaders(cfg, { 'Cache-Control': 'no-cache' });
+    return new Response(request.method === 'HEAD' ? null : indexRes.body, { status: 200, headers });
+  }
+
+  const cache = typeof caches !== 'undefined' ? caches.default : null;
+  const bypassCache = url.searchParams.has('og');
+  const cacheKey = new Request(`${url.origin}/__og_v1${url.pathname}`, { method: 'GET' });
+  if (cache && !bypassCache) {
+    const cached = await cache.match(cacheKey);
+    if (cached) return request.method === 'HEAD' ? new Response(null, { status: cached.status, headers: cached.headers }) : cached;
+  }
+
+  const [ver, baseHtml] = await Promise.all([
+    loadAssetJson(env, url.origin, '/version.json'),
+    indexRes.text()
+  ]);
+
+  let html = baseHtml;
+  try {
+    const meta = await resolveRouteMeta(url, cfg || {}, ver || {});
+    html = rewriteMeta(baseHtml, meta);
+  } catch (_) {}
+
+  const headers = buildSecurityHeaders(cfg, { 'Cache-Control': 'public, max-age=60' });
+  const res = new Response(html, { status: 200, headers });
+  if (cache && !bypassCache && typeof context.waitUntil === 'function') {
+    context.waitUntil(cache.put(cacheKey, res.clone()));
+  }
+  return request.method === 'HEAD' ? new Response(null, { status: 200, headers }) : res;
+}

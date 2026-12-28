@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "include": [
+    "/t/*",
+    "/c/*",
+    "/u/*",
+    "/s/*",
+    "/og/*",
+    "/faq",
+    "/docs",
+    "/circles",
+    "/shards",
+    "/users",
+    "/mod",
+    "/launch"
+  ],
+  "exclude": [
+    "/assets/*"
+  ]
+}
