@@ -61,7 +61,7 @@
     },
     {
       "q": "how do roles, moderation, and linked circles work?",
-      "a": "forum owners and admins can configure onchain posting limits, create boards, pin topics, promote moderators or admins, and ban abusive accounts. every moderation action (including moderator edits) is recorded permanently in the public moderation log. hiding posts is cosmetic in the UI since historical chain data remains on the ledger. when a circle nears its storage budget, the owner performs a two-phase rollover that migrates policies, roles, bans, and accounts to a new linked circle while older history stays readable in the circles tab."
+      "a": "forum owners and admins can configure onchain posting limits, create boards, pin topics, promote moderators or admins, and ban abusive accounts. only the original author can edit a post. every moderation action is recorded permanently in the public moderation log. hiding posts is cosmetic in the UI since historical chain data remains on the ledger. when a circle nears its storage budget, the owner performs a two-phase rollover that migrates policies, roles, bans, and accounts to a new linked circle while older history stays readable in the circles tab."
     }
   ]
 }

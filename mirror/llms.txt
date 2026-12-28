@@ -44,7 +44,7 @@ Methods:
 - `set_profile(name, bio)`
 - `create_thread(cat, title, body, media)`
 - `create_reply(tid, parent_seq, body, media)`
-- `edit_post(tt, tid, seq, title, body, media)` (moderator edits are logged in `get_mod_log`)
+- `edit_post(tt, tid, seq, title, body, media)` (author-only)
 - `vote(tt, tid, seq, delta)` where `delta` is `-1`, `0`, or `1` (32-bucket hash-sharded per post)
 - `tip(tt, tid, seq)` with native value attached in transaction `amount` (`oct_transfer` executes before KV accounting)
 - `flag(tt, tid, seq, reason)`

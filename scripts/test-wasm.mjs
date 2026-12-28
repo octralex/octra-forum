@@ -474,7 +474,7 @@ test('tip transfer happens before KV writes, rollback on failure, owner sweep', 
   assert.deepEqual(h.transfers[1], { to: OWNER, amount: 10000 });
 });
 
-test('mod edit logging, role ban hierarchy, zero storage drift, corrupt bucket abort', () => {
+test('author-only post edits, mod log, role ban hierarchy, zero storage drift, corrupt bucket abort', () => {
   const h = new MockHost();
   assert.equal(h.update(OWNER, 'init', ['Mod', '', 'General']).code, 0);
   assert.equal(h.update(OWNER, 'set_role', [ADMIN, 2]).code, 0);
@@ -483,9 +483,14 @@ test('mod edit logging, role ban hierarchy, zero storage drift, corrupt bucket a
   assert.equal(h.update(ALICE, 'create_thread', [0, 'Orig', 'Body', '']).code, 0);
   assert.equal(h.update(ALICE, 'create_reply', [1, 0, 'Reply1', '']).code, 0);
 
-  assert.equal(h.update(MOD1, 'edit_post', [0, 1, 0, '', 'Moderated body', '']).code, 0);
+  assert.equal(h.update(MOD1, 'edit_post', [0, 1, 0, '', 'Moderated body', '']).code, 152);
+  assert.equal(h.update(ADMIN, 'edit_post', [0, 1, 0, '', 'Admin body', '']).code, 152);
+  assert.equal(h.update(OWNER, 'edit_post', [1, 1, 1, '', 'Owner reply edit', '']).code, 152);
+  assert.equal(h.update(ALICE, 'edit_post', [0, 1, 0, '', 'Author edited body', '']).code, 0);
+  assert.equal(h.update(ALICE, 'edit_post', [1, 1, 1, '', 'Author edited reply', '']).code, 0);
+  assert.equal(h.update(MOD1, 'mod_action', ['pin', 1, 0, 'featured']).code, 0);
   const logs = h.viewJson('get_mod_log', [0, 10]).logs;
-  assert.equal(logs[0].action, 'edit');
+  assert.equal(logs[0].action, 'pin');
   assert.equal(logs[0].target, '1');
 
   assert.equal(h.update(MOD1, 'set_ban', [MOD2, 1, 'peer']).code, 212);

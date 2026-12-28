@@ -2774,8 +2774,8 @@
     const key = `${circle}:${tid}:${total}`;
     if (st.lastReplyCache.has(key)) return st.lastReplyCache.get(key);
     try {
-      const off = Math.max(0, total - 5);
-      const rpRaw = await view(circle, 'get_replies', [tid, off, 5]);
+      const off = Math.max(0, total - 15);
+      const rpRaw = await view(circle, 'get_replies', [tid, off, 15]);
       const list = Array.isArray(rpRaw?.replies) ? rpRaw.replies.map(normReply).filter(Boolean) : [];
       let picked = null;
       for (let i = list.length - 1; i >= 0; i--) {
@@ -3195,7 +3195,7 @@
     const postMap = new Map();
     const buildPost = (opts) => {
       const isOwn = Boolean(eff && eff === opts.author);
-      const canEdit = writable && eff && (isOwn || isMod) && (!th.locked || isMod) && !opts.hidden && opts.decryptOk;
+      const canEdit = writable && isOwn && (!th.locked || isMod) && !opts.hidden && opts.decryptOk;
       const canHide = isMod;
       const pKey = `${opts.tt}:${opts.tid}:${opts.seq}`;
       postMap.set(pKey, opts);
@@ -3268,7 +3268,13 @@
     });
 
     for (const r of replies) {
-      const decBody = r.hidden ? { text: '[hidden by moderator]', ok: false, plaintext: false } : await e2eDecrypt(r.body, route.active.circle, r.author, 'body');
+      if (r.hidden) {
+        if (isMod) {
+          html += `<div class="hidden-post-bar"><span>Reply #${r.seq} hidden by moderator (epoch ${r.created})</span>${writable ? `<button type="button" class="btn btn-sm" data-act="mod" data-mact="unhide" data-a1="${th.tid}" data-a2="${r.seq}">Unhide</button>` : ''}</div>`;
+        }
+        continue;
+      }
+      const decBody = await e2eDecrypt(r.body, route.active.circle, r.author, 'body');
       html += buildPost({
         tt: 1, tid: th.tid, seq: r.seq, nested: r.parent > 0,
         headLeft: `Reply #${r.seq}${r.parent ? ` -> #${r.parent}` : ''} | epoch ${r.created}${r.edited ? ` (edited ${r.edited})` : ''}`,
@@ -3426,7 +3432,10 @@
             return flashBanner('tx-banner', st.e2eWarn || 'Unlock passphrase first.', 'err');
           }
           const postMeta = postMap.get(editSave);
-          const aadAuthor = postMeta?.author || st.account.address;
+          if (!postMeta || postMeta.author !== st.account.address) {
+            return flashBanner('tx-banner', 'Only the original author can edit a post.', 'err');
+          }
+          const aadAuthor = postMeta.author;
           const title = rawTitle && m.privacy_mode === 1 ? await e2eEncrypt(rawTitle, route.active.circle, aadAuthor, 'title') : rawTitle;
           const body = m.privacy_mode === 1 ? await e2eEncrypt(rawBody, route.active.circle, aadAuthor, 'body') : rawBody;
           btn.disabled = true;
@@ -4136,7 +4145,7 @@
       },
       {
         q: 'How do roles, moderation, and linked circles work?',
-        a: 'Forum owners and admins can configure onchain posting limits, create boards, pin topics, promote moderators or admins, and ban abusive accounts. Every moderation action (including moderator edits) is recorded permanently in the public Moderation Log. Note that hiding a post is cosmetic in the UI, as historical chain data remains on the ledger. When a circle approaches its storage budget, the circle owner rolls over via two-phase spawn/migrate/seal so older history stays readable in the Circles tab.'
+        a: 'Forum owners and admins can configure onchain posting limits, create boards, pin topics, promote moderators or admins, and ban abusive accounts. Only the original author can edit a post. Every moderation action is recorded permanently in the public Moderation Log. Note that hiding a post is cosmetic in the UI, as historical chain data remains on the ledger. When a circle approaches its storage budget, the circle owner rolls over via two-phase spawn/migrate/seal so older history stays readable in the Circles tab.'
       }
     ];
 

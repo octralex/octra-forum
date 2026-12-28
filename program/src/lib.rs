@@ -1399,16 +1399,14 @@ fn handle_update() {
             if !ok() || !enforce_policy(u, ep, 5, !sl_empty(media)) { return; }
             if !is_valid_media(media) { return err(150); }
             let is_mod = u.role >= 1;
-            let mut mod_edited = false;
             if tt == 0 {
                 if !load_thread(tid) { return err(151); }
                 let t = thr_mut();
-                if !sl_eq(t.author, caller) && !is_mod { return err(152); }
+                if !sl_eq(t.author, caller) { return err(152); }
                 if (t.flags & 5) != 0 && !is_mod { return err(153); }
                 let (mt, mb) = if m.privacy_mode == 1 { (512, 6144) } else { (140, 4096) };
                 if sl_empty(body) || sl_len(body) > mb || (!sl_empty(title) && sl_len(title) > mt) { return err(154); }
                 if m.privacy_mode == 1 && (!is_e2e_ct(body) || (!sl_empty(title) && !is_e2e_ct(title))) { return err(133); }
-                mod_edited = !sl_eq(t.author, caller);
                 if !sl_empty(title) { t.title = title; }
                 t.body = body; t.media = media; t.edited = ep;
                 if !save_thread() { return; }
@@ -1424,21 +1422,14 @@ fn handle_update() {
                 let mut found = false;
                 for it in replies_mut(cnt as usize).iter_mut() {
                     if it.seq == seq {
-                        if !sl_eq(it.author, caller) && !is_mod { return err(152); }
+                        if !sl_eq(it.author, caller) { return err(152); }
                         if it.hidden && !is_mod { return err(153); }
-                        mod_edited = !sl_eq(it.author, caller);
                         it.body = body; it.media = media; it.edited = ep; found = true; break;
                     }
                 }
                 if !found { return err(156); }
                 if !save_replies_bucket(tid, bucket, cnt as usize) { return; }
             } else { return err(157); }
-            if mod_edited {
-                w_new(); w_dec(tid as u64);
-                if tt == 1 { w_u8(b':'); w_dec(seq as u64); }
-                let tgt = w_cur();
-                if !append_mod_log(ep, c_sl(c"edit".as_ptr()), tgt, caller, EMPTY) { return; }
-            }
             emit_ev(c"PostEdited".as_ptr(), caller); finish_bool();
         }
 
