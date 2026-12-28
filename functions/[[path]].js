@@ -225,11 +225,20 @@ function getRpcTargets(cfg, env = null) {
 
 async function rpcPostUpstream(targets, payload, opts = {}) {
   const isSubmit = opts.isSubmit === true;
-  const timeoutMs = opts.timeoutMs || (isSubmit ? 12000 : 4000);
-  const maxAttempts = isSubmit ? Math.max(1, targets.length) : Math.max(targets.length * 2, 6);
+  const timeoutMs = opts.timeoutMs || (isSubmit ? 12000 : 3500);
+  const seq = [];
+  if (targets.length === 1) {
+    const n = isSubmit ? 1 : 3;
+    for (let i = 0; i < n; i++) seq.push(targets[0]);
+  } else if (isSubmit) {
+    seq.push(...targets);
+  } else {
+    seq.push(targets[0], targets[0], targets[1], targets[0]);
+  }
+  const maxAttempts = seq.length;
   let lastErr = null;
   for (let i = 0; i < maxAttempts; i++) {
-    const target = targets[i % targets.length];
+    const target = seq[i];
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), timeoutMs);
     const headers = { 'Content-Type': 'application/json' };

@@ -1193,18 +1193,22 @@
 
   async function rpcCall(method, params = [], opts = null) {
     const urls = st.cfg.rpc_urls?.length ? st.cfg.rpc_urls : [st.cfg.rpc_url];
-    const defaultMax = (method === 'octra_submit' || method === 'octra_submitBatch') ? 1 : Math.max(urls.length * 2, 8);
+    const isWrite = method === 'octra_submit' || method === 'octra_submitBatch';
+    const defaultMax = isWrite ? 1 : Math.min(6, Math.max(urls.length * 2, 4));
     const maxAttempts = opts?.maxAttempts ? Math.max(1, num(opts.maxAttempts, 1)) : defaultMax;
+    const timeoutMs = isWrite ? 15000 : 6000;
     const headers = { 'Content-Type': 'application/json' };
     if (opts?.fresh) headers['X-Fresh'] = '1';
     let lastErr;
     await acquireRpcSlot();
     try {
       for (let i = 0; i < maxAttempts; i++) {
-        const idx = (st.rpcIdx + i) % urls.length;
+        const idx = urls.length > 1
+          ? (i < 2 ? 0 : ((i - 1) % urls.length))
+          : 0;
         try {
           const ctrl = new AbortController();
-          const timer = setTimeout(() => ctrl.abort(), 15000);
+          const timer = setTimeout(() => ctrl.abort(), timeoutMs);
           let res;
           let data;
           try {
@@ -1249,7 +1253,6 @@
             perm.rpcCode = code;
             throw perm;
           }
-          st.rpcIdx = idx;
           if (opts?.meta) {
             opts.meta.fetchedAt = Number(res.headers.get('x-rpc-fetched') || 0);
             opts.meta.cache = res.headers.get('x-rpc-cache') || '';
@@ -1294,7 +1297,7 @@
     const ttl = num(st.cfg?.cache_ttl_ms, 30000);
     const fpMismatch = Boolean(curFp && hit && hit.fp && hit.fp !== curFp);
     const isArchived = st.shards.some((s) => s.circle === circle && s.meta?.archived);
-    if (!fresh && hit && !fpMismatch && ((isArchived && curFp && hit.fp === curFp) || now - hit.ts < ttl)) return hit.val;
+    if (!fresh && hit && !fpMismatch && ((isArchived && curFp && hit.fp === curFp) || st.usingSnapshot || now - hit.ts < ttl)) return hit.val;
     if (!fresh && viewInflight.has(key)) return viewInflight.get(key);
     const useFresh = fresh || Date.now() < (st.circleFreshUntil.get(circle) || 0);
     const p = runCircleViewQueued(circle, async () => {
@@ -1326,7 +1329,7 @@
     const fpMismatch = Boolean(curFp && hit && hit.fp && hit.fp !== curFp);
     const isArchived = st.shards.some((s) => s.circle === circle && s.meta?.archived);
     const immutableByFp = method !== 'get_meta' && isArchived && Boolean(curFp && hit && hit.fp === curFp);
-    if (!fresh && hit && !fpMismatch && (immutableByFp || now - hit.ts < ttl)) return hit.val;
+    if (!fresh && hit && !fpMismatch && (immutableByFp || st.usingSnapshot || now - hit.ts < ttl)) return hit.val;
     if (!fresh && viewInflight.has(key)) return viewInflight.get(key);
     const useFresh = fresh || (method !== 'get_media' && Date.now() < (st.circleFreshUntil.get(circle) || 0));
     const p = runCircleViewQueued(circle, async () => {
@@ -6282,31 +6285,68 @@
       }
       loadPersistentCaches();
       await restoreSession();
+      let bootSnapTs = 0;
       try {
-        await walkShards();
-      } catch (bootErr) {
-        let restored = false;
-        try {
-          const snap = JSON.parse(localStorage.getItem(snapStoreKey()) || 'null');
-          if (snap && Array.isArray(snap.shards) && snap.shards.length) {
-            st.shards = snap.shards;
-            for (const s of st.shards) st.circleFp.set(s.circle, metaFingerprint(s.meta));
-            st.usingSnapshot = true;
-            restored = true;
+        const snap = JSON.parse(localStorage.getItem(snapStoreKey()) || 'null');
+        if (
+          snap &&
+          Array.isArray(snap.shards) &&
+          snap.shards.length &&
+          snap.shards[0]?.circle === st.rootCircle &&
+          snap.shards.every((s) => num(s?.meta?.privacy_mode) === 0)
+        ) {
+          st.shards = snap.shards;
+          for (const s of st.shards) st.circleFp.set(s.circle, metaFingerprint(s.meta));
+          st.active = st.shards[st.shards.length - 1];
+          st.liveFp = metaFingerprint(st.active?.meta);
+          st.usingSnapshot = true;
+          bootSnapTs = num(snap.ts, 0);
+        }
+      } catch (_) {}
+
+      if (st.usingSnapshot) {
+        if (st.account.signedIn) updateHeaderButton().catch(() => {});
+        await render();
+        startLivePoll();
+        (async () => {
+          st.liveBusy = true;
+          try {
+            const prevFp = st.liveFp;
+            await walkShards(true);
+            st.active = st.shards[st.shards.length - 1];
+            const nextFp = metaFingerprint(st.active?.meta);
+            st.liveFp = nextFp;
+            await refreshAccountContext();
+            refreshOraclePrice().catch(() => {});
+            const staleSnap = !bootSnapTs || (Date.now() - bootSnapTs > num(st.cfg?.cache_ttl_ms, 30000));
+            if ((nextFp !== prevFp || staleSnap) && !isUserBusy()) {
+              evictCircleViews(st.active.circle);
+              const y = window.scrollY;
+              await render();
+              window.scrollTo(0, y);
+            } else {
+              renderChrome(parseRoute());
+            }
+            if (st.account.signedIn) {
+              getRuntimeVersion().then(() => resolveFee('circle_call', 10000)).catch(() => {});
+            }
+          } catch (_) {
             flashBanner('tx-banner', 'RPC busy, showing cached snapshot while reconnecting in background...');
-            setTimeout(() => checkLiveUpdates(), 2500);
+          } finally {
+            st.liveBusy = false;
           }
-        } catch (_) {}
-        if (!restored) throw bootErr;
-      }
-      st.active = st.shards[st.shards.length - 1];
-      st.liveFp = metaFingerprint(st.active?.meta);
-      await refreshAccountContext();
-      refreshOraclePrice().catch(() => {});
-      await render();
-      startLivePoll();
-      if (st.account.signedIn) {
-        getRuntimeVersion().then(() => resolveFee('circle_call', 10000)).catch(() => {});
+        })();
+      } else {
+        await walkShards();
+        st.active = st.shards[st.shards.length - 1];
+        st.liveFp = metaFingerprint(st.active?.meta);
+        await refreshAccountContext();
+        refreshOraclePrice().catch(() => {});
+        await render();
+        startLivePoll();
+        if (st.account.signedIn) {
+          getRuntimeVersion().then(() => resolveFee('circle_call', 10000)).catch(() => {});
+        }
       }
     } catch (err) {
       $('app').innerHTML = `<div class="box">Failed to boot client: ${esc(err.message || err)}</div>`;

@@ -1013,6 +1013,7 @@ test('edge /rpc proxy enforces allowlist, caches reads, uses private upstream wi
     assert.equal(batchBody.result.results[2].tx_hash, 'batchhash2');
 
     failPrimary = false;
+    const b1Ts = Date.now();
     const b1 = await onRequest({
       request: new Request('https://octra.forum/rpc', {
         method: 'POST',
@@ -1049,6 +1050,8 @@ test('edge /rpc proxy enforces allowlist, caches reads, uses private upstream wi
     assert.equal(bFreshBusy.headers.get('X-RPC-Cache'), 'MISS-ERR');
     assert.equal((await bFreshBusy.json()).error.code, -32005);
 
+    const waitStale = Math.max(0, 4100 - (Date.now() - b1Ts));
+    if (waitStale > 0) await new Promise((r) => setTimeout(r, waitStale));
     const bStale = await onRequest({
       request: new Request('https://octra.forum/rpc', {
         method: 'POST',
