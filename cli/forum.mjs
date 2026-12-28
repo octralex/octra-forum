@@ -543,7 +543,7 @@ export function classifyRolloverTarget(tipCircle, tipMeta, prevMeta, optsNext = 
         mode: 'refuse_completed',
         parentCircle: tipMeta.prev_circle,
         nextId: tipCircle,
-        error: 'child circle already completed rollover (mod_count > 0 or thread_count > 0); refusing to overwrite live state from archived parent (pass --allow-legacy-resume only for pre-v2.7 children)'
+        error: 'child circle already completed rollover (mod_count > 0 or thread_count > 0), refusing to overwrite live state from archived parent (pass --allow-legacy-resume only for pre-v2.7 children)'
       };
     }
     if (!optsNext && untouchedChild) {
@@ -616,7 +616,7 @@ writes (requires --wallet <json> [--account <name>]):
   config --title "..." [--desc "..."] [--cats "..."]
   index-boards [start_tid] [count] | index-users <csv> | sweep <to_addr> --amount <oct> | --amount-raw <micro> | seal-next <next_circle>
   upload-asset <remote_path> <local_file> | upload-media <local_image_file> | upload-sealed <remote_path> <local_file> [--key-id k1] [--padding 4k]
-  rollover [--next <existing_child>] [--wasm dist/forum.wasm] [--ui circle|none] [--max-storage-cost N] [--max-bytes N] [--max-entries N] [--force]
+  rollover [--next <existing_child>] [--allow-legacy-resume] [--wasm dist/forum.wasm] [--ui circle|none] [--max-storage-cost N] [--max-bytes N] [--max-entries N] [--force]
 
 passphrase: set OCTRA_FORUM_PASSPHRASE env var (recommended) or pass --passphrase "..."
 global flags: --rpc <url> --circle <oct...> --config <path> --wallet <path> --account <key> --ou <n> --exact`);
@@ -944,7 +944,6 @@ global flags: --rpc <url> --circle <oct...> --config <path> --wallet <path> --ac
     let nextId = plan.nextId;
     let meta = parentCircle === target ? tipMeta : prevMeta;
 
-    // Also guard explicit --exact --circle <archived_parent> --next <finished_child>
     if (nextId && meta.archived && meta.next_circle === nextId) {
       const cm = await rpc.viewJson(nextId, 'get_meta', [], signer);
       if (!cm.read_only) {
@@ -952,7 +951,7 @@ global flags: --rpc <url> --circle <oct...> --config <path> --wallet <path> --ac
         return;
       }
       if ((Number(cm.mod_count || 0) > 0 || Number(cm.thread_count || 0) > 0) && !opts['allow-legacy-resume']) {
-        print({ ok: false, action: 'refuse_completed', prev_circle: parentCircle, next_circle: nextId, error: 'child circle already completed rollover (mod_count > 0 or thread_count > 0); refusing to overwrite live state from archived parent' });
+        print({ ok: false, action: 'refuse_completed', prev_circle: parentCircle, next_circle: nextId, error: 'child circle already completed rollover (mod_count > 0 or thread_count > 0), refusing to overwrite live state from archived parent' });
         process.exit(1);
       }
     }
@@ -970,7 +969,6 @@ global flags: --rpc <url> --circle <oct...> --config <path> --wallet <path> --ac
     }
     const report = { ok: false, prev_circle: parentCircle, next_circle: '', stages: {} };
 
-    // Stage 1: spawn successor (parent stays unarchived until final seal_next!)
     if (!nextId) {
       const wasmPath = opts.wasm || path.join(ROOT, 'dist', 'forum.wasm');
       const codeB64 = fs.readFileSync(wasmPath).toString('base64');
@@ -986,7 +984,6 @@ global flags: --rpc <url> --circle <oct...> --config <path> --wallet <path> --ac
     if (!CIRCLE_RE.test(nextId)) throw new Error(`invalid successor circle id: ${nextId}`);
     report.next_circle = nextId;
 
-    // Stage 2: initialize successor atomically in read_only mode (v2.7 sets flags=4 inside init when prev_circle != "")
     let childMeta = await rpc.viewJson(nextId, 'get_meta', [], signer).catch(() => null);
     if (!childMeta || !childMeta.initialized) {
       const init = await signer.circleCall(nextId, 'init', [
@@ -1016,7 +1013,6 @@ global flags: --rpc <url> --circle <oct...> --config <path> --wallet <path> --ac
       process.exit(1);
     }
 
-    // Stage 3: verify atomic read_only migration lock (lock explicitly if resuming an older pre-v2.7 child)
     if (!childMeta.read_only) {
       const lockRes = await signer.circleCall(nextId, 'set_policy', [
         Number(meta.reg_cooldown || 0),
@@ -1039,7 +1035,6 @@ global flags: --rpc <url> --circle <oct...> --config <path> --wallet <path> --ac
       report.stages.lock_child = { ok: true, atomic_init_lock: true };
     }
 
-    // Stage 4: upload onchain UI assets (skip plaintext UI for mode-1 E2E circles; fail if dir missing/empty)
     if (opts.ui !== 'none' && Number(meta.privacy_mode || 0) !== 1) {
       const uiDir = opts.ui && opts.ui !== true ? opts.ui : path.join(ROOT, 'circle');
       const sOpts = meta.privacy_mode === 2
@@ -1112,13 +1107,11 @@ global flags: --rpc <url> --circle <oct...> --config <path> --wallet <path> --ac
       return { ok: true, count: migrated.length, migrated };
     };
 
-    // Stage 5: initial user migration while parent is still live (skip if parent already sealed on resume)
     if (!meta.archived || meta.next_circle !== nextId) {
       const mig1 = await migrateAllUsers(meta, false, false);
       report.stages.migrate_users = { ok: mig1.ok, count: mig1.count || mig1.migrated.length };
       if (!mig1.ok) { report.stages.migrate_users = mig1; print(report); process.exit(1); }
 
-      // Stage 6: seal and archive parent BEFORE lifting child read_only so parent state freezes cleanly
       const seal = await signer.circleCall(parentCircle, 'seal_next', [nextId], ou);
       report.stages.seal = seal;
       if (!seal.ok) { print(report); process.exit(1); }
@@ -1133,12 +1126,10 @@ global flags: --rpc <url> --circle <oct...> --config <path> --wallet <path> --ac
       process.exit(1);
     }
 
-    // Stage 7: final reconciliation pass from frozen parent with full read-back parity verification
     const mig2 = await migrateAllUsers(parentFrozen, true, true);
     report.stages.reconcile_users = { ok: mig2.ok, count: mig2.count || mig2.migrated.length };
     if (!mig2.ok) { report.stages.reconcile_users = mig2; print(report); process.exit(1); }
 
-    // Stage 8: lift read_only by restoring exact frozen parent policy and verify read-back
     const pFlags = (parentFrozen.media_enabled === false ? 1 : 0) | (parentFrozen.reg_paused ? 2 : 0) | (parentFrozen.read_only ? 4 : 0);
     const polRes = await signer.circleCall(nextId, 'set_policy', [
       Number(parentFrozen.reg_cooldown || 0),

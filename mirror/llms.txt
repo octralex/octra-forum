@@ -57,6 +57,6 @@ Methods:
 Privacy Modes:
 - `privacy_mode = 0`: Public forum (`gateway_allowed`, `public_resources`)
 - `privacy_mode = 1`: Multi-user passphrase-encrypted private forum (onchain-enforced `E2E2:`/`E2E1:` AES-256-GCM + `application/octet-stream` media, optional member allowlist)
-- `privacy_mode = 2`: Passphrase-sealed Circle (`privacy_class: "sealed"`, `browser_mode: "native_sealed"`, `resource_mode: "sealed_read"`, `OCRS1` encrypted assets; note that `circle_call` parameters remain visible onchain unless encrypted client-side)
+- `privacy_mode = 2`: Passphrase-sealed Circle (`privacy_class: "sealed"`, `browser_mode: "native_sealed"`, `resource_mode: "sealed_read"`, `OCRS1` encrypted assets, noting that `circle_call` parameters remain visible onchain unless encrypted client-side)
 
 Note: Octra mempool rejects raw HTML tags inside `circle_call` string params. Send plain text or markdown without raw HTML tags.

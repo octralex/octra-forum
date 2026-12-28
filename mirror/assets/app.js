@@ -529,7 +529,7 @@
 
   const WASM_ERR = {
     61: 'Forum metadata appears corrupted onchain.',
-    62: 'Storage bucket failed integrity check; write aborted.',
+    62: 'Storage bucket failed integrity check, write aborted.',
     100: 'Forum is not initialized.',
     101: 'This circle is archived and read-only.',
     103: 'Your account is banned from posting on this forum.',
@@ -567,7 +567,7 @@
     256: 'Image uploads are currently disabled by an admin.',
     257: 'Insufficient reputation to vote on posts.',
     258: 'Image exceeds the admin maximum size limit.',
-    259: 'Board index rebuild is in progress; retry once complete.'
+    259: 'Board index rebuild is in progress, retry once complete.'
   };
 
   function formatRpcError(e, fallback = 'request failed') {
@@ -626,7 +626,6 @@
     return parts.join(' ');
   }
 
-  // Bounded concurrency queue + exponential backoff + deadline for RPC calls
   let rpcInFlight = 0;
   const rpcWaiters = [];
   const MAX_RPC_CONC = 4;
@@ -731,8 +730,6 @@
     return val;
   }
 
-  // Oldest-circle-first for handles so rollover squatters cannot hijack usernames;
-  // newest-circle-first for updated password vaults of that exact canonical poster address.
   async function findAccount(query, fresh = false) {
     const trimmed = String(query || '').trim();
     const key = trimmed.toLowerCase();
@@ -755,7 +752,6 @@
           const acc = await view(st.shards[i].circle, 'get_account', [trimmed], fresh);
           if (acc && acc.exists && CIRCLE_RE.test(acc.poster || '')) {
             canonical = acc;
-            // Check newer circles for updated vault belonging to the SAME poster address
             for (let j = st.shards.length - 1; j > i; j--) {
               try {
                 const newer = await view(st.shards[j].circle, 'get_account', [acc.poster], fresh);
@@ -890,7 +886,7 @@
           const pref = el.getAttribute('data-bal-prefix') || '';
           el.textContent = `${pref}${txt}`;
           if (info.hasFunders) {
-            el.title = `Combined balance (forum + ${info.funders.length} funding sender${info.funders.length > 1 ? 's' : ''}: ${info.funders.map((f) => shortAddr(f.addr)).join(', ')} — informational, self-custody wallets only)`;
+            el.title = `Combined balance (forum + ${info.funders.length} funding sender${info.funders.length > 1 ? 's' : ''}: ${info.funders.map((f) => shortAddr(f.addr)).join(', ')}, informational, self-custody wallets only)`;
           } else {
             el.title = 'Forum wallet balance';
           }
@@ -999,7 +995,7 @@
       }
     }
     if (opType === 'circle_call' && lastTx?.status === 'confirmed') {
-      throw new Error(`Execution receipt unavailable for ${txHash.slice(0, 12)}... (confirmation status unknown — check transaction before retrying).`);
+      throw new Error(`Execution receipt unavailable for ${txHash.slice(0, 12)}... (confirmation status unknown, check transaction before retrying).`);
     }
     throw new Error(`Transaction ${txHash.slice(0, 12)}... is still pending confirmation.`);
   }
@@ -1325,10 +1321,10 @@
               const chk = await e2eDecrypt(t.title, route.active.circle, t.author, 'title');
               if (chk.ok) { anyOk = true; break; }
             }
-            st.e2eWarn = anyOk ? '' : 'Warning: passphrase did not decrypt existing topics — verify before posting.';
+            st.e2eWarn = anyOk ? '' : 'Warning: passphrase did not decrypt existing topics. Verify before posting.';
           }
         } catch (_) {
-          st.e2eWarn = 'Warning: could not verify passphrase against existing topics (RPC error) — retry unlock before posting.';
+          st.e2eWarn = 'Warning: could not verify passphrase against existing topics (RPC error). Retry unlock before posting.';
         }
         render();
       };
@@ -1390,7 +1386,7 @@
     } else if (m.archived && m.next_circle) {
       flashBanner('shard-banner', `Viewing archived circle #${route.active.index}. New posts go to active circle #${route.tip.index} (${route.tip.circle}).`);
     } else if (st.customCircle) {
-      flashBanner('shard-banner', `Viewing external custom circle ${st.customCircle}. Sessions are isolated per circle; verify circle ID before signing transactions.`);
+      flashBanner('shard-banner', `Viewing external custom circle ${st.customCircle}. Sessions are isolated per circle. Verify circle ID before signing transactions.`);
     } else {
       flashBanner('shard-banner', '');
     }
@@ -1484,7 +1480,7 @@
           return flashBanner('tx-banner', 'Title (max 140 UTF-8 bytes) or body (max 4096 UTF-8 bytes) is too long.', 'err');
         }
         if (m.privacy_mode === 1 && (!st.e2eKey || st.e2eWarn)) {
-          return flashBanner('tx-banner', st.e2eWarn ? 'Passphrase did not decrypt existing topics — unlock with the correct passphrase before posting.' : 'Unlock the forum passphrase first.', 'err');
+          return flashBanner('tx-banner', st.e2eWarn || 'Unlock the forum passphrase first.', 'err');
         }
         try {
           sBtn.disabled = true;
@@ -1538,7 +1534,6 @@
 
     let boardList = Array.isArray(boardsRes?.boards) ? boardsRes.boards : null;
     if (!boardList) {
-      // Fallback for older circles without get_boards (sequential to avoid burst limits)
       boardList = [];
       for (let i = 0; i < cats.length; i++) {
         const p = await view(route.active.circle, 'get_threads', [i, 1, 1]).catch(() => ({ total: 0, threads: [] }));
@@ -1654,7 +1649,7 @@
     const buildPost = (opts) => {
       const isOwn = Boolean(eff && eff === opts.author);
       const canEdit = writable && eff && (isOwn || isMod) && (!th.locked || isMod) && !opts.hidden && opts.decryptOk;
-      const canHide = isMod; // Hide/unhide works even on archived circles (v2.5)
+      const canHide = isMod;
       const pKey = `${opts.tt}:${opts.tid}:${opts.seq}`;
       postMap.set(pKey, opts);
       const unenc = m.privacy_mode === 1 && !opts.hidden && opts.plaintext ? ' <span class="badge err">UNENCRYPTED</span>' : '';
@@ -1845,7 +1840,7 @@
             if (!err?.permanent) {
               const afterBal = await fetchBalance(st.account.address, true).catch(() => null);
               if (afterBal && afterBal.nonce > preNonce) {
-                warn = 'Network response was lost, but your account nonce advanced — the tip may already have been submitted onchain. Refresh and check your balance before retrying.';
+                warn = 'Network response was lost, but your account nonce advanced, so the tip may already have been submitted onchain. Refresh and check your balance before retrying.';
               }
             }
             if (boxEl) boxEl.querySelectorAll('button').forEach((b) => { b.disabled = false; });
@@ -1873,7 +1868,7 @@
             }
           }
           if (m.privacy_mode === 1 && (!st.e2eKey || st.e2eWarn)) {
-            return flashBanner('tx-banner', st.e2eWarn ? 'Passphrase did not decrypt existing topics — unlock with the correct passphrase before editing.' : 'Unlock passphrase first.', 'err');
+            return flashBanner('tx-banner', st.e2eWarn || 'Unlock passphrase first.', 'err');
           }
           const postMeta = postMap.get(editSave);
           const aadAuthor = postMeta?.author || st.account.address;
@@ -1921,7 +1916,7 @@
           return flashBanner('tx-banner', 'Reply exceeds 2048 UTF-8 byte limit.', 'err');
         }
         if (m.privacy_mode === 1 && (!st.e2eKey || st.e2eWarn)) {
-          return flashBanner('tx-banner', st.e2eWarn ? 'Passphrase did not decrypt existing topics — unlock with the correct passphrase before replying.' : 'Unlock passphrase first.', 'err');
+          return flashBanner('tx-banner', st.e2eWarn || 'Unlock passphrase first.', 'err');
         }
         try {
           rpSubmit.disabled = true;
@@ -1957,8 +1952,6 @@
     let posts = 0;
     let tipsIn = 0n;
     let tipsOut = 0n;
-    // Take authoritative profile/role/ban/rep/posts from the newest circle where u.exists
-    // (including empty name/bio when cleared on a newer circle), while summing tips across circles.
     for (const u of results) {
       if (!u || !u.exists) continue;
       name = u.name;
@@ -1972,7 +1965,7 @@
     }
     const isSelf = newestOk && effectiveAddr() === addr && !st.active.meta.archived;
     app.innerHTML = `
-      ${!newestOk ? '<div class="banner err">Unable to read profile from the active circle (RPC error); profile editing is disabled to prevent overwriting newer data.</div>' : ''}
+      ${!newestOk ? '<div class="banner err">Unable to read profile from the active circle (RPC error), so profile editing is disabled to prevent overwriting newer data.</div>' : ''}
       <div class="cat-bar"><span>Profile${holder.handle ? ` (@${esc(holder.handle)})` : ''}</span><span>${esc(ROLE[role] || 'Member')}${banned ? ' [BANNED]' : ''}</span></div>
       <table class="board">
         <tr><th class="th-label">Display Name</th><td>${esc(name || '(unset)')}</td></tr>
@@ -2155,7 +2148,7 @@
           if (canBan) {
             actHtml += `<button type="button" class="btn btn-sm${u.banned ? '' : ' btn-danger'}" data-ban-addr="${esc(u.addr)}" data-ban-val="${u.banned ? '0' : '1'}">${u.banned ? 'Unban' : 'Ban'}</button>`;
           }
-          if (!canRole && !canBan) actHtml += '<span class="muted">—</span>';
+          if (!canRole && !canBan) actHtml += '<span class="muted">-</span>';
           actHtml += '</div>';
         }
         return `<tr>
@@ -2171,7 +2164,6 @@
           ${isMod ? `<td>${actHtml}</td>` : ''}
         </tr>`;
       }).join('');
-      // Keep directory fast: hydrate forum wallet balance only (full funding senders shown on profile page)
       hydrateBalances(tbody, false);
     };
 
@@ -2266,7 +2258,7 @@
         </tr>`).join('')
       : '<tr><td colspan="4" class="muted">No pinned topics.</td></tr>';
 
-    const pinOpts = unpinned.map((t) => `<option value="${t.tid}">#${t.tid} — ${esc(t.title.slice(0, 72))}</option>`).join('');
+    const pinOpts = unpinned.map((t) => `<option value="${t.tid}">#${t.tid}: ${esc(t.title.slice(0, 72))}</option>`).join('');
 
     app.innerHTML = `
       ${!isAdmin ? '<div class="banner">Read-only view: sign in with an Admin or Owner account on the active circle to change onchain settings.</div>' : ''}
@@ -2467,11 +2459,11 @@
       },
       {
         q: 'Can I sign in from another device, and what if my password is ever exposed?',
-        a: 'Yes. Your account key is encrypted locally in your browser (PBKDF2-SHA256 600k iterations + AES-256-GCM) and stored onchain inside the forum Circle. Because historical onchain transactions are immutable, changing your password does not erase older vault ciphertexts from chain history — if a password is ever leaked, withdraw your funds to a brand-new account.'
+        a: 'Yes. Your account key is encrypted locally in your browser (PBKDF2-SHA256 600k iterations + AES-256-GCM) and stored onchain inside the forum Circle. Because historical onchain transactions are immutable, changing your password does not erase older vault ciphertexts from chain history. If a password is ever leaked, withdraw your funds to a brand-new account.'
       },
       {
         q: 'What is the difference between Wallet Balance in the header and Weight in posts?',
-        a: `The top-right header displays your forum account spendable balance used for posting fees and tips. Weight shown next to posts and inside your Account panel sums your forum balance plus wallets that have sent at least 0.1 ${unit} to your forum address (informational; self-custody wallets only, never fund or withdraw via an exchange hot wallet).`
+        a: `The top-right header displays your forum account spendable balance used for posting fees and tips. Weight shown next to posts and inside your Account panel sums your forum balance plus wallets that have sent at least 0.1 ${unit} to your forum address (informational, self-custody wallets only, never fund or withdraw via an exchange hot wallet).`
       },
       {
         q: `How do upvotes, reputation, and ${unit} tips work?`,
@@ -2483,7 +2475,7 @@
       },
       {
         q: 'How do roles, moderation, and linked circles work?',
-        a: 'Forum owners and admins can configure onchain posting limits, create boards, pin topics, promote moderators or admins, and ban abusive accounts. Every moderation action (including moderator edits) is recorded permanently in the public Moderation Log. Note that hiding a post is cosmetic in the UI — historical chain data remains on the ledger. When a circle approaches its storage budget, the circle owner rolls over via two-phase spawn/migrate/seal so older history stays readable in the Circles tab.'
+        a: 'Forum owners and admins can configure onchain posting limits, create boards, pin topics, promote moderators or admins, and ban abusive accounts. Every moderation action (including moderator edits) is recorded permanently in the public Moderation Log. Note that hiding a post is cosmetic in the UI, as historical chain data remains on the ledger. When a circle approaches its storage budget, the circle owner rolls over via two-phase spawn/migrate/seal so older history stays readable in the Circles tab.'
       }
     ];
 
@@ -2494,7 +2486,7 @@
       </div>`).join('');
 
     $('app').innerHTML = `
-      <div class="cat-bar"><span>${esc(title)} — Frequently Asked Questions</span><span>${esc(st.cfg.network || 'network')}</span></div>
+      <div class="cat-bar"><span>${esc(title)} FAQ</span><span>${esc(st.cfg.network || 'network')}</span></div>
       <div class="box docs-box">${faqHtml}</div>
       <div class="cat-bar"><span>Current Onchain Rules &amp; Posting Limits</span><span>Live Policy</span></div>
       <table class="board">
@@ -2525,12 +2517,12 @@
         <table class="board">
           <thead><tr><th>Layer</th><th>Technology</th><th>Role</th></tr></thead>
           <tbody>
-            <tr><td><strong>Onchain Program</strong></td><td><code>wasm_v1</code> WebAssembly (<code>#![no_std]</code> Rust → <code>wasm32-unknown-unknown</code>, Binaryen <code>wasm-opt -Oz</code>, zero crates)</td><td>Enforces board rules, indexed boards, anti-spam cooldowns, reputation gates, roles, hash-sharded voting, encrypted account vaults, native tipping, media storage, and staged linked-circle rollover (~26.6 KB binary ${wasmSha}).</td></tr>
-            <tr><td><strong>Linked Circles</strong></td><td>Owner-triggered staged rollover (<code>spawn_next</code> → <code>init</code> → <code>read_only</code> → <code>import_user</code> → <code>seal_next</code> → reconcile → <code>set_policy</code>)</td><td>Freezes the child during migration, seals parent before lifting read-only, and reconciles final state so roles, bans, allowlists, handles, and vaults carry over cleanly.</td></tr>
+            <tr><td><strong>Onchain Program</strong></td><td><code>wasm_v1</code> WebAssembly (<code>#![no_std]</code> Rust -> <code>wasm32-unknown-unknown</code>, Binaryen <code>wasm-opt -Oz</code>, zero crates)</td><td>Enforces board rules, indexed boards, anti-spam cooldowns, reputation gates, roles, hash-sharded voting, encrypted account vaults, native tipping, media storage, and staged linked-circle rollover (~26.9 KB binary ${wasmSha}).</td></tr>
+            <tr><td><strong>Linked Circles</strong></td><td>Owner-triggered staged rollover (<code>spawn_next</code> -> <code>init</code> -> <code>read_only</code> -> <code>import_user</code> -> <code>seal_next</code> -> reconcile -> <code>set_policy</code>)</td><td>Freezes the child during migration, seals parent before lifting read-only, and reconciles final state so roles, bans, allowlists, handles, and vaults carry over cleanly.</td></tr>
             <tr><td><strong>Account Vaults &amp; Signing</strong></td><td>Browser WebCrypto API (<code>Ed25519</code>, <code>PBKDF2-SHA256</code> 600k iterations <code>V2:</code>, <code>AES-256-GCM</code>)</td><td>Encrypts per-user signing keys client-side and persists ciphertext onchain so accounts work across devices without downloads.</td></tr>
             <tr><td><strong>Native Media &amp; Privacy</strong></td><td>In-Circle KV (<code>put_media</code> / <code>get_media</code>), HTML5 <code>&lt;canvas&gt;</code> WebP/JPEG encoder, Blob URLs</td><td>Compresses uploaded or pasted images to the configured onchain ceiling and strips EXIF, GPS, and camera metadata client-side.</td></tr>
-            <tr><td><strong>Privacy Modes</strong></td><td>Public (<code>0</code>), Passphrase-Encrypted E2E (<code>1</code>, <code>E2E2:</code> AES-256-GCM with AAD), Passphrase-Sealed (<code>2</code>, native <code>sealed_read</code> <code>OCRS1</code> assets)</td><td>Note: Mode 1 enforces ciphertext onchain for posts and media; Mode 2 encrypts Circle assets via <code>OCRS1</code> while transaction call parameters remain visible onchain unless encrypted client-side.</td></tr>
-            <tr><td><strong>Static Web Client</strong></td><td>Zero-dependency HTML/CSS/JS SPA with strict CSP (<code>_headers</code> + <code>&lt;meta&gt;</code>)</td><td>Hostable on any root-path static CDN or Pages host; fully customizable via <code>forum.config.json</code>.</td></tr>
+            <tr><td><strong>Privacy Modes</strong></td><td>Public (<code>0</code>), Passphrase-Encrypted E2E (<code>1</code>, <code>E2E2:</code> AES-256-GCM with AAD), Passphrase-Sealed (<code>2</code>, native <code>sealed_read</code> <code>OCRS1</code> assets)</td><td>Note: Mode 1 enforces ciphertext onchain for posts and media, while Mode 2 encrypts Circle assets via <code>OCRS1</code> and leaves transaction call parameters visible onchain unless encrypted client-side.</td></tr>
+            <tr><td><strong>Static Web Client</strong></td><td>Zero-dependency HTML/CSS/JS SPA with strict CSP (<code>_headers</code> + <code>&lt;meta&gt;</code>)</td><td>Hostable on any root-path static CDN or Pages host and fully customizable via <code>forum.config.json</code>.</td></tr>
             <tr><td><strong>CLI &amp; Automation</strong></td><td>Zero-dependency Node 20+ ESM CLI (<code>cli/forum.mjs</code>), <a href="/llms.txt">/llms.txt</a>, <a href="/agent.json">/agent.json</a></td><td>Supports deployment, upgrades, administration, moderation, staged rollover, and machine-readable agent discovery.</td></tr>
           </tbody>
         </table>
@@ -2559,7 +2551,7 @@
           <select id="ln-mode" class="input">
             <option value="public">Public Forum (open read, mirrorable at /?c=&lt;id&gt;, public_resources)</option>
             <option value="encrypted">Passphrase-Encrypted Private Group (onchain-enforced E2E AES-256-GCM posts &amp; media + optional allowlist)</option>
-            <option value="sealed">Passphrase-Sealed Circle (native sealed_read OCRS1 encrypted assets; note: circle_call tx params stay visible onchain)</option>
+            <option value="sealed">Passphrase-Sealed Circle (native sealed_read OCRS1 encrypted assets, circle_call tx params stay visible onchain)</option>
           </select>
         </div>
         <div class="admin-grid">
@@ -2637,7 +2629,7 @@
         <label class="check-row" id="ln-ui-wrap"><input id="ln-ui" type="checkbox" checked> Upload built-in onchain Circle UI (/index.html)</label>
         <div class="form-row">
           <button type="button" id="ln-go" class="btn btn-primary">${eff ? 'Deploy Forum Onchain' : 'Sign In to Deploy'}</button>
-          <span class="muted">Deploys compact ~26.6 KB wasm_v1 program (~0.58 ${esc(unit)} deploy + init + UI).</span>
+          <span class="muted">Deploys compact ~26.9 KB wasm_v1 program (~0.58 ${esc(unit)} deploy + init + UI).</span>
         </div>
         <div id="ln-out" class="code-box" hidden></div>
         <div id="ln-cfg-wrap" class="form-grid" hidden>
@@ -3010,7 +3002,7 @@ Combined Balance: <strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.hasF
               <label class="field-label" for="si-pass">Passphrase</label>
               <input id="si-pass" class="input" type="password" placeholder="your forum passphrase" autocomplete="current-password">
             </div>
-            <label><input type="checkbox" id="si-persist"> Stay signed in on this browser (uses localStorage; unchecked = session only)</label>
+            <label><input type="checkbox" id="si-persist"> Stay signed in on this browser (uses localStorage, unchecked stays session only)</label>
             <div class="form-row">
               <button type="button" id="si-go" class="btn btn-primary">Sign In</button>
             </div>
@@ -3084,13 +3076,13 @@ Combined Balance: <strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.hasF
         if (!pending) {
           pane.innerHTML = `
             <div class="form-grid">
-              <div class="muted">Creates a persistent onchain forum wallet encrypted locally (V2: 600k PBKDF2-SHA256 + AES-256-GCM). Fund it once from a self-custody wallet — works on every device.</div>
+              <div class="muted">Creates a persistent onchain forum wallet encrypted locally (V2: 600k PBKDF2-SHA256 + AES-256-GCM). Fund it once from a self-custody wallet and use it on every device.</div>
               <div>
-                <label class="field-label" for="rg-handle">Username (3–32 chars: letters, numbers, _ or -)</label>
+                <label class="field-label" for="rg-handle">Username (3-32 chars: letters, numbers, _ or -)</label>
                 <input id="rg-handle" class="input" type="text" maxlength="32" placeholder="Choose a username" autocomplete="username">
               </div>
               <div>
-                <label class="field-label" for="rg-p1">Forum Passphrase (min 12 chars — save in a password manager)</label>
+                <label class="field-label" for="rg-p1">Forum Passphrase (min 12 chars, save in a password manager)</label>
                 <div class="form-row">
                   <input id="rg-p1" class="input flex-1" type="password" placeholder="choose a strong passphrase" autocomplete="new-password">
                   <button type="button" id="rg-gen" class="btn btn-sm">Generate</button>
@@ -3119,7 +3111,7 @@ Combined Balance: <strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.hasF
             const handle = $('rg-handle').value.trim();
             const p1 = $('rg-p1').value;
             const p2 = $('rg-p2').value;
-            if (!HANDLE_RE.test(handle)) return setMsg('Username must be 3–32 chars (letters, numbers, _ or -).', 'status-err');
+            if (!HANDLE_RE.test(handle)) return setMsg('Username must be 3-32 chars (letters, numbers, _ or -).', 'status-err');
             if (isReservedName(handle)) return setMsg('This username is reserved and cannot be used.', 'status-err');
             if (p1.length < 12) return setMsg('Passphrase must be at least 12 characters.', 'status-err');
             if (p1 !== p2) return setMsg('Passphrases do not match.', 'status-err');
@@ -3203,7 +3195,7 @@ Combined Balance: <strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.hasF
           };
           $('rg-chg-handle').onclick = async () => {
             const nh = $('rg-new-handle').value.trim();
-            if (!HANDLE_RE.test(nh)) return setMsg('Username must be 3–32 chars (letters, numbers, _ or -).', 'status-err');
+            if (!HANDLE_RE.test(nh)) return setMsg('Username must be 3-32 chars (letters, numbers, _ or -).', 'status-err');
             if (isReservedName(nh)) return setMsg('This username is reserved and cannot be used.', 'status-err');
             const ex = await findAccount(nh, true).catch(() => null);
             if (ex && ex.exists) return setMsg(`Username "${nh}" is already taken.`, 'status-err');
@@ -3213,6 +3205,9 @@ Combined Balance: <strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.hasF
             draw();
           };
           $('rg-reset').onclick = async () => {
+            if (canRevealFunding && !pending.backedUp) {
+              return setMsg('Click "Export Key Backup" before starting over so any in-flight or confirmed transfer to this address cannot be lost.', 'status-err');
+            }
             const liveBal = await fetchBalance(pending.address, true).catch(() => null);
             if (!liveBal) {
               if (!pending.backedUp) {
@@ -3256,7 +3251,7 @@ Combined Balance: <strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.hasF
                 const sEl = $('rg-status');
                 if (sEl) {
                   sEl.textContent = balRaw > 0n
-                    ? `Received ${fmtUnit(balRaw)} — send ${fmtUnit(reqRaw - balRaw)} more to reach 1 ${unit}.`
+                    ? `Received ${fmtUnit(balRaw)}, send ${fmtUnit(reqRaw - balRaw)} more to reach 1 ${unit}.`
                     : `Waiting for 1 ${unit} transfer to ${shortAddr(pending.address)}...`;
                 }
                 busy = false;
@@ -3284,7 +3279,6 @@ Combined Balance: <strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.hasF
               if (sEl) sEl.textContent = `Registering @${pending.handle} (${txHash.slice(0, 12)}...), waiting for execution receipt...`;
               await waitTxConfirmed(txHash, 'circle_call');
 
-              // Verify account actually exists onchain before clearing pending registration!
               const verifyAcc = await findAccount(pending.address, true);
               if (!verifyAcc || !verifyAcc.exists) {
                 throw new Error('Registration receipt confirmed, but account record not yet visible. Click Check Now to verify.');
@@ -3400,7 +3394,6 @@ Combined Balance: <strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.hasF
       } else {
         st.rootCircle = st.cfg.root_circle;
       }
-      // Restore session ONLY AFTER rootCircle is known so sessions stay isolated per circle!
       await restoreSession();
       await walkShards();
       st.active = st.shards[st.shards.length - 1];

@@ -60,7 +60,6 @@ pub extern "C" fn octra_alloc(len: i32) -> i32 {
     if len < 0 { -1 } else { bump_alloc(len as usize) as usize as i32 }
 }
 
-// Packed immutable byte slice: ptr in low 32 bits (>= 1), len in high 32 bits.
 type Sl = u64;
 const EMPTY: Sl = 1;
 
@@ -374,7 +373,6 @@ fn voter_bucket(addr: Sl) -> u32 {
     h & 31
 }
 
-// Returns 0 if missing; otherwise (ptr | ((len + 1) << 32)).
 #[inline(never)]
 fn k_get_raw() -> u64 {
     unsafe {
@@ -1159,7 +1157,6 @@ fn clean_cats(raw: Sl) -> Sl {
 }
 
 const RESERVED_NAMES: &[u8] = b"octra\0octralabs\0octralex\0lambdaoxe\0octrateam\0octraadmin\0octraofficial\0octrasupport";
-// Triplets: (utf8_prefix, utf8_byte2, ascii_folded) for common Cyrillic homoglyphs
 const CYR_MAP: &[u8] = b"\xd0\x90a\xd0\xb0a\xd0\x92b\xd0\xb2b\xd0\x95e\xd0\xb5e\xd0\x9cm\xd0\xbcm\xd0\x9eo\xd0\xbeo\xd0\xa0p\xd1\x80p\xd0\xa1c\xd1\x81c\xd0\xa2t\xd1\x82t\xd0\xa5x\xd1\x85x";
 
 #[inline(never)]

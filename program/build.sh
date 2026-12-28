@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Tested with rustc 1.95.0 (wasm32-unknown-unknown) and Binaryen wasm-opt
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT/program"
 

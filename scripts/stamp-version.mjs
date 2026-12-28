@@ -20,8 +20,6 @@ const preCommit = process.argv.includes('--pre-commit');
 const versionFile = path.join(ROOT, 'VERSION');
 const version = fs.existsSync(versionFile) ? fs.readFileSync(versionFile, 'utf8').trim() : '0.3.25';
 
-// Only stamp commit SHA when Cloudflare Pages builds (CF_PAGES_COMMIT_SHA) or outside --pre-commit
-// so committed version.json never points at the parent commit.
 const commit = (process.env.CF_PAGES_COMMIT_SHA || (preCommit ? '' : git('rev-parse --short HEAD', ''))).slice(0, 7);
 
 const out = {
@@ -45,7 +43,6 @@ out.assets = { style_css: cssHash, app_js: jsHash };
 
 fs.writeFileSync(path.join(ROOT, 'mirror', 'version.json'), JSON.stringify(out, null, 2) + '\n');
 
-// Derive allowed RPC origins from mirror/forum.config.json so CSP never diverges
 const cfgPath = path.join(ROOT, 'mirror', 'forum.config.json');
 let connectOrigins = [];
 if (fs.existsSync(cfgPath)) {
@@ -61,7 +58,6 @@ const connectSrc = ["'self'", ...connectOrigins].join(' ');
 const metaCsp = `default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; connect-src ${connectSrc}; object-src 'none'; base-uri 'none'; form-action 'self'`;
 const headerCsp = `${metaCsp}; frame-ancestors 'none'; upgrade-insecure-requests`;
 
-// Sync per-file content-hash cache busters and <meta> CSP in mirror/index.html
 const idxPath = path.join(ROOT, 'mirror', 'index.html');
 if (fs.existsSync(idxPath)) {
   let html = fs.readFileSync(idxPath, 'utf8');
@@ -74,7 +70,6 @@ if (fs.existsSync(idxPath)) {
   fs.writeFileSync(idxPath, html);
 }
 
-// Sync connect-src CSP in mirror/_headers
 const hdrPath = path.join(ROOT, 'mirror', '_headers');
 if (fs.existsSync(hdrPath)) {
   let hdr = fs.readFileSync(hdrPath, 'utf8');

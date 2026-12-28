@@ -51,9 +51,9 @@ async function validateE2eKey(circleId) {
         return '';
       }
     }
-    state.e2eWarn = 'passphrase did not decrypt existing topics — enter the correct passphrase before posting';
+    state.e2eWarn = 'passphrase did not decrypt existing topics, enter the correct passphrase before posting';
   } catch (_) {
-    state.e2eWarn = 'could not verify passphrase against existing topics (RPC error) — retry unlock before posting';
+    state.e2eWarn = 'could not verify passphrase against existing topics (RPC error), retry unlock before posting';
   }
   return state.e2eWarn;
 }
@@ -310,7 +310,7 @@ async function waitTxStatus(txHash, tries = 24) {
 
 async function uploadCircleUi(circleId, pin, sealedOpts = null) {
   const bytes = await loadCircleHtmlBytes();
-  if (!bytes || !bytes.length) throw new Error('circle/index.html not found; cannot upload onchain UI');
+  if (!bytes || !bytes.length) throw new Error('circle/index.html not found, cannot upload onchain UI');
   let res;
   if (sealedOpts) {
     const enc = await encryptSealedBytes(circleId, sealedOpts.keyId, sealedOpts.passphrase, bytes, sealedOpts.padding);
@@ -806,8 +806,6 @@ async function spawnSuccessor() {
     let nextId = ($('rollover-next')?.value || '').trim();
     if (nextId && !CIRCLE_RE.test(nextId)) throw new Error('invalid resume child circle id');
 
-    // Distinguish unfinished post-seal child (read_only && mod_count === 0 && thread_count === 0)
-    // from an already-completed live circle later put into emergency read-only mode.
     const prevMeta = CIRCLE_RE.test(m.prev_circle || '') ? await viewCircle(m.prev_circle, 'get_meta', []) : null;
     const sealedToTip = Boolean(prevMeta?.archived && prevMeta.next_circle === parentCircle);
     const untouchedChild = Boolean(m.read_only && Number(m.mod_count || 0) === 0 && Number(m.thread_count || 0) === 0);
@@ -818,7 +816,7 @@ async function spawnSuccessor() {
           return setStatus(`rollover to ${parentCircle} is already complete`);
         }
         if (!untouchedChild) {
-          throw new Error('child circle already completed rollover (mod_count > 0 or threads > 0); refusing to overwrite live state from archived parent');
+          throw new Error('child circle already completed rollover (mod_count > 0 or threads > 0), refusing to overwrite live state from archived parent');
         }
         parentCircle = m.prev_circle;
         m = prevMeta;
@@ -835,7 +833,7 @@ async function spawnSuccessor() {
         return setStatus(`rollover to ${nextId} is already complete`);
       }
       if (Number(cm.mod_count || 0) > 0 || Number(cm.thread_count || 0) > 0) {
-        throw new Error('child circle already completed rollover (mod_count > 0 or threads > 0); refusing to overwrite live state from archived parent');
+        throw new Error('child circle already completed rollover (mod_count > 0 or threads > 0), refusing to overwrite live state from archived parent');
       }
     }
     if (m.owner !== walletAddr) {

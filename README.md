@@ -5,9 +5,9 @@ Minimalist, open-source, linked-circle discussion forum built as a single `wasm_
 - **Single onchain Circle**: program logic, indexed boards, packed KV state, onchain UI, encrypted account vaults, and media assets live under one Circle ID
 - **Persistent in-circle forum accounts (zero downloads)**: register a username + strong passphrase (`12+` chars) right on the web client, fund your persistent account once from a self-custody wallet, and sign in from any browser or device
 - **Combined balance transparency**: funding sender balances are shown as informational context while your forum balance stays withdrawable back to any self-custody wallet anytime
-- **Native onchain image uploads**: attach or paste images directly in topics and replies — auto-compressed to the admin-configured `max_media_kb` ceiling in the browser (EXIF/GPS stripped) and stored natively inside the Circle (`put_media` / `get_media`)
-- **Three privacy modes**: Public (`privacy_mode=0`), Passphrase-Encrypted Private Group (`privacy_mode=1`, onchain-enforced `E2E2:` AES-256-GCM posts & encrypted media + optional member allowlist), and Passphrase-Sealed Circle (`privacy_mode=2`, native `sealed_read` `OCRS1` encrypted assets; note that `circle_call` parameters stay visible onchain unless encrypted client-side)
-- **Staged linked-circle rollover**: owner-only `spawn_next` → `init` (atomically enters `read_only` lock) → UI upload → `import_user` (migrates roles, bans, allowlists, profiles, handles, and vaults) → `seal_next` (archives parent) → exact reconciliation & parity check → `set_policy` (lifts lock; safely resumable via `--next` without ever reverting a completed live circle)
+- **Native onchain image uploads**: attach or paste images directly in topics and replies, auto-compressed to the admin-configured `max_media_kb` ceiling in the browser (EXIF/GPS stripped) and stored natively inside the Circle (`put_media` / `get_media`)
+- **Three privacy modes**: Public (`privacy_mode=0`), Passphrase-Encrypted Private Group (`privacy_mode=1`, onchain-enforced `E2E2:` AES-256-GCM posts & encrypted media + optional member allowlist), and Passphrase-Sealed Circle (`privacy_mode=2`, native `sealed_read` `OCRS1` encrypted assets, noting that `circle_call` parameters stay visible onchain unless encrypted client-side)
+- **Staged linked-circle rollover**: owner-only `spawn_next` -> `init` (atomically enters `read_only` lock) -> UI upload -> `import_user` (migrates roles, bans, allowlists, profiles, handles, and vaults) -> `seal_next` (archives parent) -> exact reconciliation & parity check -> `set_policy` (lifts lock, safely resumable via `--next` without reverting a completed live circle)
 - **Onchain anti-spam & moderation**: configurable registration/post cooldowns, reputation minimums, read-only & registration-pause switches, logged moderator edits, and archived-circle hide/ban moderation
 - **Native tipping**: `tip` validates and executes `oct_transfer` atomically before mutating tip totals, with explicit client-side confirmation
 - **Zero dependencies**: `#![no_std]` Rust WASM program (0 crates, ~26.9 KB), static browser web client (0 build tools, 0 backend), Node 20+ ESM CLI (0 npm packages), and built-in `node:test` WASM test suite (`scripts/test-wasm.mjs`)
@@ -30,7 +30,7 @@ scripts/    Version/CSP stamper (stamp-version.mjs) and WASM test suite (test-wa
 No wallet extension or file downloads are needed:
 
 1. Click **Sign In / Register** on the forum website, pick a username and strong passphrase (`12+` characters, or click **Generate**).
-2. Your browser generates an Ed25519 account key and encrypts it locally (`V2:` `PBKDF2-SHA256` 600,000 iterations + `AES-256-GCM`; `V1:` 210k vaults remain supported).
+2. Your browser generates an Ed25519 account key and encrypts it locally (`V2:` `PBKDF2-SHA256` 600,000 iterations + `AES-256-GCM`, with `V1:` 210k vaults still supported).
 3. Send `1 OCT` (client-enforced spam deterrent) from a self-custody wallet to your new account address.
 4. The client detects the confirmed transfer automatically and calls `register_account` on the Circle to store the encrypted vault onchain.
 5. Sign in from any device with `username + passphrase` (session-only by default). Note: because chain history is immutable, if a passphrase is ever leaked, withdraw funds to a new account rather than relying on vault re-encryption alone.
@@ -40,17 +40,24 @@ No wallet extension or file downloads are needed:
 - **Web**: open `/launch` on any deployment to deploy a Public, Passphrase-Encrypted Private, or Passphrase-Sealed Circle and download a customized `forum.config.json`.
 - **CLI** (passphrase via `OCTRA_FORUM_PASSPHRASE` env var to avoid shell history leaks):
 
+Public forum:
+
 ```bash
-# Public forum
 node cli/forum.mjs deploy --rpc https://devnet.octrascan.io/rpc --wallet ./wallet.json \
   --title "Community Forum" --cats "General,Development,Meta"
+```
 
-# Multi-user passphrase-encrypted + member-gated private forum (privacy_mode=1)
+Multi-user passphrase-encrypted + member-gated private forum (`privacy_mode=1`):
+
+```bash
 OCTRA_FORUM_PASSPHRASE="your-strong-passphrase" \
   node cli/forum.mjs deploy --encrypted --gated \
   --rpc https://devnet.octrascan.io/rpc --wallet ./wallet.json --title "Private Group"
+```
 
-# Native passphrase-sealed Circle with OCRS1 encrypted assets (privacy_mode=2)
+Native passphrase-sealed Circle with OCRS1 encrypted assets (`privacy_mode=2`):
+
+```bash
 OCTRA_FORUM_PASSPHRASE="your-strong-passphrase" \
   node cli/forum.mjs deploy-sealed \
   --rpc https://devnet.octrascan.io/rpc --wallet ./wallet.json --title "Sealed Vault"
@@ -76,17 +83,21 @@ node cli/forum.mjs rollover --circle <circle_id> --wallet ./wallet.json [--next 
 Deploy `mirror/` to Cloudflare Pages or any root-path static host with SPA fallback to `/index.html` (no build command required):
 
 1. Edit `mirror/forum.config.json` with your title, subtitle, boards/FAQ, theme colors, `rpc_urls`, and `root_circle`.
-2. Run `node scripts/stamp-version.mjs` — this automatically stamps `mirror/version.json` (including `wasm_sha256`), updates cache-busters (`?v=`) in `mirror/index.html`, and syncs `connect-src` RPC origins across both `mirror/_headers` and the `<meta http-equiv="Content-Security-Policy">` tag in `mirror/index.html`.
+2. Run `node scripts/stamp-version.mjs` to automatically stamp `mirror/version.json` (including `wasm_sha256`), update cache-busters (`?v=`) in `mirror/index.html`, and sync `connect-src` RPC origins across both `mirror/_headers` and the `<meta http-equiv="Content-Security-Policy">` tag in `mirror/index.html`.
 
 All transactions are signed locally in the browser and submitted directly to JSON-RPC. Onchain media is rendered via sandboxed Blob `<img>` URLs under a strict Content Security Policy with no inline scripts or inline styles.
 
 ## Building & Testing
 
-```bash
-# Run zero-dependency WASM mock-host security & correctness test suite
-node --test scripts/test-wasm.mjs
+Run the zero-dependency WASM test suite:
 
-# Rebuild dist/forum.wasm (requires Rust wasm32-unknown-unknown + Binaryen wasm-opt)
+```bash
+node --test scripts/test-wasm.mjs
+```
+
+Rebuild `dist/forum.wasm` (requires Rust `wasm32-unknown-unknown` and Binaryen `wasm-opt`):
+
+```bash
 rustup target add wasm32-unknown-unknown
 ./program/build.sh
 ```
