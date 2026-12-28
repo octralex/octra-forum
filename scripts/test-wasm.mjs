@@ -694,13 +694,19 @@ test('social preview edge function renders dynamic metadata, protects E2E privac
     if (method === 'get_thread' && params[0] === 2) {
       return new Response(JSON.stringify({
         jsonrpc: '2.0', id: 1,
-        result: { result: JSON.stringify({ tid: 2, cat: 1, author: ALICE, author_name: 'lambda0xe', replies: 7, hidden: false, title: 'Price $& <test>', body: '```py\nprint(1)\n```\nHello world', media: '/kv/1' }) }
+        result: { result: JSON.stringify({ tid: 2, cat: 1, author: ALICE, author_name: 'lambda0xe', created: 2924018, edited: 0, replies: 7, hidden: false, title: 'Price $& <test>', body: '```py\nprint(1)\n```\nHello world', media: '/kv/1' }) }
+      }), { status: 200 });
+    }
+    if (method === 'get_thread' && params[0] === 4) {
+      return new Response(JSON.stringify({
+        jsonrpc: '2.0', id: 1,
+        result: { result: JSON.stringify({ tid: 4, cat: 1, author: ALICE, author_name: 'lambda0xe', created: 2924603, edited: 0, replies: 1, hidden: false, title: 'Migration topic', body: 'Brief summary text', media: '' }) }
       }), { status: 200 });
     }
     if (method === 'get_thread' && params[0] === 9) {
       return new Response(JSON.stringify({
         jsonrpc: '2.0', id: 1,
-        result: { result: JSON.stringify({ tid: 9, cat: 0, author: ALICE, author_name: 'alice', replies: 0, hidden: false, title: 'E2E2:ciphertext', body: 'E2E2:secretbody', media: '/kv/1' }) }
+        result: { result: JSON.stringify({ tid: 9, cat: 0, author: ALICE, author_name: 'alice', created: 2924700, edited: 0, replies: 0, hidden: false, title: 'E2E2:ciphertext', body: 'E2E2:secretbody', media: '/kv/1' }) }
       }), { status: 200 });
     }
     if (method === 'get_media' && params[0] === 1) {
@@ -723,6 +729,25 @@ test('social preview edge function renders dynamic metadata, protects E2E privac
     assert.ok(botHtml.includes(`property="og:image" content="https://octra.forum/og/media/${rootCircle}/1.webp"`));
     assert.ok(botHtml.includes('property="og:type" content="article"'));
     assert.ok(!botHtml.includes('property="og:image:width"'));
+
+    const bot4Res = await onRequest({ request: new Request('https://octra.forum/t/4', { headers: { 'User-Agent': 'TelegramBot (like TwitterBot)' } }), env: { ASSETS: mockAssets } });
+    const bot4Html = await bot4Res.text();
+    assert.ok(bot4Html.includes('property="og:image" content="https://octra.forum/og/card/t/4.png?v='));
+    assert.ok(bot4Html.includes('property="og:image:width" content="1200"'));
+
+    const cardRes = await onRequest({ request: new Request('https://octra.forum/og/card/t/4.png?v=test'), env: { ASSETS: mockAssets } });
+    assert.equal(cardRes.status, 200);
+    assert.equal(cardRes.headers.get('Content-Type'), 'image/png');
+    assert.equal(cardRes.headers.get('Cross-Origin-Resource-Policy'), 'cross-origin');
+    const cardBytes = new Uint8Array(await cardRes.arrayBuffer());
+    assert.deepEqual(Array.from(cardBytes.subarray(0, 8)), [137, 80, 78, 71, 13, 10, 26, 10]);
+    const dv = new DataView(cardBytes.buffer, cardBytes.byteOffset, cardBytes.byteLength);
+    assert.equal(dv.getUint32(16, false), 1200);
+    assert.equal(dv.getUint32(20, false), 630);
+
+    const e2eCardRes = await onRequest({ request: new Request('https://octra.forum/og/card/t/9.png?v=test'), env: { ASSETS: mockAssets } });
+    assert.equal(e2eCardRes.status, 200);
+    assert.equal(e2eCardRes.headers.get('Content-Type'), 'image/png');
 
     const e2eRes = await onRequest({ request: new Request('https://octra.forum/t/9', { headers: { 'User-Agent': 'Twitterbot/1.0' } }), env: { ASSETS: mockAssets } });
     const e2eHtml = await e2eRes.text();

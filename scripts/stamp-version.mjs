@@ -4,6 +4,7 @@ import { execSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { renderForumCard } from '../functions/_lib/og-card.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -52,13 +53,6 @@ if (fs.existsSync(wasmPath)) {
 const cssPath = path.join(ROOT, 'mirror', 'assets', 'style.css');
 const jsPath = path.join(ROOT, 'mirror', 'assets', 'app.js');
 const ogPath = path.join(ROOT, 'mirror', 'assets', 'og-card.png');
-const cssHash = fs.existsSync(cssPath) ? sha8(cssPath) : version;
-const jsHash = fs.existsSync(jsPath) ? sha8(jsPath) : version;
-const ogHash = fs.existsSync(ogPath) ? sha8(ogPath) : version;
-out.assets = { style_css: cssHash, app_js: jsHash, og_card: ogHash };
-
-fs.writeFileSync(path.join(ROOT, 'mirror', 'version.json'), JSON.stringify(out, null, 2) + '\n');
-
 const cfgPath = path.join(ROOT, 'mirror', 'forum.config.json');
 let cfg = {};
 let connectOrigins = [];
@@ -71,6 +65,28 @@ if (fs.existsSync(cfgPath)) {
   }
   connectOrigins = [...set];
 }
+
+if (!fs.existsSync(ogPath) || process.argv.includes('--card')) {
+  let host = '';
+  try { host = cfg.site_url ? new URL(cfg.site_url).host : ''; } catch (_) {}
+  const cardPng = await renderForumCard({
+    siteName: String(cfg.title || 'Forum').trim(),
+    tag: String(cfg.network || '').trim(),
+    title: String(cfg.title || 'Forum').trim(),
+    excerpt: String(cfg.description || cfg.subtitle || '').trim(),
+    author: '',
+    metaItems: cfg.root_circle ? [String(cfg.root_circle)] : [],
+    host
+  });
+  fs.writeFileSync(ogPath, cardPng);
+}
+
+const cssHash = fs.existsSync(cssPath) ? sha8(cssPath) : version;
+const jsHash = fs.existsSync(jsPath) ? sha8(jsPath) : version;
+const ogHash = fs.existsSync(ogPath) ? sha8(ogPath) : version;
+out.assets = { style_css: cssHash, app_js: jsHash, og_card: ogHash };
+
+fs.writeFileSync(path.join(ROOT, 'mirror', 'version.json'), JSON.stringify(out, null, 2) + '\n');
 const connectSrc = ["'self'", ...connectOrigins].join(' ');
 const metaCsp = `default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; connect-src ${connectSrc}; object-src 'none'; base-uri 'none'; form-action 'self'`;
 const headerCsp = `${metaCsp}; frame-ancestors 'none'; upgrade-insecure-requests`;
