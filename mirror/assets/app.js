@@ -83,8 +83,6 @@
     acctCache: new Map(),
     txProofCache: new Map(),
     txDetailCache: new Map(),
-    funderCache: new Map(),
-    funderInflight: new Map(),
     lastReplyCache: new Map(),
     e2eKey: null,
     e2eCircle: '',
@@ -254,6 +252,62 @@
     const buf = crypto.getRandomValues(new Uint8Array(24));
     for (const x of buf) out.push(chars[x % chars.length]);
     return out.join('');
+  }
+
+  function evaluatePassphrase(pw, handle = '') {
+    const s = String(pw || '');
+    const len = s.length;
+    if (len < 12) return { ok: false, level: 'weak', bits: 0, reason: 'must be at least 12 characters (use generate for a 24-char random passphrase)' };
+    const low = s.toLowerCase();
+    const h = String(handle || '').trim().toLowerCase();
+    if (h.length >= 3 && low.includes(h)) {
+      return { ok: false, level: 'weak', bits: 0, reason: 'cannot contain your username' };
+    }
+    const hasLower = /[a-z]/.test(s);
+    const hasUpper = /[A-Z]/.test(s);
+    const hasDigit = /[0-9]/.test(s);
+    const hasSym = /[^a-zA-Z0-9]/.test(s);
+    const classes = (hasLower ? 1 : 0) + (hasUpper ? 1 : 0) + (hasDigit ? 1 : 0) + (hasSym ? 1 : 0);
+    const uniq = new Set(s).size;
+    const words = s.trim().split(/[\s\-_./]+/).filter((w) => w.length >= 3);
+    const uniqWords = new Set(words.map((w) => w.toLowerCase())).size;
+    const weakWord = /(password|passphrase|octraforum|octra|qwerty|letmein|welcome|admin|123456|abcdef|iloveyou)/i.test(low);
+    const hasRun = /(?:0123|1234|2345|3456|4567|5678|6789|abcd|bcde|cdef|qwer|wert|asdf|zxcv)/i.test(low) || /(.)\1{3,}/.test(s);
+    let pool = (hasLower ? 26 : 0) + (hasUpper ? 26 : 0) + (hasDigit ? 10 : 0) + (hasSym ? 32 : 0);
+    if (pool < 2) pool = 2;
+    let bits = Math.round(Math.min(len, uniq * 2) * Math.log2(pool));
+    if (uniqWords >= 4 && len >= 18) bits = Math.max(bits, uniqWords * 15);
+    if (weakWord) bits = Math.max(0, bits - 28);
+    if (hasRun) bits = Math.max(0, bits - 20);
+    if (uniq < Math.min(8, Math.ceil(len * 0.45))) {
+      return { ok: false, level: 'weak', bits, reason: 'too repetitive, use more unique characters or click generate' };
+    }
+    if (weakWord && len < 20) {
+      return { ok: false, level: 'weak', bits, reason: 'avoid common words or forum names in public onchain vaults' };
+    }
+    if (hasRun && len < 18) {
+      return { ok: false, level: 'weak', bits, reason: 'avoid keyboard or number sequences, use a random passphrase' };
+    }
+    if (bits < 60 || (classes < 3 && len < 18 && uniqWords < 4)) {
+      return { ok: false, level: 'weak', bits, reason: 'too weak for a public onchain vault: mix upper, lower, digits, and symbols (or 18+ chars / click generate)' };
+    }
+    const level = bits >= 85 ? 'strong' : 'fair';
+    return { ok: true, level, bits, reason: `${level} (~${bits} bits)` };
+  }
+
+  function wirePassMeter(inputId, meterId, handleGetter) {
+    const inp = $(inputId);
+    const meter = $(meterId);
+    if (!inp || !meter) return;
+    const sync = () => {
+      const v = inp.value;
+      if (!v) { meter.textContent = ''; meter.className = 'pw-meter'; return; }
+      const ev = evaluatePassphrase(v, typeof handleGetter === 'function' ? handleGetter() : handleGetter);
+      meter.className = `pw-meter ${ev.level}`;
+      meter.textContent = lowerText(ev.ok ? `strength: ${ev.reason}` : `weak: ${ev.reason}`);
+    };
+    inp.oninput = sync;
+    sync();
   }
 
   async function sha256(bytes) {
@@ -1092,39 +1146,62 @@
     return full;
   }
 
-  async function findAllFunders(addr, fresh = false) {
+  async function scanMyFundingCandidates(addr) {
     if (!CIRCLE_RE.test(addr || '')) return [];
-    const now = Date.now();
-    const hit = st.funderCache.get(addr);
-    if (!fresh && hit && now - hit.ts < 300000) return hit.val;
-    if (!fresh && st.funderInflight.has(addr)) return st.funderInflight.get(addr);
-    const run = (async () => {
-      try {
-        const acctInfo = await rpcCall('octra_account', [addr, 30]);
-        const shardSet = new Set(st.shards.map((s) => s.circle));
-        const txs = [...(acctInfo?.recent_txs || [])].sort((a, b) => num(a.epoch) - num(b.epoch));
-        const seen = new Set();
-        const funders = [];
-        for (const t of txs) {
-          const full = await fetchTxDetail(t.hash);
-          if (!full || full.status !== 'confirmed' || full.op_type !== 'standard' || full.to !== addr) continue;
-          if (!CIRCLE_RE.test(full.from || '') || full.from === addr || shardSet.has(full.from)) continue;
-          const amt = BigInt(bigStr(full.amount_raw));
-          if (amt >= 100000n && !seen.has(full.from)) {
-            seen.add(full.from);
-            funders.push(full.from);
-          }
-        }
-        st.funderCache.set(addr, { ts: Date.now(), val: funders });
-        return funders;
-      } catch (_) {
-        return hit ? hit.val : [];
-      } finally {
-        st.funderInflight.delete(addr);
+    const acctInfo = await rpcCall('octra_account', [addr, 30]);
+    const shardSet = new Set(st.shards.map((s) => s.circle));
+    const txs = [...(acctInfo?.recent_txs || [])].sort((a, b) => num(b.epoch) - num(a.epoch));
+    const seen = new Set();
+    const out = [];
+    for (const t of txs) {
+      const full = await fetchTxDetail(t.hash);
+      if (!full || full.status !== 'confirmed' || full.op_type !== 'standard' || full.to !== addr) continue;
+      if (!CIRCLE_RE.test(full.from || '') || full.from === addr || shardSet.has(full.from)) continue;
+      const amt = BigInt(bigStr(full.amount_raw));
+      if (amt >= 100000n && !seen.has(full.from)) {
+        seen.add(full.from);
+        const bal = await fetchBalance(full.from).catch(() => null);
+        out.push({
+          addr: full.from,
+          txHash: t.hash,
+          amountRaw: amt,
+          balRaw: bal ? bal.raw : 0n
+        });
       }
-    })();
-    if (!fresh) st.funderInflight.set(addr, run);
-    return run;
+    }
+    return out;
+  }
+
+  async function checkHandleCollision(rawName, ownerAddr) {
+    const name = String(rawName || '').trim();
+    if (!name) return null;
+    const candidates = new Set();
+    if (HANDLE_RE.test(name)) candidates.add(name);
+    const stripped = name.replace(/[^a-zA-Z0-9_-]+/g, '');
+    if (stripped && HANDLE_RE.test(stripped)) candidates.add(stripped);
+    for (const cand of candidates) {
+      const acc = await findAccount(cand).catch(() => null);
+      if (acc && acc.exists && acc.poster && acc.poster !== ownerAddr) {
+        return acc.handle || cand;
+      }
+    }
+    return null;
+  }
+
+  async function resolveSafeAuthorLabel(addr, rawName, ownHandle = '') {
+    const handle = str(ownHandle).trim();
+    const raw = str(rawName).trim();
+    if (handle) {
+      if (!raw || raw.toLowerCase() === handle.toLowerCase()) return `@${handle}`;
+      const col = await checkHandleCollision(raw, addr);
+      return col ? `@${handle}` : `@${handle} (${raw})`;
+    }
+    if (raw) {
+      const col = await checkHandleCollision(raw, addr);
+      if (col) return shortAddr(addr);
+      return raw;
+    }
+    return shortAddr(addr);
   }
 
   async function verifyFundingProof(acc) {
@@ -1175,74 +1252,75 @@
     }
   }
 
-  async function resolveHolderInfo(addr, fresh = false, includeFunders = true, scanRecent = true) {
+  async function resolveHolderInfo(addr, fresh = false, includeFunders = true) {
     const [bal, acc] = await Promise.all([fetchBalance(addr, fresh), includeFunders ? findAccount(addr, fresh) : Promise.resolve(null)]);
     let totalRaw = bal ? bal.raw : 0n;
-    const funderAddrs = [];
-    const seen = new Set([addr]);
-    if (includeFunders) {
-      if (acc && acc.exists && acc.main_addr && acc.proof_tx && !seen.has(acc.main_addr) && await verifyFundingProof(acc)) {
-        seen.add(acc.main_addr);
-        funderAddrs.push(acc.main_addr);
-      }
-      const scanned = scanRecent ? await findAllFunders(addr, fresh) : (st.funderCache.get(addr)?.val || []);
-      for (const f of scanned) {
-        if (!seen.has(f)) {
-          seen.add(f);
-          funderAddrs.push(f);
-        }
-      }
-    }
-    const bals = await Promise.all(funderAddrs.map((f) => fetchBalance(f, fresh)));
-    const funders = funderAddrs.map((f, i) => {
-      const raw = bals[i] ? bals[i].raw : 0n;
+    const funders = [];
+    if (includeFunders && acc && acc.exists && acc.main_addr && acc.proof_tx && acc.main_addr !== addr && await verifyFundingProof(acc)) {
+      const mBal = await fetchBalance(acc.main_addr, fresh);
+      const raw = mBal ? mBal.raw : 0n;
       totalRaw += raw;
-      return { addr: f, raw };
-    });
+      funders.push({ addr: acc.main_addr, raw, proofTx: acc.proof_tx });
+    }
     return {
       totalRaw,
       posterRaw: bal ? bal.raw : 0n,
       hasFunders: funders.length > 0,
       mainAddr: funders[0]?.addr || '',
+      proofTx: funders[0]?.proofTx || '',
       funders,
       handle: str(acc?.handle)
     };
   }
 
+  async function hydrateAuthors(rootEl, infoMap = null) {
+    const nodes = Array.from(rootEl.querySelectorAll('[data-author-id]'));
+    if (!nodes.length) return;
+    const addrs = [...new Set(nodes.map((n) => n.getAttribute('data-author-id')).filter((a) => CIRCLE_RE.test(a)))];
+    await Promise.all(addrs.map(async (addr) => {
+      let handle = infoMap?.get(addr)?.handle;
+      if (handle === undefined) {
+        const acc = await findAccount(addr).catch(() => null);
+        handle = str(acc?.handle);
+      }
+      const matching = nodes.filter((el) => el.isConnected && el.getAttribute('data-author-id') === addr);
+      for (const el of matching) {
+        const raw = el.getAttribute('data-author-raw') || '';
+        const safe = await resolveSafeAuthorLabel(addr, raw, handle);
+        if (!el.isConnected) continue;
+        if (el.getAttribute('data-author-short') === '1') {
+          el.innerHTML = `${esc(safe)} <span class="mono">(${esc(shortAddr(addr))})</span>`;
+        } else {
+          el.textContent = safe;
+        }
+      }
+    }));
+  }
+
   async function hydrateBalances(rootEl, includeFunders = true) {
-    const nodes = Array.from(rootEl.querySelectorAll('[data-bal]'));
-    const addrs = [...new Set(nodes.map((n) => n.getAttribute('data-bal')).filter((a) => CIRCLE_RE.test(a)))];
-    const paint = (addr, info) => {
+    const balNodes = Array.from(rootEl.querySelectorAll('[data-bal]'));
+    const authNodes = Array.from(rootEl.querySelectorAll('[data-author-id]'));
+    const balAddrs = balNodes.map((n) => n.getAttribute('data-bal')).filter((a) => CIRCLE_RE.test(a));
+    const authAddrs = authNodes.map((n) => n.getAttribute('data-author-id')).filter((a) => CIRCLE_RE.test(a));
+    const addrs = [...new Set([...balAddrs, ...authAddrs])];
+    const infoMap = new Map();
+    await Promise.all(addrs.map(async (addr) => {
+      const info = await resolveHolderInfo(addr, false, includeFunders);
+      infoMap.set(addr, info);
       const txt = fmtUnit(info.totalRaw, true);
-      for (const el of nodes) {
+      for (const el of balNodes) {
         if (!el.isConnected || el.getAttribute('data-bal') !== addr) continue;
         const pref = el.getAttribute('data-bal-prefix') || '';
         el.textContent = `${lowerText(pref)}${txt}`;
         if (info.hasFunders) {
-          el.title = `holder weight (forum wallet + ${info.funders.length} linked wallet${info.funders.length > 1 ? 's' : ''}: ${info.funders.map((f) => shortAddr(f.addr)).join(', ')}, informational, self-custody wallets only)`;
+          el.title = `holder weight (forum wallet + linked wallet ${shortAddr(info.mainAddr)}, informational, self-custody wallet only)`;
         } else {
           el.title = 'holder weight';
         }
         el.classList.remove('hidden');
       }
-    };
-    await Promise.all(addrs.map(async (addr) => {
-      const info = await resolveHolderInfo(addr, false, includeFunders, false);
-      paint(addr, info);
     }));
-    if (includeFunders) {
-      const now = Date.now();
-      const stale = addrs.filter((a) => {
-        const hit = st.funderCache.get(a);
-        return !hit || now - hit.ts >= 300000;
-      });
-      if (stale.length) {
-        Promise.all(stale.map(async (addr) => {
-          const full = await resolveHolderInfo(addr, false, true, true);
-          paint(addr, full);
-        })).catch(() => {});
-      }
-    }
+    await hydrateAuthors(rootEl, infoMap);
   }
 
   async function refreshAccountContext() {
@@ -1370,37 +1448,77 @@
     return rt;
   }
 
-  async function resolveFee(opType, fallbackOu, wireLen = 0, fresh = false) {
+  function estimateCircleCallWork(method, meta = null, payloadBytes = 0) {
+    const m = meta || st.active?.meta || null;
+    const e = BigInt(Math.max(0, num(m?.kv_entries)));
+    const b = BigInt(Math.max(0, num(m?.kv_bytes)));
+    const p = BigInt(Math.max(0, num(payloadBytes)));
+    const fn = String(method || '');
+    let base;
+    let floor;
+    if (fn === 'tip') {
+      base = 1200000n + e * 8500n + (b * 7n) / 2n + p * 4n;
+      floor = 3000000n;
+    } else if (fn === 'sweep') {
+      base = 1050000n + e * 5500n + (b * 5n) / 2n + p * 4n;
+      floor = 2500000n;
+    } else if (fn === 'spawn_next') {
+      base = 2000000n + e * 3000n + b * 2n + p * 8n;
+      floor = 4000000n;
+    } else if (fn === 'put_media') {
+      base = 950000n + (e + 1n) * 2600n + ((b + p) * 9n) / 5n;
+      floor = 2200000n;
+    } else {
+      base = 900000n + e * 2600n + (b * 3n) / 2n + p * 3n;
+      floor = 2000000n;
+    }
+    const scaled = (base * 16n + 9n) / 10n;
+    const need = scaled > floor ? scaled : floor;
+    return need > 20000000n ? 20000000n : need;
+  }
+
+  async function resolveFee(opType, fallbackOu, wireLen = 0, fresh = false, callCtx = null) {
     const rt = await getRuntimeVersion();
-    if (rt?.tx_signing?.mode !== 'opening') return String(fallbackOu);
+    const workNeed = opType === 'circle_call'
+      ? estimateCircleCallWork(callCtx?.method, callCtx?.meta, callCtx?.payloadBytes || 0)
+      : 0n;
+    if (rt?.tx_signing?.mode !== 'opening') {
+      if (opType === 'circle_call') {
+        const fb = BigInt(bigStr(fallbackOu));
+        const floor = (workNeed + 999n) / 1000n;
+        return (fb > floor ? fb : floor).toString();
+      }
+      return String(fallbackOu);
+    }
     const sized = opType === 'circle_asset_put' || opType === 'circle_asset_put_encrypted';
-    const key = sized ? `${opType}:${Math.max(0, num(wireLen))}` : `${opType}:${fallbackOu}`;
+    const key = sized ? `${opType}:${Math.max(0, num(wireLen))}` : opType;
     const now = Date.now();
     const hit = feeCache.get(key);
-    if (!fresh && hit && now - hit.ts < 60000) return hit.val;
-    const params = sized ? [opType, Math.max(0, num(wireLen))] : [opType];
-    const q = await rpcCall('octra_recommendedFee', params);
-    if (!q || typeof q !== 'object') throw new Error(`Unable to fetch fee quote for ${opType}.`);
+    let q = (!fresh && hit && now - hit.ts < 60000) ? hit.val : null;
+    if (!q) {
+      const params = sized ? [opType, Math.max(0, num(wireLen))] : [opType];
+      q = await rpcCall('octra_recommendedFee', params);
+      if (!q || typeof q !== 'object') throw new Error(`Unable to fetch fee quote for ${opType}.`);
+      feeCache.set(key, { ts: now, val: q });
+    }
     const min = BigInt(bigStr(q.minimum));
     const rec = BigInt(bigStr(q.recommended || q.minimum));
     const lim = q.limit ? BigInt(bigStr(q.limit)) : 0n;
     let want = rec;
     if (opType === 'circle_call') {
       const wpr = q.work_per_raw ? BigInt(bigStr(q.work_per_raw)) : 1000n;
-      const workFloor = wpr > 0n ? ((2000000n + wpr - 1n) / wpr) : 2000n;
+      const cap = q.work_cap ? BigInt(bigStr(q.work_cap)) : 0n;
+      const cappedWork = cap > 0n && workNeed > cap ? cap : workNeed;
+      const workFloor = wpr > 0n ? ((cappedWork + wpr - 1n) / wpr) : 2000n;
       if (want < workFloor) want = workFloor;
     } else if (opType === 'deploy_circle' || opType === 'circle_program_update') {
       const fb = BigInt(bigStr(fallbackOu));
       if (want < fb) want = fb;
-      const out = (want < min ? min : want).toString();
-      feeCache.set(key, { ts: now, val: out });
-      return out;
+      return (want < min ? min : want).toString();
     }
     if (want < min) want = min;
     if (lim > 0n && want > lim) want = lim;
-    const out = want.toString();
-    feeCache.set(key, { ts: now, val: out });
-    return out;
+    return want.toString();
   }
 
   async function waitTxConfirmed(txHash, opType = 'circle_call') {
@@ -1437,9 +1555,17 @@
 
   async function submitSignedTx(signer, to, amountRaw, ou, opType, encryptedData = null, message = null, nonceOverride = null) {
     const needNonce = nonceOverride === null || nonceOverride === undefined;
+    const targetShard = opType === 'circle_call' ? st.shards.find((s) => s.circle === to) : null;
+    const callCtx = opType === 'circle_call'
+      ? {
+        method: encryptedData || '',
+        meta: encryptedData === 'init' ? { kv_entries: 0, kv_bytes: 0 } : (targetShard?.meta || st.active?.meta || null),
+        payloadBytes: message ? utf8Len(message) : 0
+      }
+      : null;
     const [rt, useOu, bal] = await Promise.all([
       getRuntimeVersion(),
-      resolveFee(opType, ou, encryptedData ? encryptedData.length : 0),
+      resolveFee(opType, ou, encryptedData ? encryptedData.length : 0, false, callCtx),
       needNonce ? fetchBalance(signer.address, true) : Promise.resolve(null)
     ]);
     let nonce = nonceOverride;
@@ -1499,7 +1625,6 @@
       if (evictAddr) st.balCache.delete(evictAddr);
       if (method === 'register_account') {
         st.acctCache.clear();
-        st.funderCache.clear();
       }
       const scrollY = window.scrollY;
       flashBanner('tx-banner', `${method} confirmed onchain.`, 'ok');
@@ -1912,7 +2037,7 @@
   function formatTopicLastCell(t, lastReply) {
     if (lastReply) {
       const rName = lastReply.author_name ? esc(lastReply.author_name) : `<span class="mono">${esc(shortAddr(lastReply.author))}</span>`;
-      return `<div class="last-act"><a class="author-link" href="${esc(routeHref(`/u/${lastReply.author}`))}">${rName}</a><div class="muted">epoch ${lastReply.created}</div></div>`;
+      return `<div class="last-act"><a class="author-link" href="${esc(routeHref(`/u/${lastReply.author}`))}" data-author-id="${esc(lastReply.author)}" data-author-raw="${esc(lastReply.author_name)}">${rName}</a><div class="muted">epoch ${lastReply.created}</div></div>`;
     }
     return `<div class="last-act muted">epoch ${t.created}</div>`;
   }
@@ -1921,13 +2046,13 @@
     const tLink = `<a href="${esc(routeHref(`${prefix}/t/${topic.tid}`))}">${esc(lowerText(titleText))}</a>`;
     if (lastReply) {
       const rAuthor = lastReply.author_name
-        ? `<a class="author-link" href="${esc(routeHref(`/u/${lastReply.author}`))}">${esc(lastReply.author_name)}</a> <span class="mono">(${esc(shortAddr(lastReply.author))})</span>`
-        : `<a class="mono" href="${esc(routeHref(`/u/${lastReply.author}`))}">${esc(shortAddr(lastReply.author))}</a>`;
+        ? `<a class="author-link" href="${esc(routeHref(`/u/${lastReply.author}`))}" data-author-id="${esc(lastReply.author)}" data-author-raw="${esc(lastReply.author_name)}" data-author-short="1">${esc(lastReply.author_name)} <span class="mono">(${esc(shortAddr(lastReply.author))})</span></a>`
+        : `<a class="mono" href="${esc(routeHref(`/u/${lastReply.author}`))}" data-author-id="${esc(lastReply.author)}" data-author-raw="">${esc(shortAddr(lastReply.author))}</a>`;
       return `${tLink} <span class="muted">last reply by ${rAuthor} | epoch ${lastReply.created}</span>`;
     }
     const oAuthor = topic.author_name
-      ? `<a class="author-link" href="${esc(routeHref(`/u/${topic.author}`))}">${esc(topic.author_name)}</a> <span class="mono">(${esc(shortAddr(topic.author))})</span>`
-      : `<a class="mono" href="${esc(routeHref(`/u/${topic.author}`))}">${esc(shortAddr(topic.author))}</a>`;
+      ? `<a class="author-link" href="${esc(routeHref(`/u/${topic.author}`))}" data-author-id="${esc(topic.author)}" data-author-raw="${esc(topic.author_name)}" data-author-short="1">${esc(topic.author_name)} <span class="mono">(${esc(shortAddr(topic.author))})</span></a>`
+      : `<a class="mono" href="${esc(routeHref(`/u/${topic.author}`))}" data-author-id="${esc(topic.author)}" data-author-raw="">${esc(shortAddr(topic.author))}</a>`;
     return `${tLink} <span class="muted">by ${oAuthor} | epoch ${topic.created}</span>`;
   }
 
@@ -1965,6 +2090,7 @@
         const cell = rootEl.querySelector(`[data-topic-last="${t.tid}"]`);
         if (cell && cell.isConnected) {
           cell.innerHTML = formatTopicLastCell(t, lr);
+          hydrateAuthors(cell).catch(() => {});
         }
       }
     }));
@@ -2010,6 +2136,7 @@
         }
         const dec = best.hidden ? { text: '[hidden]' } : await e2eDecrypt(best.title, circle, best.author, 'title');
         cell.innerHTML = formatBoardLatestHtml(route.prefix, best, dec.text, bestReply);
+        hydrateAuthors(cell).catch(() => {});
       }
     }
   }
@@ -2039,7 +2166,7 @@
         <td class="num muted">#${t.tid}</td>
         <td>
           <div class="topic-title"><a href="${esc(routeHref(`${prefix}/t/${t.tid}`))}">${esc(dec.text)}</a>${badges}${pinBtn}</div>
-          <div class="topic-sub"><a href="${esc(routeHref(`${prefix}/c/${t.cat}`))}">${esc(cats[t.cat] || 'general')}</a> | by <a class="author-link" href="${esc(routeHref(`/u/${t.author}`))}">${authorLabel}</a> <span class="badge bal hidden" data-bal="${esc(t.author)}" data-bal-prefix="weight: "></span></div>
+          <div class="topic-sub"><a href="${esc(routeHref(`${prefix}/c/${t.cat}`))}">${esc(cats[t.cat] || 'general')}</a> | by <a class="author-link" href="${esc(routeHref(`/u/${t.author}`))}" data-author-id="${esc(t.author)}" data-author-raw="${esc(t.author_name)}" data-author-short="1">${authorLabel}</a> <span class="badge bal hidden" data-bal="${esc(t.author)}" data-bal-prefix="weight: "></span></div>
         </td>
         <td class="num">${t.replies}</td>
         <td class="num">${t.score}</td>
@@ -2266,7 +2393,7 @@
         <tr class="post-head"><td colspan="2"><div class="post-head-flex"><span>${esc(opts.headLeft)}${unenc}</span><span>${esc(opts.headRight)}</span></div></td></tr>
         <tr>
           <td class="post-author">
-            <a class="uname" href="${esc(routeHref(`/u/${opts.author}`))}">${esc(opts.name || shortAddr(opts.author))}</a>
+            <a class="uname" href="${esc(routeHref(`/u/${opts.author}`))}" data-author-id="${esc(opts.author)}" data-author-raw="${esc(opts.name)}">${esc(opts.name || shortAddr(opts.author))}</a>
             <div class="rank">${esc(ROLE[opts.role] || 'Member')}</div>
             <div class="stat"><span class="badge bal hidden" data-bal="${esc(opts.author)}" data-bal-prefix="Weight: "></span></div>
             <div class="stat">Score: ${opts.score}</div>
@@ -2429,7 +2556,7 @@
           }
           const [bal, tipFee] = await Promise.all([
             fetchBalance(st.account.address, true),
-            resolveFee('circle_call', 10000)
+            resolveFee('circle_call', 10000, 0, false, { method: 'tip', meta: route.active.meta, payloadBytes: 16 })
           ]);
           if (!bal || bal.raw < BigInt(micro) + BigInt(tipFee)) {
             const errTxt = `Insufficient forum account balance (${fmtUnit(bal?.raw || 0n)}). Open your Account menu to Add ${unit}.`;
@@ -2560,7 +2687,7 @@
     const app = $('app');
     const [results, holder] = await Promise.all([
       Promise.all(st.shards.map((s) => view(s.circle, 'get_user', [addr]).then(normUser).catch(() => null))),
-      resolveHolderInfo(addr, false, true, false)
+      resolveHolderInfo(addr, false, true)
     ]);
     const newestOk = Boolean(results.length && results[results.length - 1] !== null);
     let name = '';
@@ -2582,15 +2709,18 @@
       tipsIn += BigInt(u.tips_in);
       tipsOut += BigInt(u.tips_out);
     }
+    const nameCollision = name ? await checkHandleCollision(name, addr) : null;
+    const shownName = nameCollision ? `(suppressed: matches @${nameCollision})` : (name || '(unset)');
     const isSelf = newestOk && effectiveAddr() === addr && !st.active.meta.archived;
     app.innerHTML = `
       ${!newestOk ? '<div class="banner err">Unable to read profile from the active circle (RPC error), so profile editing is disabled to prevent overwriting newer data.</div>' : ''}
       <div class="cat-bar"><span>Profile${holder.handle ? ` (@${esc(holder.handle)})` : ''}</span><span>${esc(ROLE[role] || 'Member')}${banned ? ' [BANNED]' : ''}</span></div>
       <table class="board">
-        <tr><th class="th-label">Display Name</th><td>${esc(name || '(unset)')}</td></tr>
+        <tr><th class="th-label">Username</th><td>${holder.handle ? `<strong class="uname">@${esc(holder.handle)}</strong>` : '<span class="muted">(unregistered address)</span>'}</td></tr>
+        <tr><th>Display Name</th><td>${esc(shownName)}</td></tr>
         <tr><th>Forum Account Address</th><td class="mono">${esc(addr)}</td></tr>
-        <tr><th>Weight</th><td id="u-weight-cell"><strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.hasFunders ? ` <span class="badge">${holder.funders.length} linked wallet${holder.funders.length > 1 ? 's' : ''} (informational)</span>` : ''}</td></tr>
-        <tr id="u-funders-row"${holder.funders.length ? '' : ' hidden'}><th>Linked Wallets</th><td><div id="u-funders-list" class="funder-list">${holder.funders.map((f) => `<div>${esc(f.addr)}</div>`).join('')}</div></td></tr>
+        <tr><th>Weight</th><td id="u-weight-cell"><strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.hasFunders ? ' <span class="badge">linked wallet (informational)</span>' : ''}</td></tr>
+        <tr id="u-funders-row"${holder.funders.length ? '' : ' hidden'}><th>Linked Wallet</th><td><div id="u-funders-list" class="funder-list">${holder.funders.map((f) => `<div>${esc(f.addr)}</div>`).join('')}</div></td></tr>
         <tr><th>Bio</th><td>${esc(bio || '(none)')}</td></tr>
         <tr><th>Lifetime Posts</th><td>${posts}</td></tr>
         <tr><th>Lifetime Reputation</th><td>${rep}</td></tr>
@@ -2604,20 +2734,6 @@
         <input id="pr-bio" class="input" type="text" maxlength="200" value="${esc(bio)}" placeholder="Short bio">
         <div class="form-row"><button type="button" id="pr-save" class="btn btn-primary">Save Profile Onchain</button></div>
       </div>` : ''}`;
-    const hitF = st.funderCache.get(addr);
-    if (!hitF || Date.now() - hitF.ts >= 300000) {
-      resolveHolderInfo(addr, false, true, true).then((full) => {
-        const wCell = $('u-weight-cell');
-        if (!wCell || !wCell.isConnected) return;
-        wCell.innerHTML = `<strong>${esc(fmtUnit(full.totalRaw))}</strong>${full.hasFunders ? ` <span class="badge">${full.funders.length} linked wallet${full.funders.length > 1 ? 's' : ''} (informational)</span>` : ''}`;
-        const fRow = $('u-funders-row');
-        const fList = $('u-funders-list');
-        if (fRow && fList && full.funders.length) {
-          fList.innerHTML = full.funders.map((f) => `<div>${esc(f.addr)}</div>`).join('');
-          fRow.hidden = false;
-        }
-      }).catch(() => {});
-    }
     const sv = $('pr-save');
     if (sv) {
       sv.onclick = async () => {
@@ -2627,6 +2743,8 @@
           return flashBanner('tx-banner', 'Display name (max 48 bytes) or bio (max 200 bytes) is too long.', 'err');
         }
         if (isReservedName(newName)) return flashBanner('tx-banner', 'This display name is reserved and cannot be used.', 'err');
+        const col = await checkHandleCollision(newName, st.account.address);
+        if (col) return flashBanner('tx-banner', `This display name matches another user's registered @${col} username.`, 'err');
         try {
           sv.disabled = true;
           await executeCircleCall('set_profile', [newName, newBio]);
@@ -2716,17 +2834,34 @@
 
   async function renderSearch(route, q) {
     const query = (q || '').trim().toLowerCase();
-    const data = await view(route.active.circle, 'get_threads', [-1, 1, 25]);
-    const list = Array.isArray(data?.threads) ? data.threads.map(normThread).filter(Boolean) : [];
+    const list = [];
+    const seen = new Set();
+    let total = 0;
+    const pageSize = 50;
+    const maxPages = 10;
+    for (let pg = 1; pg <= maxPages; pg++) {
+      const data = await view(route.active.circle, 'get_threads', [-1, pg, pageSize]);
+      if (pg === 1) total = Math.max(0, num(data?.total));
+      const batch = Array.isArray(data?.threads) ? data.threads.map(normThread).filter(Boolean) : [];
+      if (!batch.length) break;
+      for (const t of batch) {
+        if (!seen.has(t.tid)) {
+          seen.add(t.tid);
+          list.push(t);
+        }
+      }
+      if (batch.length < pageSize || list.length >= total) break;
+    }
     const hits = [];
     for (const t of list) {
       const title = (await e2eDecrypt(t.title, route.active.circle, t.author, 'title')).text;
       const body = (await e2eDecrypt(t.body, route.active.circle, t.author, 'body')).text;
-      if (!query || `${title} ${body} ${t.author_name}`.toLowerCase().includes(query)) hits.push(t);
+      if (!query || `${title} ${body} ${t.author_name} ${t.author}`.toLowerCase().includes(query)) hits.push(t);
     }
     const cats = route.active.meta.categories || [];
+    const scope = total > list.length ? `scanned ${list.length} of ${total} topics` : `scanned all ${list.length} topics`;
     $('app').innerHTML = `
-      <div class="cat-bar"><span>Search: ${esc(q)}</span><span>${hits.length} matches (latest ${list.length} topics in Circle #${route.active.index})</span></div>
+      <div class="cat-bar"><span>Search: ${esc(q)}</span><span>${hits.length} matches (${scope} in Circle #${route.active.index})</span></div>
       <table class="board"><thead><tr><th class="num">ID</th><th>Topic</th><th class="num">Replies</th><th class="num">Score</th><th class="num">Last Activity</th></tr></thead>
       <tbody>${await renderThreadRows(hits, cats, route.prefix, route.active.circle, route.active.meta.privacy_mode)}</tbody></table>`;
     hydrateLastReplies($('app'), route, hits).catch(() => {});
@@ -2877,10 +3012,11 @@
       ? `Recent cadence: <strong>${cad.sec.toFixed(1)} s / epoch</strong> (median of last ${cad.sample} finalized epochs around #${cad.head})`
       : 'Recent cadence unavailable from RPC (using 10.0 s / epoch estimate)';
 
+    const origBoardCount = cats.length;
     const boardRowsHtml = cats.map((c, i) => `
-      <div class="board-edit-row">
+      <div class="board-edit-row" data-board-row="${i}">
         <span class="board-idx">#${i}</span>
-        <input class="input flex-1" type="text" maxlength="32" data-board-in="${i}" value="${esc(c)}"${dis}>
+        <input class="input flex-1" type="text" maxlength="32" data-board-in="${i}" data-board-existing="1" value="${esc(c)}"${dis}>
       </div>`).join('');
 
     const pinRowsHtml = pinned.length
@@ -3029,13 +3165,24 @@
       addB.onclick = () => {
         const name = $('new-board-name').value.trim();
         if (!name) return;
+        if (utf8Len(name) > 32) return flashBanner('tx-banner', 'Board name must be at most 32 UTF-8 bytes.', 'err');
         const list = $('boards-edit-list');
         const idx = list.querySelectorAll('[data-board-in]').length;
         if (idx >= 16) return flashBanner('tx-banner', 'Maximum of 16 boards supported per circle.', 'err');
         const row = document.createElement('div');
         row.className = 'board-edit-row';
-        row.innerHTML = `<span class="board-idx">#${idx}</span><input class="input flex-1" type="text" maxlength="32" data-board-in="${idx}" value="${esc(name)}">`;
+        row.setAttribute('data-board-draft', '1');
+        row.innerHTML = `<span class="board-idx">#${idx}</span><input class="input flex-1" type="text" maxlength="32" data-board-in="${idx}" value="${esc(name)}"><button type="button" class="btn btn-sm btn-danger" data-board-rm>remove</button>`;
         list.appendChild(row);
+        row.querySelector('[data-board-rm]').onclick = () => {
+          row.remove();
+          list.querySelectorAll('.board-edit-row').forEach((r, k) => {
+            const idxEl = r.querySelector('.board-idx');
+            const inp = r.querySelector('[data-board-in]');
+            if (idxEl) idxEl.textContent = `#${k}`;
+            if (inp) inp.setAttribute('data-board-in', String(k));
+          });
+        };
         $('new-board-name').value = '';
       };
     }
@@ -3045,8 +3192,28 @@
       cfgSave.onclick = async () => {
         const title = $('cfg-title').value.trim();
         const desc = $('cfg-desc').value.trim();
-        const names = Array.from($('boards-edit-list').querySelectorAll('[data-board-in]'))
-          .map((el) => el.value.trim()).filter(Boolean);
+        const inputs = Array.from($('boards-edit-list').querySelectorAll('[data-board-in]'));
+        const names = [];
+        const seenNames = new Set();
+        for (let i = 0; i < inputs.length; i++) {
+          const val = inputs[i].value.trim();
+          const isExisting = i < origBoardCount || inputs[i].getAttribute('data-board-existing') === '1';
+          if (!val) {
+            if (isExisting) {
+              return flashBanner('tx-banner', `Existing board #${i} cannot be left blank because removing a board shifts indices on older topics. Rename it instead.`, 'err');
+            }
+            continue;
+          }
+          if (utf8Len(val) > 32) {
+            return flashBanner('tx-banner', `Board #${i} exceeds 32 UTF-8 bytes.`, 'err');
+          }
+          const low = val.toLowerCase();
+          if (seenNames.has(low)) {
+            return flashBanner('tx-banner', `Duplicate board name "${val}" is not allowed.`, 'err');
+          }
+          seenNames.add(low);
+          names.push(val);
+        }
         if (!title || !names.length) return flashBanner('tx-banner', 'Title and at least one board are required.', 'err');
         try {
           cfgSave.disabled = true;
@@ -3089,19 +3256,19 @@
       },
       {
         q: `How do I register an account, and why does it ask for 1 ${unit}?`,
-        a: `1) Click Sign In / Register and open Register New Account. 2) Pick a username (3-32 characters) and a strong passphrase (12+ characters, save it in a password manager). Your browser generates a dedicated forum wallet and encrypts it locally before storing it onchain. 3) Send at least 1 ${unit} from a self-custody wallet you control (never an exchange) to the generated forum address. Once confirmed onchain, registration finishes automatically. The 1 ${unit} is not a fee paid to anyone: it stays 100% yours inside your forum wallet for tiny network fees and tips, and can be withdrawn anytime.`
+        a: `1) Click Sign In / Register and open Register New Account. 2) Pick a username (3-32 characters) and a strong unique passphrase (click Generate for a 24-character random passphrase and save it in a password manager). Your browser generates a dedicated forum wallet and encrypts it locally before storing it onchain. 3) Send at least 1 ${unit} from a self-custody wallet you control (never an exchange) to the generated forum address. Once confirmed onchain, registration finishes automatically. The 1 ${unit} is not a fee paid to anyone: it stays 100% yours inside your forum wallet for tiny network fees and tips, and can be withdrawn anytime.`
       },
       {
-        q: `How does Weight work, and how do I link wallets?`,
-        a: `Weight signals public ${unit} holdings across the forum without ever connecting or sharing your main wallet's private key. Your Weight equals your forum wallet balance plus the live public balance of each linked self-custody wallet. The wallet you send your initial 1 ${unit} registration transfer from is linked automatically and recorded onchain. To link extra wallets (or top up), open your top-right Account menu, copy your forum address, send at least 0.1 ${unit} from each self-custody wallet you want linked, and click Refresh Balance & Linked Wallets once confirmed. Never send from or withdraw to an exchange hot wallet.`
+        q: `How does Weight work, and how do I link a wallet?`,
+        a: `Weight signals public ${unit} holdings across the forum without ever connecting or sharing your main wallet's private key. Your Weight equals your forum wallet balance plus the live public balance of your primary linked self-custody wallet. The wallet you send your initial 1 ${unit} registration transfer from is recorded permanently onchain so it never drops off as you post, and random transfers from other users cannot inject balances onto your profile. You can update or unlink your primary wallet anytime from your top-right Account menu. Never send from or withdraw to an exchange hot wallet.`
       },
       {
         q: 'What is the difference between Balance in the top right and Weight in the forum?',
         a: `The top-right account button shows only your spendable forum wallet balance (used for posting fees and tips). Everywhere inside the forum (topic lists, posts, users directory, and author profiles), your combined Weight is shown instead.`
       },
       {
-        q: 'Can I sign in from another device, and what if my passphrase is ever exposed?',
-        a: 'Yes. Your account key is encrypted locally in your browser (PBKDF2-SHA256 600k iterations + AES-256-GCM) and stored onchain inside the forum Circle, so you can sign in from any browser with your username and passphrase. Because historical onchain transactions are immutable, changing your passphrase does not erase older vault ciphertexts from chain history. If a passphrase is ever leaked, withdraw your funds to a brand-new account.'
+        q: 'Can I sign in from another device, and how should I keep my forum wallet safe?',
+        a: `Yes. Your account key is encrypted locally in your browser (PBKDF2-SHA256 600k iterations + AES-256-GCM) and stored publicly onchain inside the forum Circle, so you can sign in from any browser with your username and passphrase. Because encrypted vaults are public forever onchain, always use a strong unique passphrase (such as the built-in 24-character generator) and keep only small spending amounts in your forum wallet for fees and tips, storing larger ${unit} balances in your linked self-custody wallet. Changing your passphrase does not erase older vault ciphertexts from chain history. If a passphrase is ever leaked, withdraw your funds to a brand-new account.`
       },
       {
         q: `How do upvotes, reputation, and ${unit} tips work?`,
@@ -3470,31 +3637,38 @@
       if (st.account.signedIn) {
         $('wm-title').textContent = st.account.handle ? `account @${st.account.handle}` : 'forum account';
         const holder = await resolveHolderInfo(st.account.address, true, true);
+        const warnThreshold = 5n * (10n ** BigInt(Math.max(0, num(st.cfg?.unit_decimals, 6))));
+        const balWarnHtml = holder.posterRaw >= warnThreshold
+          ? `<div class="banner">notice: your forum wallet holds ${esc(fmtUnit(holder.posterRaw))}. encrypted vaults are public onchain forever, so keep only small spending amounts here for fees and tips and withdraw larger balances to your self-custody wallet.</div>`
+          : '';
         const funderHtml = holder.funders.length
-          ? holder.funders.map((f) => `<div class="form-row"><span class="mono">${esc(f.addr)}</span> <strong>${esc(fmtUnit(f.raw, true))}</strong> <button type="button" class="btn btn-sm" data-use-wd="${esc(f.addr)}">use for withdraw</button></div>`).join('')
-          : `<div class="muted">none linked yet. send at least 0.1 ${esc(unit)} from any self-custody wallet to your forum address above, then click refresh.</div>`;
+          ? holder.funders.map((f) => `<div class="form-row"><span class="mono">${esc(f.addr)}</span> <strong>${esc(fmtUnit(f.raw, true))}</strong> <button type="button" class="btn btn-sm" data-use-wd="${esc(f.addr)}">use for withdraw</button>${st.account.handle ? ' <button type="button" class="btn btn-sm btn-danger" id="ac-unlink-main">unlink</button>' : ''}</div>`).join('')
+          : `<div class="muted">none linked onchain yet. send at least 0.1 ${esc(unit)} from your self-custody wallet to your forum address, then scan below to save it permanently onchain.</div>`;
         body.innerHTML = `
           <div class="code-box">username: <strong>${esc(st.account.handle ? '@' + st.account.handle : '(imported key)')}</strong>
 forum wallet balance: <strong>${esc(fmtUnit(holder.posterRaw))}</strong> (spendable, shown only in top right)
-weight: <strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.hasFunders ? ` (forum wallet + ${holder.funders.length} linked wallet${holder.funders.length > 1 ? 's' : ''}, shown in forum)` : ' (shown in forum)'}</div>
+weight: <strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.hasFunders ? ' (forum wallet + linked primary wallet, shown in forum)' : ' (shown in forum)'}</div>
+          ${balWarnHtml}
           <div class="form-grid">
-            <strong>Top Up Balance or Link Wallets for Weight</strong>
+            <strong>Top Up Balance or Link Primary Wallet</strong>
             <ul class="help-list">
-              <li>Send any amount of ${esc(unit)} to your forum address below to top up fees and tips.</li>
-              <li>To add a wallet's public balance to your forum <strong>Weight</strong>, send at least <strong>0.1 ${esc(unit)}</strong> from that self-custody wallet to this address (your main private key is never shared).</li>
-              <li>Your registration wallet is saved onchain automatically. Additional linked wallets appear from recent incoming transfers. Never send from an exchange hot wallet.</li>
+              <li>Send small spending amounts of ${esc(unit)} to your forum address below for fees and tips (keep larger balances in your self-custody wallet).</li>
+              <li>Your linked primary self-custody wallet is stored permanently onchain so its public balance counts toward your forum <strong>Weight</strong> without exposing your main key and without dropping off after recent activity.</li>
+              <li>Random transfers from other users are never auto-linked. Never send from an exchange hot wallet.</li>
             </ul>
             <div class="copy-row">
               <span class="copy-val">${esc(st.account.address)}</span>
               <button type="button" id="ac-copy-addr" class="btn btn-sm">Copy</button>
             </div>
             <div class="form-row">
-              <button type="button" id="ac-check-topup" class="btn btn-primary btn-sm">Refresh Balance &amp; Linked Wallets</button>
+              <button type="button" id="ac-check-topup" class="btn btn-primary btn-sm">Refresh Balance</button>
+              ${st.account.handle ? '<button type="button" id="ac-scan-funders" class="btn btn-sm">Scan Transfers to Link Wallet</button>' : ''}
             </div>
             <div>
-              <div class="field-label">Linked Wallets for Weight (${holder.funders.length})</div>
+              <div class="field-label">Linked Primary Wallet for Weight</div>
               <div class="code-box funder-list">${funderHtml}</div>
             </div>
+            <div id="ac-link-cands" class="form-grid" hidden></div>
           </div>
           <div class="form-grid">
             <strong>Withdraw ${esc(unit)}</strong>
@@ -3511,9 +3685,10 @@ weight: <strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.hasFunders ? `
             <div class="form-grid mt-8">
               <div class="muted">Note: older vault ciphertexts stay in immutable chain history. If your old passphrase was leaked, withdraw funds to a brand-new account instead.</div>
               <div class="form-row">
-                <input id="cp-pass1" class="input flex-1" type="password" placeholder="New passphrase (min 12 chars)" autocomplete="new-password">
+                <input id="cp-pass1" class="input flex-1" type="password" placeholder="New strong passphrase (use generate)" autocomplete="new-password">
                 <button type="button" id="cp-gen" class="btn btn-sm">Generate</button>
               </div>
+              <div id="cp-meter" class="pw-meter"></div>
               <input id="cp-pass2" class="input" type="password" placeholder="Confirm new passphrase" autocomplete="new-password">
               <div id="cp-gen-show" class="code-box" hidden></div>
               <div class="form-row"><button type="button" id="cp-go" class="btn">Update Onchain Vault</button></div>
@@ -3531,22 +3706,78 @@ weight: <strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.hasFunders ? `
           el.textContent = lowerText(txt);
         };
         normalizeCase($('wallet-modal'));
-        body.onclick = (e) => {
+        wirePassMeter('cp-pass1', 'cp-meter', () => st.account.handle);
+        const updateLinkedWallet = async (newMain, newProof) => {
+          const acc = await findAccount(st.account.address, true);
+          if (!acc || !acc.exists || !acc.vault) throw new Error('Onchain account record not found.');
+          setMsg(newMain ? `Linking ${shortAddr(newMain)} permanently onchain...` : 'Unlinking primary wallet onchain...', 'status-wait');
+          await executeCircleCall('register_account', [acc.handle || st.account.handle, acc.vault, newMain, newProof]);
+          st.acctCache.clear();
+          await refreshAccountContext();
+          await draw();
+        };
+        body.onclick = async (e) => {
           const chip = e.target.closest('[data-use-wd]');
           if (chip) {
             $('wd-to').value = chip.getAttribute('data-use-wd');
             setMsg('Filled withdrawal destination. Double-check this is your self-custody wallet, not an exchange.', 'status-wait');
+            return;
+          }
+          const linkBtn = e.target.closest('[data-link-addr]');
+          if (linkBtn) {
+            try {
+              linkBtn.disabled = true;
+              await updateLinkedWallet(linkBtn.getAttribute('data-link-addr'), linkBtn.getAttribute('data-link-tx'));
+            } catch (err) {
+              linkBtn.disabled = false;
+              setMsg(err.message || String(err), 'status-err');
+            }
           }
         };
+        const unlinkBtn = $('ac-unlink-main');
+        if (unlinkBtn) {
+          unlinkBtn.onclick = async () => {
+            try {
+              unlinkBtn.disabled = true;
+              await updateLinkedWallet('', '');
+            } catch (err) {
+              unlinkBtn.disabled = false;
+              setMsg(err.message || String(err), 'status-err');
+            }
+          };
+        }
+        const scanBtn = $('ac-scan-funders');
+        if (scanBtn) {
+          scanBtn.onclick = async () => {
+            try {
+              scanBtn.disabled = true;
+              setMsg('Scanning your recent confirmed incoming transfers...', 'status-wait');
+              const cands = await scanMyFundingCandidates(st.account.address);
+              const box = $('ac-link-cands');
+              if (!cands.length) {
+                box.hidden = true;
+                setMsg(`No recent confirmed incoming transfers >= 0.1 ${unit} found. Send at least 0.1 ${unit} from your self-custody wallet first.`, 'status-wait');
+              } else {
+                box.innerHTML = `<div class="field-label">Recent Incoming Self-Custody Senders (select yours to store onchain)</div><div class="code-box funder-list">${cands.map((c) => `<div class="form-row"><span class="mono">${esc(c.addr)}</span> <strong>${esc(fmtUnit(c.balRaw, true))}</strong> ${c.addr === holder.mainAddr ? '<span class="badge ok">linked</span>' : `<button type="button" class="btn btn-primary btn-sm" data-link-addr="${esc(c.addr)}" data-link-tx="${esc(c.txHash)}">link onchain</button>`}</div>`).join('')}</div>`;
+                box.hidden = false;
+                normalizeCase(box);
+                setMsg(`Found ${cands.length} recent sender${cands.length > 1 ? 's' : ''}. Select your own self-custody wallet to save permanently onchain.`, 'status-ok');
+              }
+            } catch (err) {
+              setMsg(err.message || String(err), 'status-err');
+            } finally {
+              scanBtn.disabled = false;
+            }
+          };
+        }
         $('ac-copy-addr').onclick = async () => {
           try { await navigator.clipboard.writeText(st.account.address); } catch (_) {}
           setMsg(`Copied account address. Send ${unit} from any self-custody wallet to top up.`, 'status-ok');
         };
         $('ac-check-topup').onclick = async () => {
           $('ac-check-topup').disabled = true;
-          setMsg('Checking onchain balance and incoming transfers...', 'status-wait');
+          setMsg('Checking onchain balance...', 'status-wait');
           st.balCache.clear();
-          st.funderCache.clear();
           st.acctCache.clear();
           await refreshAccountContext();
           await draw();
@@ -3574,6 +3805,7 @@ weight: <strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.hasFunders ? `
           const g = genStrongPassphrase();
           $('cp-pass1').value = g;
           $('cp-pass2').value = g;
+          $('cp-pass1').dispatchEvent(new Event('input'));
           $('cp-gen-show').textContent = `Generated passphrase (save in your password manager): ${g}`;
           $('cp-gen-show').hidden = false;
         };
@@ -3581,7 +3813,8 @@ weight: <strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.hasFunders ? `
         if (cpGo) cpGo.onclick = async () => {
           const p1 = $('cp-pass1').value;
           const p2 = $('cp-pass2').value;
-          if (p1.length < 12) return setMsg('Passphrase must be at least 12 characters.', 'status-err');
+          const ev = evaluatePassphrase(p1, st.account.handle);
+          if (!ev.ok) return setMsg(ev.reason, 'status-err');
           if (p1 !== p2) return setMsg('Passphrases do not match.', 'status-err');
           try {
             cpGo.disabled = true;
@@ -3721,20 +3954,21 @@ weight: <strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.hasFunders ? `
             <div class="form-grid">
               <div class="muted"><strong>How registration works:</strong></div>
               <ul class="help-list">
-                <li><strong>Step 1:</strong> Pick a username and strong passphrase (12+ chars). Your browser generates a dedicated forum wallet and encrypts it locally before storing it onchain.</li>
-                <li><strong>Step 2:</strong> Send <strong>1 ${esc(unit)}</strong> from your self-custody wallet (never an exchange) to the generated address. That funding wallet is linked automatically so its public balance counts toward your forum <strong>Weight</strong> without exposing your main key.</li>
-                <li><strong>Step 3:</strong> Your 1 ${esc(unit)} stays 100% yours inside your forum wallet for posting fees and tips, and can be withdrawn anytime.</li>
+                <li><strong>Step 1:</strong> Pick a username and strong unique passphrase (click Generate for 24 random chars). Your browser encrypts a dedicated forum wallet locally and stores the ciphertext publicly onchain.</li>
+                <li><strong>Step 2:</strong> Send <strong>1 ${esc(unit)}</strong> from your self-custody wallet (never an exchange) to the generated address. That wallet is saved permanently onchain for your forum <strong>Weight</strong> without exposing your main key.</li>
+                <li><strong>Step 3:</strong> Keep only small spending amounts in your forum wallet for fees and tips, storing larger balances in your self-custody wallet. Your 1 ${esc(unit)} stays yours and can be withdrawn anytime.</li>
               </ul>
               <div>
                 <label class="field-label" for="rg-handle">Username (3-32 chars: letters, numbers, _ or -)</label>
                 <input id="rg-handle" class="input" type="text" maxlength="32" placeholder="Choose a username" autocomplete="username">
               </div>
               <div>
-                <label class="field-label" for="rg-p1">Forum Passphrase (min 12 chars, save in a password manager)</label>
+                <label class="field-label" for="rg-p1">Forum Passphrase (strong &amp; unique, save in a password manager)</label>
                 <div class="form-row">
-                  <input id="rg-p1" class="input flex-1" type="password" placeholder="choose a strong passphrase" autocomplete="new-password">
+                  <input id="rg-p1" class="input flex-1" type="password" placeholder="choose a strong passphrase (or click generate)" autocomplete="new-password">
                   <button type="button" id="rg-gen" class="btn btn-sm">Generate</button>
                 </div>
+                <div id="rg-meter" class="pw-meter"></div>
               </div>
               <div>
                 <label class="field-label" for="rg-p2">Confirm Passphrase</label>
@@ -3747,10 +3981,14 @@ weight: <strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.hasFunders ? `
               </div>
             </div>`;
 
+          wirePassMeter('rg-p1', 'rg-meter', () => $('rg-handle')?.value || '');
+          $('rg-handle').oninput = () => $('rg-p1')?.dispatchEvent(new Event('input'));
+
           $('rg-gen').onclick = () => {
             const g = genStrongPassphrase();
             $('rg-p1').value = g;
             $('rg-p2').value = g;
+            $('rg-p1').dispatchEvent(new Event('input'));
             $('rg-gen-show').textContent = `Generated passphrase (copy to your password manager): ${g}`;
             $('rg-gen-show').hidden = false;
           };
@@ -3761,7 +3999,8 @@ weight: <strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.hasFunders ? `
             const p2 = $('rg-p2').value;
             if (!HANDLE_RE.test(handle)) return setMsg('Username must be 3-32 chars (letters, numbers, _ or -).', 'status-err');
             if (isReservedName(handle)) return setMsg('This username is reserved and cannot be used.', 'status-err');
-            if (p1.length < 12) return setMsg('Passphrase must be at least 12 characters.', 'status-err');
+            const ev = evaluatePassphrase(p1, handle);
+            if (!ev.ok) return setMsg(ev.reason, 'status-err');
             if (p1 !== p2) return setMsg('Passphrases do not match.', 'status-err');
             try {
               $('rg-next').disabled = true;
@@ -3810,7 +4049,7 @@ weight: <strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.hasFunders ? `
                   <span class="copy-val">1 ${esc(unit)} (minimum, from a self-custody wallet)</span>
                 </div>
               </div>
-              <div class="muted">Once confirmed onchain (usually 10-20s), registration completes automatically and links your sender wallet's public balance to your Weight. You can link more wallets later from your Account menu by sending &ge; 0.1 ${esc(unit)} from each wallet.</div>` : ''}
+              <div class="muted">Once confirmed onchain (usually 10-20s), registration completes automatically and records your funding wallet permanently onchain for your Weight. You can change or unlink it anytime from your Account menu.</div>` : ''}
               <div class="form-row">
                 <input id="rg-new-handle" class="input flex-1" type="text" maxlength="32" value="${esc(pending.handle)}" placeholder="Change username (keeps same funded key)">
                 <button type="button" id="rg-chg-handle" class="btn btn-sm">Change Username</button>
@@ -3962,7 +4201,6 @@ weight: <strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.hasFunders ? `
               st.viewCache.clear();
               st.balCache.clear();
               st.acctCache.clear();
-              st.funderCache.clear();
               await walkShards();
               await refreshAccountContext();
               closeAccountModal();

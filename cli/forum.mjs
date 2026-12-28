@@ -224,12 +224,41 @@ export function txSigningPayload(tx, runtime = null) {
   return oce1Frame(['octra:transaction:scope', chain, domain, body]);
 }
 
+export function estimateCircleCallWork(method, meta = null, payloadBytes = 0) {
+  const e = BigInt(Math.max(0, Math.trunc(Number(meta?.kv_entries) || 0)));
+  const b = BigInt(Math.max(0, Math.trunc(Number(meta?.kv_bytes) || 0)));
+  const p = BigInt(Math.max(0, Math.trunc(Number(payloadBytes) || 0)));
+  const m = String(method || '');
+  let base;
+  let floor;
+  if (m === 'tip') {
+    base = 1200000n + e * 8500n + (b * 7n) / 2n + p * 4n;
+    floor = 3000000n;
+  } else if (m === 'sweep') {
+    base = 1050000n + e * 5500n + (b * 5n) / 2n + p * 4n;
+    floor = 2500000n;
+  } else if (m === 'spawn_next') {
+    base = 2000000n + e * 3000n + b * 2n + p * 8n;
+    floor = 4000000n;
+  } else if (m === 'put_media') {
+    base = 950000n + (e + 1n) * 2600n + ((b + p) * 9n) / 5n;
+    floor = 2200000n;
+  } else {
+    base = 900000n + e * 2600n + (b * 3n) / 2n + p * 3n;
+    floor = 2000000n;
+  }
+  const scaled = (base * 16n + 9n) / 10n;
+  const need = scaled > floor ? scaled : floor;
+  return need > 20000000n ? 20000000n : need;
+}
+
 export class Rpc {
   constructor(urls) {
     this.urls = (Array.isArray(urls) ? urls : [urls]).filter(Boolean);
     if (!this.urls.length) throw new Error('at least one rpc url required');
     this._runtime = null;
     this._runtimeTs = 0;
+    this._metaCache = new Map();
   }
 
   async runtimeVersion(fresh = false) {
@@ -242,9 +271,34 @@ export class Rpc {
     return this._runtime;
   }
 
-  async resolveFee(opType, fallbackOu, wireLen = 0) {
+  async cachedMeta(circleId, signer = null) {
+    if (!CIRCLE_RE.test(circleId || '')) return null;
+    const now = Date.now();
+    const hit = this._metaCache.get(circleId);
+    if (hit && now - hit.ts < 15000) return hit.val;
+    try {
+      const m = await this.viewJson(circleId, 'get_meta', [], signer);
+      if (m && typeof m === 'object') {
+        this._metaCache.set(circleId, { ts: now, val: m });
+        return m;
+      }
+    } catch (_) {}
+    return hit ? hit.val : null;
+  }
+
+  async resolveFee(opType, fallbackOu, wireLen = 0, callCtx = null) {
     const rt = await this.runtimeVersion();
-    if (rt?.tx_signing?.mode !== 'opening') return String(fallbackOu);
+    const workNeed = opType === 'circle_call'
+      ? estimateCircleCallWork(callCtx?.method, callCtx?.meta, callCtx?.payloadBytes || 0)
+      : 0n;
+    if (rt?.tx_signing?.mode !== 'opening') {
+      if (opType === 'circle_call') {
+        const fb = BigInt(fallbackOu || 0);
+        const floor = (workNeed + 999n) / 1000n;
+        return (fb > floor ? fb : floor).toString();
+      }
+      return String(fallbackOu);
+    }
     const sized = opType === 'circle_asset_put' || opType === 'circle_asset_put_encrypted';
     const params = sized ? [opType, Math.max(0, Number(wireLen) || 0)] : [opType];
     const r = await this.call('octra_recommendedFee', params);
@@ -258,7 +312,9 @@ export class Rpc {
     let want = rec;
     if (opType === 'circle_call') {
       const wpr = q.work_per_raw ? BigInt(q.work_per_raw) : 1000n;
-      const workFloor = wpr > 0n ? ((2000000n + wpr - 1n) / wpr) : 2000n;
+      const cap = q.work_cap ? BigInt(q.work_cap) : 0n;
+      const cappedWork = cap > 0n && workNeed > cap ? cap : workNeed;
+      const workFloor = wpr > 0n ? ((cappedWork + wpr - 1n) / wpr) : 2000n;
       if (want < workFloor) want = workFloor;
     } else if (opType === 'deploy_circle' || opType === 'circle_program_update') {
       const fb = BigInt(fallbackOu || 0);
@@ -391,10 +447,16 @@ export class Signer {
     return Math.max(Number(b.nonce || 0), Number(b.pending_nonce || 0)) + 1;
   }
 
-  async submit(to, amount, ou, opType = 'standard', encryptedData = null, message = null, nonce = null, explicitOu = false) {
+  async submit(to, amount, ou, opType = 'standard', encryptedData = null, message = null, nonce = null, explicitOu = false, callCtx = null) {
     const t0 = Date.now();
     const rt = await this.rpc.runtimeVersion();
-    const useOu = explicitOu ? String(ou) : await this.rpc.resolveFee(opType, ou, encryptedData ? encryptedData.length : 0);
+    let ctx = callCtx;
+    if (!explicitOu && opType === 'circle_call' && !ctx) {
+      const method = typeof encryptedData === 'string' ? encryptedData : '';
+      const meta = method && method !== 'init' ? await this.rpc.cachedMeta(to, this) : null;
+      ctx = { method, meta, payloadBytes: message ? Buffer.byteLength(String(message), 'utf8') : 0 };
+    }
+    const useOu = explicitOu ? String(ou) : await this.rpc.resolveFee(opType, ou, encryptedData ? encryptedData.length : 0, ctx);
     const useNonce = nonce ?? await this.nextNonce();
     const nowMs = Date.now();
     const tx = {
@@ -470,8 +532,12 @@ export class Signer {
     return out;
   }
 
-  async circleCall(circleId, method, params = [], ou = 10000, amount = '0') {
-    return this.submit(circleId, amount, ou, 'circle_call', method, JSON.stringify(params));
+  async circleCall(circleId, method, params = [], ou = 10000, amount = '0', explicitOu = false) {
+    const msg = JSON.stringify(params);
+    const meta = !explicitOu && method !== 'init' ? await this.rpc.cachedMeta(circleId, this) : null;
+    const res = await this.submit(circleId, amount, ou, 'circle_call', method, msg, null, explicitOu, { method, meta, payloadBytes: Buffer.byteLength(msg, 'utf8') });
+    if (res.ok) this.rpc._metaCache.delete(circleId);
+    return res;
   }
 
   async deployWasmCircle(wasmPath, sealed = false) {
@@ -1031,11 +1097,12 @@ global flags: --rpc <url> --circle <oct...> --config <path> --wallet <path> --ac
     }
 
     const storageCost = Number(meta.kv_entries || 0) * 32 + Math.ceil(Number(meta.kv_bytes || 0) / 16);
+    const tipWorkEst = estimateCircleCallWork('tip', meta, 0);
     const maxCost = Number(opts['max-storage-cost'] || 11000);
     const maxBytes = Number(opts['max-bytes'] || 150000);
     const maxEntries = Number(opts['max-entries'] || 350);
-    if (!opts.force && !nextId && plan.mode !== 'resume_sealed' && storageCost < maxCost && meta.kv_bytes < maxBytes && meta.kv_entries < maxEntries) {
-      print({ ok: true, action: 'noop', circle: parentCircle, storage_cost: storageCost, kv_entries: meta.kv_entries, kv_bytes: meta.kv_bytes });
+    if (!opts.force && !nextId && plan.mode !== 'resume_sealed' && storageCost < maxCost && meta.kv_bytes < maxBytes && meta.kv_entries < maxEntries && tipWorkEst < 16000000n) {
+      print({ ok: true, action: 'noop', circle: parentCircle, storage_cost: storageCost, tip_work_est: tipWorkEst.toString(), kv_entries: meta.kv_entries, kv_bytes: meta.kv_bytes });
       return;
     }
     if (meta.owner !== signer.address) {

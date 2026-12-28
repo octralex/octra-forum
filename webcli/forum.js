@@ -253,10 +253,41 @@ async function viewCircle(circleId, method, params = []) {
   return typeof val === 'string' ? JSON.parse(val) : val;
 }
 
-async function callCircle(circleId, method, params, amountRaw = '0', ou = '10000', pin = null) {
-  const usePin = pin ?? await askPin(`confirm ${method}`, `circle: ${circleId}\namount: ${fmtOct(amountRaw)} | fee: ${ou} ou`);
+function estimateCircleCallOu(method, meta, payloadBytes = 0) {
+  const e = BigInt(Math.max(0, Math.trunc(Number(meta?.kv_entries) || 0)));
+  const b = BigInt(Math.max(0, Math.trunc(Number(meta?.kv_bytes) || 0)));
+  const p = BigInt(Math.max(0, Math.trunc(Number(payloadBytes) || 0)));
+  let base;
+  let floor;
+  if (method === 'tip') {
+    base = 1200000n + e * 8500n + (b * 7n) / 2n + p * 4n;
+    floor = 3000000n;
+  } else if (method === 'sweep') {
+    base = 1050000n + e * 5500n + (b * 5n) / 2n + p * 4n;
+    floor = 2500000n;
+  } else if (method === 'spawn_next') {
+    base = 2000000n + e * 3000n + b * 2n + p * 8n;
+    floor = 4000000n;
+  } else if (method === 'put_media') {
+    base = 950000n + (e + 1n) * 2600n + ((b + p) * 9n) / 5n;
+    floor = 2200000n;
+  } else {
+    base = 900000n + e * 2600n + (b * 3n) / 2n + p * 3n;
+    floor = 2000000n;
+  }
+  const scaled = (base * 16n + 9n) / 10n;
+  const need = scaled > floor ? scaled : floor;
+  const capped = need > 20000000n ? 20000000n : need;
+  return ((capped + 999n) / 1000n).toString();
+}
+
+async function callCircle(circleId, method, params, amountRaw = '0', ou = null, pin = null) {
+  const payloadBytes = new TextEncoder().encode(JSON.stringify(params || [])).length;
+  const meta = method !== 'init' && circleId === state.activeCircle ? state.meta : null;
+  const useOu = ou ? String(ou) : estimateCircleCallOu(method, meta, payloadBytes);
+  const usePin = pin ?? await askPin(`confirm ${method}`, `circle: ${circleId}\namount: ${fmtOct(amountRaw)} | fee: ${useOu} ou`);
   if (!usePin) throw new Error('cancelled');
-  return apiJson('/api/program/call', { circle_id: circleId, method, params, amount: String(amountRaw), ou: String(ou), pin: usePin });
+  return apiJson('/api/program/call', { circle_id: circleId, method, params, amount: String(amountRaw), ou: useOu, pin: usePin });
 }
 
 async function waitCircleReady(circleId, tries = 26) {

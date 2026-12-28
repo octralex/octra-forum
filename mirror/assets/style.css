@@ -161,6 +161,10 @@ tr.active-board td { background: #e8f0fa !important; }
 .status-wait { padding: 8px 10px; background: #eff6ff; border: 1px solid #93c5fd; border-radius: 3px; color: #1e40af; font-size: 12px; }
 .status-err { padding: 8px 10px; background: #fee2e2; border: 1px solid #fca5a5; border-radius: 3px; color: #991b1b; font-size: 12px; }
 .status-ok { padding: 8px 10px; background: #dcfce7; border: 1px solid #86efac; border-radius: 3px; color: #166534; font-size: 12px; }
+.pw-meter { font-size: 11px; margin-top: 4px; font-weight: 600; }
+.pw-meter.weak { color: #991b1b; }
+.pw-meter.fair { color: #92400e; }
+.pw-meter.strong { color: #166534; }
 .inline-edit { margin-top: 10px; padding-top: 10px; border-top: 1px dashed var(--border); }
 table.post-table.nested-reply { margin-left: 24px; width: calc(100% - 24px); border-left: 3px solid var(--border); }
 @media (max-width: 720px) {

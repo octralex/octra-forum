@@ -29,6 +29,7 @@ function lowerText(s) {
 
 const memMetaCache = new Map();
 const memCardCache = new Map();
+const memAcctCache = new Map();
 
 function putLru(map, key, val, ttlMs, maxEntries = 64) {
   if (map.size >= maxEntries) {
@@ -260,14 +261,50 @@ async function walkShards(rpcUrls, cfg, origin, stopCircle = '', bypass = false)
   return out;
 }
 
+async function resolveCanonicalAuthor(rpcUrls, circle, addr, rawName) {
+  if (!CIRCLE_RE.test(addr || '')) return rawName ? `@${cleanText(rawName, 32)}` : '';
+  const cKey = `acct:${circle}:${addr}`;
+  let acc = getLru(memAcctCache, cKey);
+  if (acc === null) {
+    acc = await rpcViewJson(rpcUrls, circle, 'get_account', [addr], 2000);
+    if (acc && typeof acc === 'object') putLru(memAcctCache, cKey, acc, 60000, 128);
+  }
+  if (acc && acc.exists && typeof acc.handle === 'string' && acc.handle.trim()) {
+    return `@${cleanText(acc.handle.trim(), 32)}`;
+  }
+  const clean = cleanText(rawName, 32);
+  if (clean && /^[a-zA-Z0-9_-]{3,32}$/.test(clean)) {
+    const hKey = `handle:${circle}:${clean.toLowerCase()}`;
+    let hAcc = getLru(memAcctCache, hKey);
+    if (hAcc === null) {
+      hAcc = await rpcViewJson(rpcUrls, circle, 'get_account', [clean], 2000);
+      if (hAcc && typeof hAcc === 'object') putLru(memAcctCache, hKey, hAcc, 60000, 128);
+    }
+    if (hAcc && hAcc.exists && hAcc.poster && hAcc.poster !== addr) {
+      return shortAddr(addr);
+    }
+  }
+  return clean ? clean : shortAddr(addr);
+}
+
 async function resolveShardAndPayload(rpcUrls, cfg, origin, shardIdx, kind, arg, bypass = false) {
   const shards = await walkShards(rpcUrls, cfg, origin, '', bypass);
   if (!shards.length) return { active: null, data: null };
   const tip = shards[shards.length - 1];
   const active = shardIdx ? (shards.find((s) => s.index === shardIdx) || tip) : tip;
   let data = null;
-  if (kind === 't') data = await rpcViewJson(rpcUrls, active.circle, 'get_thread', [arg], 3500);
-  if (kind === 'u') data = await rpcViewJson(rpcUrls, active.circle, 'get_user', [arg], 3500);
+  if (kind === 't') {
+    data = await rpcViewJson(rpcUrls, active.circle, 'get_thread', [arg], 3500);
+    if (data && typeof data === 'object' && CIRCLE_RE.test(data.author || '')) {
+      data.canonical_author = await resolveCanonicalAuthor(rpcUrls, active.circle, data.author, data.author_name);
+    }
+  }
+  if (kind === 'u') {
+    data = await rpcViewJson(rpcUrls, active.circle, 'get_user', [arg], 3500);
+    if (data && typeof data === 'object' && data.exists) {
+      data.canonical_author = await resolveCanonicalAuthor(rpcUrls, active.circle, arg, data.name);
+    }
+  }
   return { active, data };
 }
 
@@ -327,7 +364,7 @@ function buildCardOpts(kind, arg, active, data, cfg, host) {
       };
     }
     const board = lowerText(cleanText(cats[Number(data.cat) || 0] || 'general', 36));
-    const author = data.author_name ? `@${cleanText(data.author_name, 32)}` : shortAddr(data.author);
+    const author = data.canonical_author || (data.author_name ? `@${cleanText(data.author_name, 32)}` : shortAddr(data.author));
     const created = Math.max(0, Number(data.created) || 0);
     const items = [`#${arg}`];
     if (created) items.push(`epoch ${created}`);
@@ -360,7 +397,7 @@ function buildCardOpts(kind, arg, active, data, cfg, host) {
 
   if (kind === 'u') {
     const exists = Boolean(data && data.exists);
-    const uname = exists && data.name ? `@${cleanText(data.name, 32)}` : shortAddr(arg);
+    const uname = exists ? (data.canonical_author || (data.name ? `@${cleanText(data.name, 32)}` : shortAddr(arg))) : shortAddr(arg);
     const role = exists ? (ROLE[Math.max(0, Math.min(2, Number(data.role) || 0))] || 'member') : 'profile';
     const posts = exists ? Math.max(0, Number(data.posts) || 0) : 0;
     const rep = exists ? (Number(data.rep) || 0) : 0;
@@ -583,7 +620,7 @@ async function resolveRouteMeta(context, url, cfg, ver) {
       return { meta: base, cacheable: true };
     }
     const tTitle = lowerText(cleanText(th.title || `topic #${tid}`, 100));
-    const author = th.author_name ? `@${cleanText(th.author_name, 32)}` : shortAddr(th.author);
+    const author = th.canonical_author || (th.author_name ? `@${cleanText(th.author_name, 32)}` : shortAddr(th.author));
     const board = lowerText(cleanText(cats[Number(th.cat) || 0] || 'general', 40));
     const replies = Math.max(0, Number(th.replies) || 0);
     const stats = `${board} | by ${author} | ${replies} ${replies === 1 ? 'reply' : 'replies'}`;
@@ -609,7 +646,7 @@ async function resolveRouteMeta(context, url, cfg, ver) {
       }
     }
     if (!useCustomMedia) {
-      const cardVer = fnv8(`t|${tid}|${th.title}|${th.author_name}|${th.created}|${th.edited}|${th.cat}|${active.circle}|c4`);
+      const cardVer = fnv8(`t|${tid}|${th.title}|${author}|${th.created}|${th.edited}|${th.cat}|${active.circle}|c5`);
       const cardUrl = `${origin}/og/card${shardPrefix}/t/${tid}.png?v=${cardVer}`;
       base.image = cardUrl;
       base.imageType = 'image/png';
@@ -644,12 +681,12 @@ async function resolveRouteMeta(context, url, cfg, ver) {
       base.description = `member profile on ${forumName}.`;
       return { meta: base, cacheable: Boolean(u) };
     }
-    const uname = u.name ? `@${cleanText(u.name, 32)}` : shortAddr(addr);
+    const uname = u.canonical_author || (u.name ? `@${cleanText(u.name, 32)}` : shortAddr(addr));
     const role = ROLE[Math.max(0, Math.min(2, Number(u.role) || 0))] || 'member';
     const posts = Math.max(0, Number(u.posts) || 0);
     const rep = Number(u.rep) || 0;
     const bio = lowerText(cleanText(u.bio, 160));
-    const cardVer = fnv8(`u|${addr}|${uname}|${role}|${posts}|${rep}|${bio}|c4`);
+    const cardVer = fnv8(`u|${addr}|${uname}|${role}|${posts}|${rep}|${bio}|c5`);
     base.type = 'profile';
     base.title = `${uname} | ${forumName}`;
     base.description = bio ? cleanText(`${role} on ${forumName} - ${bio}`, 220) : `${role} on ${forumName} | ${posts} posts | reputation ${rep}`;
@@ -695,7 +732,7 @@ export async function onRequest(context) {
 
   const cache = typeof caches !== 'undefined' ? caches.default : null;
   const bypassCache = url.searchParams.has('og');
-  const cacheVer = `${ver?.assets?.og_card || '0'}_c4`;
+  const cacheVer = `${ver?.assets?.og_card || '0'}_c5`;
   const cacheKey = new Request(`${url.origin}/__og_${cacheVer}${url.pathname}`, { method: 'GET' });
   if (cache && !bypassCache) {
     const cached = await cache.match(cacheKey);

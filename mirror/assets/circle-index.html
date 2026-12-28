@@ -96,6 +96,20 @@ img.media{max-width:100%;max-height:360px;border-radius:4px;border:1px solid var
     return typeof v === 'string' ? JSON.parse(v) : v;
   }
 
+  function estimateCallOu(method, params) {
+    const e = BigInt(Math.max(0, Math.trunc(Number(st.meta?.kv_entries) || 0)));
+    const b = BigInt(Math.max(0, Math.trunc(Number(st.meta?.kv_bytes) || 0)));
+    const p = BigInt(new TextEncoder().encode(JSON.stringify(params || [])).length);
+    const base = method === 'tip'
+      ? (1200000n + e * 8500n + (b * 7n) / 2n + p * 4n)
+      : (900000n + e * 2600n + (b * 3n) / 2n + p * 3n);
+    const floor = method === 'tip' ? 3000000n : 2000000n;
+    const scaled = (base * 16n + 9n) / 10n;
+    const need = scaled > floor ? scaled : floor;
+    const capped = need > 20000000n ? 20000000n : need;
+    return ((capped + 999n) / 1000n).toString();
+  }
+
   async function call(method, params = [], isTip = false) {
     if (st.meta?.privacy_mode === 1 && (method === 'create_thread' || method === 'create_reply')) {
       throw new Error('This private E2E forum requires a passphrase-capable web or CLI client to encrypt posts.');
@@ -103,7 +117,7 @@ img.media{max-width:100%;max-height:360px;border-radius:4px;border:1px solid var
     setStatus(isTip
       ? `confirm ${method} in wallet: enter tip amount, then PIN`
       : `confirm ${method} in wallet (0 attached value), then PIN`);
-    const req = { method, params, ou: '10000' };
+    const req = { method, params, ou: estimateCallOu(method, params) };
     if (!isTip) req.amount = '0';
     return window.OctraCircle.request('program.call', req);
   }

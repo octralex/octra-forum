@@ -703,6 +703,30 @@ test('social preview edge function renders dynamic metadata, protects E2E privac
         result: { result: JSON.stringify({ tid: 4, cat: 1, author: ALICE, author_name: 'lambda0xe', created: 2924603, edited: 0, replies: 1, hidden: false, title: 'Migration topic', body: 'Brief summary text', media: '' }) }
       }), { status: 200 });
     }
+    if (method === 'get_thread' && params[0] === 5) {
+      return new Response(JSON.stringify({
+        jsonrpc: '2.0', id: 1,
+        result: { result: JSON.stringify({ tid: 5, cat: 0, author: BOB, author_name: 'lambda0xe', created: 2924650, edited: 0, replies: 0, hidden: false, title: 'Spoof attempt', body: 'Impersonation test', media: '' }) }
+      }), { status: 200 });
+    }
+    if (method === 'get_account' && params[0] === ALICE) {
+      return new Response(JSON.stringify({
+        jsonrpc: '2.0', id: 1,
+        result: { result: JSON.stringify({ exists: true, poster: ALICE, handle: 'lambda0xe' }) }
+      }), { status: 200 });
+    }
+    if (method === 'get_account' && params[0] === BOB) {
+      return new Response(JSON.stringify({
+        jsonrpc: '2.0', id: 1,
+        result: { result: JSON.stringify({ exists: true, poster: BOB, handle: 'realbob' }) }
+      }), { status: 200 });
+    }
+    if (method === 'get_account' && String(params[0]).toLowerCase() === 'lambda0xe') {
+      return new Response(JSON.stringify({
+        jsonrpc: '2.0', id: 1,
+        result: { result: JSON.stringify({ exists: true, poster: ALICE, handle: 'lambda0xe' }) }
+      }), { status: 200 });
+    }
     if (method === 'get_thread' && params[0] === 9) {
       return new Response(JSON.stringify({
         jsonrpc: '2.0', id: 1,
@@ -734,6 +758,12 @@ test('social preview edge function renders dynamic metadata, protects E2E privac
     const bot4Html = await bot4Res.text();
     assert.ok(bot4Html.includes('property="og:image" content="https://octra.forum/og/card/t/4.png?v='));
     assert.ok(bot4Html.includes('property="og:image:width" content="1200"'));
+    assert.ok(bot4Html.includes('by @lambda0xe'));
+
+    const bot5Res = await onRequest({ request: new Request('https://octra.forum/t/5', { headers: { 'User-Agent': 'TelegramBot (like TwitterBot)' } }), env: { ASSETS: mockAssets } });
+    const bot5Html = await bot5Res.text();
+    assert.ok(bot5Html.includes('by @realbob'), 'edge preview should show canonical @handle instead of spoofed display name');
+    assert.ok(!bot5Html.includes('@lambda0xe'), 'edge preview leaked spoofed handle');
 
     const cardRes = await onRequest({ request: new Request('https://octra.forum/og/card/t/4.png?v=test'), env: { ASSETS: mockAssets } });
     assert.equal(cardRes.status, 200);
@@ -798,6 +828,45 @@ test('social preview edge function renders dynamic metadata, protects E2E privac
     };
     const privMedia = await onRequest({ request: new Request(`https://octra.forum/og/media/${privCircle}/1.webp`), env: { ASSETS: privAssets } });
     assert.equal(privMedia.status, 404);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('dynamic circle_call effort scaling covers mainnet storage growth and tip headroom', async () => {
+  const { estimateCircleCallWork, Rpc } = await import('../cli/forum.mjs');
+  const liveMeta = { kv_entries: 82, kv_bytes: 125056 };
+  const bigMeta = { kv_entries: 250, kv_bytes: 350000 };
+  const hugeMeta = { kv_entries: 5000, kv_bytes: 10000000 };
+
+  const liveVote = estimateCircleCallWork('vote', liveMeta, 24);
+  const liveMedia = estimateCircleCallWork('put_media', liveMeta, 60000);
+  const liveTip = estimateCircleCallWork('tip', liveMeta, 16);
+  assert.ok(liveVote >= 2000000n && liveVote < 3000000n, `unexpected liveVote=${liveVote}`);
+  assert.ok(liveMedia > liveVote && liveMedia >= 2200000n, `unexpected liveMedia=${liveMedia}`);
+  assert.ok(liveTip >= 3600000n, `live tip work ${liveTip} lacks 2x headroom over 1.82M mainnet effort`);
+  assert.ok(estimateCircleCallWork('tip', bigMeta, 16) > 6500000n);
+  assert.equal(estimateCircleCallWork('tip', hugeMeta, 16), 20000000n);
+
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    const body = JSON.parse(init.body);
+    if (body.method === 'octra_runtimeVersion') {
+      return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { chain_id: 'octra-mainnet', tx_signing: { mode: 'opening', domain: 'octra-mainnet' } } }), { status: 200 });
+    }
+    if (body.method === 'octra_recommendedFee') {
+      return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { minimum: '1000', recommended: '1125', limit: '100000', work_per_raw: '1000', work_cap: '154000000' } }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: {} }), { status: 200 });
+  };
+  try {
+    const rpc = new Rpc('https://octra.network/rpc');
+    const voteOu = Number(await rpc.resolveFee('circle_call', 10000, 0, { method: 'vote', meta: liveMeta, payloadBytes: 24 }));
+    const tipOu = Number(await rpc.resolveFee('circle_call', 10000, 0, { method: 'tip', meta: liveMeta, payloadBytes: 16 }));
+    const bigTipOu = Number(await rpc.resolveFee('circle_call', 10000, 0, { method: 'tip', meta: bigMeta, payloadBytes: 16 }));
+    assert.ok(voteOu >= 2080 && voteOu < 3000, `voteOu=${voteOu}`);
+    assert.ok(tipOu >= 3700 && tipOu < 5000, `tipOu=${tipOu}`);
+    assert.ok(bigTipOu >= 7000 && bigTipOu <= 20000, `bigTipOu=${bigTipOu}`);
   } finally {
     globalThis.fetch = origFetch;
   }
