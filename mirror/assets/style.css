@@ -172,6 +172,7 @@ a:hover { text-decoration: underline; }
 .shard-select { height: 26px; font-family: inherit; font-size: 12px; line-height: 1; padding: 0 8px; background: var(--surface-subtle); color: var(--text); border: 1px solid var(--header-border); border-radius: 3px; }
 .stats-strip { background: var(--bar-bg); border: 1px solid var(--border); border-radius: 3px; padding: 6px 12px; margin-bottom: 6px; font-size: 12px; color: var(--heading); display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 4px 10px; }
 .stats-left { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 6px; }
+.stats-right { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 2px 6px; }
 .stats-sep { color: var(--muted); opacity: 0.65; }
 .notice-bar { background: var(--panel-bg); border: 1px solid var(--border-soft); border-radius: 3px; color: var(--muted); padding: 6px 12px; margin-bottom: 10px; font-size: 11px; display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
 .cat-bar { background: var(--header-bg); color: #fff; font-weight: 600; padding: 8px 12px; border: 1px solid var(--border); border-bottom: none; border-radius: 4px 4px 0 0; font-size: 13px; display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
@@ -234,6 +235,7 @@ table.post-table .post-head td { background: var(--bar-bg); color: var(--heading
 .post-head-right { display: inline-flex; align-items: center; gap: 6px; }
 .post-head a.post-num { color: var(--heading); font-weight: 600; }
 .post-head a.post-num:hover { color: var(--link); }
+.post-head .tip-pill { height: 20px; padding: 0 6px; font-size: 10px; }
 td.post-author { width: 198px; background: var(--author-bg); border-right: 1px solid var(--border-soft); padding: 10px; vertical-align: top; font-size: 12px; }
 .post-author-wrap { display: flex; flex-direction: column; gap: 6px; }
 .post-author .uname { font-weight: 700; font-size: 13px; display: block; margin-bottom: 2px; }
@@ -267,6 +269,7 @@ td.post-body-cell { padding: 12px 14px; vertical-align: top; min-width: 0; overf
 .md-h { font-weight: 700; color: var(--heading); margin: 8px 0 4px; font-size: 14px; overflow-wrap: anywhere; }
 .md-quote { border-left: 3px solid var(--link); padding: 2px 10px; margin: 6px 0; color: var(--muted); white-space: pre-wrap; overflow-wrap: anywhere; }
 .inline-code { background: var(--inline-code-bg); border: 1px solid var(--border-soft); border-radius: 3px; padding: 1px 5px; font-family: var(--font-mono); font-size: 12px; color: var(--inline-code-text); overflow-wrap: break-word; word-break: normal; }
+.inline-code-nowrap { white-space: nowrap; }
 a .inline-code { color: var(--link); border-color: var(--border); }
 a:hover .inline-code { border-color: var(--link); text-decoration: underline; }
 .code-wrap { background: #0d1522; border: 1px solid #1e2d45; border-radius: 4px; margin: 8px 0; max-width: 100%; overflow: hidden; }
@@ -426,7 +429,7 @@ table.post-table.nested-reply { margin-left: 24px; width: calc(100% - 24px); bor
   .wrap { padding: 0 10px; margin: 10px auto; }
   .forum-header { padding: 10px 12px; }
   .stats-strip { padding: 5px 10px; font-size: 11px; gap: 3px 8px; }
-  .stats-left { gap: 2px 10px; }
+  .stats-left, .stats-right { gap: 2px 10px; }
   .stats-sep { display: none; }
   .header-tools { width: 100%; }
   .search-form { flex: 1; min-width: 110px; }

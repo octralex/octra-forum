@@ -906,7 +906,8 @@
   function formatInlineMd(text) {
     const codes = [];
     const masked = String(text || '').replace(/\u0000/g, '').replace(/`([^`\n]+)`/g, (_, inner) => {
-      const idx = codes.push(`<code class="inline-code">${esc(inner)}</code>`) - 1;
+      const cls = !inner.includes(' ') && inner.length <= 24 ? 'inline-code inline-code-nowrap' : 'inline-code';
+      const idx = codes.push(`<code class="${cls}">${esc(inner)}</code>`) - 1;
       return `\u0000CODE${idx}\u0000`;
     });
     let s = esc(masked);
@@ -1726,7 +1727,7 @@
     if (el) {
       const p = fmtUnitPrice();
       if (p && o) {
-        el.innerHTML = `<span class="stats-sep">|</span><span>${esc(unitLabel())} ${esc(p)}</span>`;
+        el.innerHTML = `<span class="nowrap">${esc(unitLabel())} ${esc(p)}</span><span class="stats-sep">|</span>`;
         el.classList.remove('hidden');
         el.title = `live onchain ${o.pair} oracle (${shortAddr(o.program)})`;
       } else {
@@ -3210,8 +3211,8 @@
     const totalPosts = st.shards.reduce((a, s) => a + s.meta.post_count, 0);
     const modeBadge = m.privacy_mode === 1 ? '<span class="stats-sep">|</span><span class="nowrap">Private E2E</span>' : (m.privacy_mode === 2 ? '<span class="stats-sep">|</span><span class="nowrap">Sealed</span>' : '');
     $('stats-strip').innerHTML =
-      `<span class="stats-left"><span class="nowrap">Circle #${route.active.index}/${st.shards.length}</span><span class="stats-sep">|</span><span class="nowrap">${totalThreads} topics</span><span class="stats-sep">|</span><span class="nowrap">${totalPosts} replies</span><span class="stats-sep">|</span><span class="nowrap">${m.user_count} users</span><span class="stats-sep">|</span><span class="nowrap">epoch ${m.epoch}</span><span id="oracle-price" class="stats-left hidden"></span>${modeBadge}</span>` +
-      `<span class="mono nowrap">${esc(st.cfg.network || 'network')} | ${esc(shortAddr(route.active.circle))}</span>`;
+      `<span class="stats-left"><span class="nowrap">Circle #${route.active.index}/${st.shards.length}</span><span class="stats-sep">|</span><span class="nowrap">${totalThreads} topics</span><span class="stats-sep">|</span><span class="nowrap">${totalPosts} replies</span><span class="stats-sep">|</span><span class="nowrap">${m.user_count} users</span><span class="stats-sep">|</span><span class="nowrap">epoch ${m.epoch}</span>${modeBadge}</span>` +
+      `<span class="stats-right"><span id="oracle-price" class="stats-right hidden"></span><span class="mono nowrap">${esc(st.cfg.network || 'network')} | ${esc(shortAddr(route.active.circle))}</span></span>`;
 
     updateOracleDom();
     renderE2eBanner(route);
@@ -4188,6 +4189,10 @@
       postMap.set(pKey, opts);
       const unenc = m.privacy_mode === 1 && !opts.hidden && opts.plaintext ? ' <span class="badge err">UNENCRYPTED</span>' : '';
       const postAnchor = opts.tt === 0 ? `op-${opts.tid}` : `r-${opts.seq}`;
+      const tipHeadHtml = BigInt(opts.tips) > 0n
+        ? `<span class="tip-pill" data-usd-raw="${esc(opts.tips)}" data-usd-mode="title" data-title-base="total tips received" title="total tips received">tips: ${esc(fmtUnit(opts.tips, true))}</span>`
+        : '';
+      const headRightParts = [tipHeadHtml, opts.headRight ? `<span>${esc(opts.headRight)}</span>` : ''].filter(Boolean).join('');
       const modBtnsHtml = [
         canEdit ? `<button type="button" class="btn btn-sm" data-act="edit-toggle" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}">edit</button>` : '',
         writable ? `<button type="button" class="btn btn-sm" data-act="flag" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}">flag</button>` : '',
@@ -4198,7 +4203,7 @@
       return `
       <table id="${postAnchor}" class="post-table${opts.nested ? ' nested-reply' : ''}" data-post-key="${pKey}">
         <colgroup><col class="col-author"><col></colgroup>
-        <tr class="post-head"><td colspan="2"><div class="post-head-flex"><span><a class="post-num" href="#${postAnchor}">${esc(opts.headLabel)}</a> | ${esc(opts.headMeta)}${unenc}</span>${opts.headRight ? `<span class="post-head-right">${esc(opts.headRight)}</span>` : ''}</div></td></tr>
+        <tr class="post-head"><td colspan="2"><div class="post-head-flex"><span><a class="post-num" href="#${postAnchor}">${esc(opts.headLabel)}</a> | ${esc(opts.headMeta)}${unenc}</span>${headRightParts ? `<span class="post-head-right">${headRightParts}</span>` : ''}</div></td></tr>
         <tr>
           <td class="post-author">
             <div class="post-author-wrap">
@@ -4224,7 +4229,6 @@
                 <span class="vote-pill${opts.score > 0 ? ' pos' : opts.score < 0 ? ' neg' : ''}" title="net upvotes">${opts.score >= 0 ? '▲' : '▼'} ${opts.score}</span>
                 ${writable && !isOwn ? `<button type="button" class="btn btn-sm" data-act="vote" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}" data-delta="1">upvote</button>` : ''}
                 ${writable && !isOwn ? `<button type="button" class="btn btn-sm" data-act="vote" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}" data-delta="-1">downvote</button>` : ''}
-                ${BigInt(opts.tips) > 0n ? `<span class="tip-pill" data-usd-raw="${esc(opts.tips)}" data-usd-mode="title" data-title-base="total tips received" title="total tips received">tips: ${esc(fmtUnit(opts.tips, true))}</span>` : ''}
                 ${writable && !isOwn ? `<button type="button" class="btn btn-sm" data-act="tip-toggle" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}">tip ${esc(unit)}</button>` : ''}
                 ${writable && opts.tt === 1 && !th.locked ? `<button type="button" class="btn btn-sm" data-act="reply-to" data-seq="${opts.seq}">reply</button>` : ''}
               </div>
