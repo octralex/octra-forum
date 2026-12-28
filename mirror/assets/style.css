@@ -41,6 +41,7 @@ table.board th { background: var(--bar-bg); color: #1e3557; text-align: left; pa
 table.board td { padding: 9px 10px; border: 1px solid var(--border-soft); vertical-align: top; }
 table.board tr:nth-child(even) td { background: var(--stripe-bg); }
 .num { text-align: right; white-space: nowrap; }
+.last-act { line-height: 1.35; font-size: 12px; }
 .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; word-break: break-all; }
 .muted { color: var(--muted); font-size: 12px; }
 .topic-title { font-weight: 600; font-size: 13px; }

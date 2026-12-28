@@ -85,6 +85,7 @@
     txDetailCache: new Map(),
     funderCache: new Map(),
     funderInflight: new Map(),
+    lastReplyCache: new Map(),
     e2eKey: null,
     e2eCircle: '',
     e2eWarn: '',
@@ -1882,6 +1883,137 @@
     normalizeCase($('e2e-banner'));
   }
 
+  async function fetchLastReply(circle, tid, repliesHint = -1) {
+    if (!CIRCLE_RE.test(circle || '') || !tid) return null;
+    let total = repliesHint;
+    if (total === 0) return null;
+    if (total < 0) {
+      const th = normThread(await view(circle, 'get_thread', [tid]).catch(() => null));
+      if (!th || th.replies <= 0) return null;
+      total = th.replies;
+    }
+    const key = `${circle}:${tid}:${total}`;
+    if (st.lastReplyCache.has(key)) return st.lastReplyCache.get(key);
+    try {
+      const off = Math.max(0, total - 5);
+      const rpRaw = await view(circle, 'get_replies', [tid, off, 5]);
+      const list = Array.isArray(rpRaw?.replies) ? rpRaw.replies.map(normReply).filter(Boolean) : [];
+      let picked = null;
+      for (let i = list.length - 1; i >= 0; i--) {
+        if (!list[i].hidden) { picked = list[i]; break; }
+      }
+      st.lastReplyCache.set(key, picked);
+      return picked;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function formatTopicLastCell(t, lastReply) {
+    if (lastReply) {
+      const rName = lastReply.author_name ? esc(lastReply.author_name) : `<span class="mono">${esc(shortAddr(lastReply.author))}</span>`;
+      return `<div class="last-act"><a class="author-link" href="${esc(routeHref(`/u/${lastReply.author}`))}">${rName}</a><div class="muted">epoch ${lastReply.created}</div></div>`;
+    }
+    return `<div class="last-act muted">epoch ${t.created}</div>`;
+  }
+
+  function formatBoardLatestHtml(prefix, topic, titleText, lastReply) {
+    const tLink = `<a href="${esc(routeHref(`${prefix}/t/${topic.tid}`))}">${esc(lowerText(titleText))}</a>`;
+    if (lastReply) {
+      const rAuthor = lastReply.author_name
+        ? `<a class="author-link" href="${esc(routeHref(`/u/${lastReply.author}`))}">${esc(lastReply.author_name)}</a> <span class="mono">(${esc(shortAddr(lastReply.author))})</span>`
+        : `<a class="mono" href="${esc(routeHref(`/u/${lastReply.author}`))}">${esc(shortAddr(lastReply.author))}</a>`;
+      return `${tLink} <span class="muted">last reply by ${rAuthor} | epoch ${lastReply.created}</span>`;
+    }
+    const oAuthor = topic.author_name
+      ? `<a class="author-link" href="${esc(routeHref(`/u/${topic.author}`))}">${esc(topic.author_name)}</a> <span class="mono">(${esc(shortAddr(topic.author))})</span>`
+      : `<a class="mono" href="${esc(routeHref(`/u/${topic.author}`))}">${esc(shortAddr(topic.author))}</a>`;
+    return `${tLink} <span class="muted">by ${oAuthor} | epoch ${topic.created}</span>`;
+  }
+
+  async function hydrateLastReplies(rootEl, route, threads, boardList = null) {
+    const circle = route.active.circle;
+    const normList = (Array.isArray(threads) ? threads : []).map((x) => (x && 'tid' in x && typeof x.replies === 'number' ? x : normThread(x))).filter(Boolean);
+    const byTid = new Map();
+    for (const t of normList) byTid.set(t.tid, t);
+    const boardExtras = [];
+    if (Array.isArray(boardList)) {
+      for (const b of boardList) {
+        const l = b?.latest && typeof b.latest === 'object' ? b.latest : null;
+        const ltid = Math.max(0, num(l?.tid));
+        if (ltid && !byTid.has(ltid)) {
+          boardExtras.push({
+            tid: ltid,
+            cat: num(b.cat),
+            author: str(l.author),
+            author_name: str(l.author_name),
+            created: Math.max(0, num(l.created)),
+            title: str(l.title),
+            hidden: Boolean(l.hidden),
+            replies: -1
+          });
+        }
+      }
+    }
+    const allItems = [...byTid.values(), ...boardExtras];
+    const replyMap = new Map();
+    await Promise.all(allItems.map(async (t) => {
+      if (t.replies === 0) return;
+      const lr = await fetchLastReply(circle, t.tid, t.replies);
+      if (lr) {
+        replyMap.set(t.tid, lr);
+        const cell = rootEl.querySelector(`[data-topic-last="${t.tid}"]`);
+        if (cell && cell.isConnected) {
+          cell.innerHTML = formatTopicLastCell(t, lr);
+        }
+      }
+    }));
+
+    if (Array.isArray(boardList)) {
+      const m = route.active.meta;
+      const cats = m.categories || ['general'];
+      for (let i = 0; i < cats.length; i++) {
+        const cell = rootEl.querySelector(`[data-board-latest="${i}"]`);
+        if (!cell || !cell.isConnected) continue;
+        const b = boardList[i];
+        const cands = [];
+        for (const t of normList) {
+          if (t.cat === i) cands.push(t);
+        }
+        const bl = b?.latest && typeof b.latest === 'object' ? b.latest : null;
+        const blTid = Math.max(0, num(bl?.tid));
+        if (blTid && !cands.some((x) => x.tid === blTid)) {
+          cands.push({
+            tid: blTid,
+            cat: i,
+            author: str(bl.author),
+            author_name: str(bl.author_name),
+            created: Math.max(0, num(bl.created)),
+            title: str(bl.title),
+            hidden: Boolean(bl.hidden),
+            replies: -1
+          });
+        }
+        if (!cands.length) continue;
+        let best = cands[0];
+        let bestReply = replyMap.get(best.tid) || null;
+        let bestEpoch = bestReply ? bestReply.created : best.created;
+        for (let k = 1; k < cands.length; k++) {
+          const c = cands[k];
+          const r = replyMap.get(c.tid) || null;
+          const ep = r ? r.created : c.created;
+          if (ep > bestEpoch || (ep === bestEpoch && c.tid > best.tid)) {
+            best = c;
+            bestReply = r;
+            bestEpoch = ep;
+          }
+        }
+        const dec = best.hidden ? { text: '[hidden]' } : await e2eDecrypt(best.title, circle, best.author, 'title');
+        cell.innerHTML = formatBoardLatestHtml(route.prefix, best, dec.text, bestReply);
+      }
+    }
+  }
+
   async function renderThreadRows(threads, cats, prefix, circle, pmode, showModPin = false) {
     if (!threads.length) return '<tr><td colspan="5" class="muted">No topics found.</td></tr>';
     const rows = [];
@@ -1902,6 +2034,7 @@
         ? `${esc(t.author_name)} <span class="mono">(${esc(shortAddr(t.author))})</span>`
         : `<span class="mono">${esc(shortAddr(t.author))}</span>`;
       const pinBtn = showModPin ? ` <button type="button" class="btn btn-sm" data-quick-pin="${t.tid}" data-pinned="${t.pinned ? '1' : '0'}">${t.pinned ? 'Unpin' : 'Pin'}</button>` : '';
+      const cachedLast = t.replies > 0 ? (st.lastReplyCache.get(`${circle}:${t.tid}:${t.replies}`) || null) : null;
       rows.push(`<tr>
         <td class="num muted">#${t.tid}</td>
         <td>
@@ -1910,7 +2043,7 @@
         </td>
         <td class="num">${t.replies}</td>
         <td class="num">${t.score}</td>
-        <td class="num muted">${t.created}</td>
+        <td class="num" data-topic-last="${t.tid}">${formatTopicLastCell(t, cachedLast)}</td>
       </tr>`);
     }
     return rows.join('');
@@ -2025,13 +2158,14 @@
         const lName = str(latest.author_name);
         const lCreated = Math.max(0, num(latest.created));
         const dec = latest.hidden ? { text: '[hidden]' } : await e2eDecrypt(str(latest.title), route.active.circle, lAuthor, 'title');
-        const author = lName ? `<span class="author-link">${esc(lName)}</span> <span class="mono">(${esc(shortAddr(lAuthor))})</span>` : `<span class="mono">${esc(shortAddr(lAuthor))}</span>`;
-        lastHtml = `<a href="${esc(routeHref(`${route.prefix}/t/${ltid}`))}">${esc(dec.text)}</a> <span class="muted">by ${author} | epoch ${lCreated}</span>`;
+        const matched = threads.map(normThread).find((x) => x && x.tid === ltid);
+        const cachedLast = matched && matched.replies > 0 ? (st.lastReplyCache.get(`${route.active.circle}:${ltid}:${matched.replies}`) || null) : null;
+        lastHtml = formatBoardLatestHtml(route.prefix, { tid: ltid, author: lAuthor, author_name: lName, created: lCreated }, dec.text, cachedLast);
       }
       bRows.push(`<tr class="${cat === i ? 'active-board' : ''}">
         <td class="board-name"><a href="${esc(routeHref(`${route.prefix}/c/${i}`))}">${esc(cats[i])}</a></td>
         <td class="num">${cnt}</td>
-        <td>${lastHtml}</td>
+        <td data-board-latest="${i}">${lastHtml}</td>
       </tr>`);
     }
     const boardsBlock = `
@@ -2084,7 +2218,7 @@
         </div>
       </div>
       <table class="board">
-        <thead><tr><th class="num">ID</th><th>Topic</th><th class="num">Replies</th><th class="num">Score</th><th class="num">Epoch</th></tr></thead>
+        <thead><tr><th class="num">ID</th><th>Topic</th><th class="num">Replies</th><th class="num">Score</th><th class="num">Last Activity</th></tr></thead>
         <tbody>${rowsHtml}</tbody>
       </table>
       <div class="pager">
@@ -2096,6 +2230,7 @@
       </div>`;
 
     wireFeedComposer(route);
+    hydrateLastReplies(app, route, threads, boardList).catch(() => {});
     hydrateBalances(app, true).catch(() => {});
   }
 
@@ -2592,9 +2727,10 @@
     const cats = route.active.meta.categories || [];
     $('app').innerHTML = `
       <div class="cat-bar"><span>Search: ${esc(q)}</span><span>${hits.length} matches (latest ${list.length} topics in Circle #${route.active.index})</span></div>
-      <table class="board"><thead><tr><th class="num">ID</th><th>Topic</th><th class="num">Replies</th><th class="num">Score</th><th class="num">Epoch</th></tr></thead>
+      <table class="board"><thead><tr><th class="num">ID</th><th>Topic</th><th class="num">Replies</th><th class="num">Score</th><th class="num">Last Activity</th></tr></thead>
       <tbody>${await renderThreadRows(hits, cats, route.prefix, route.active.circle, route.active.meta.privacy_mode)}</tbody></table>`;
-    await hydrateBalances($('app'), true);
+    hydrateLastReplies($('app'), route, hits).catch(() => {});
+    hydrateBalances($('app'), true).catch(() => {});
   }
 
   async function renderUsers(route) {

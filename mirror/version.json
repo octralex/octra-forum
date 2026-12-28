@@ -1,11 +1,11 @@
 {
-  "version": "0.4.13",
+  "version": "0.4.14",
   "updated": "2026-12-28",
   "wasm_bytes": 26878,
   "wasm_sha256": "d1d1ac44699b2c55279047b49d520f1fb7e1036567297d05cbfdc5abe7a880a1",
   "assets": {
-    "style_css": "cfb55d55",
-    "app_js": "757e7819",
+    "style_css": "eaf0cf56",
+    "app_js": "2471fe49",
     "og_card": "526b5395",
     "icon": "30ddef64"
   }
