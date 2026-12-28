@@ -92,6 +92,7 @@
     circleMetaFetchedAt: new Map(),
     balCache: new Map(),
     holderCache: new Map(),
+    bioCache: new Map(),
     acctCache: new Map(),
     txProofCache: new Map(),
     txDetailCache: new Map(),
@@ -1076,6 +1077,13 @@
             }
           }
         }
+        if (snap.bios && typeof snap.bios === 'object') {
+          for (const [addr, bio] of Object.entries(snap.bios)) {
+            if (CIRCLE_RE.test(addr) && typeof bio === 'string') {
+              st.bioCache.set(addr, bio);
+            }
+          }
+        }
       }
     } catch (_) {}
   }
@@ -1127,7 +1135,11 @@
         for (const [k, lr] of Array.from(st.lastReplyCache.entries()).slice(-120)) {
           lastReplies[k] = lr ? { seq: lr.seq, author: lr.author, author_name: lr.author_name, created: lr.created } : null;
         }
-        localStorage.setItem(snapStoreKey(), JSON.stringify({ ts: Date.now(), shards: st.shards, views, holders, lastReplies }));
+        const bios = {};
+        for (const [addr, bio] of Array.from(st.bioCache.entries()).slice(-300)) {
+          bios[addr] = bio;
+        }
+        localStorage.setItem(snapStoreKey(), JSON.stringify({ ts: Date.now(), shards: st.shards, views, holders, lastReplies, bios }));
       } catch (_) {}
     }, 500);
   }
@@ -1136,10 +1148,12 @@
     const until = Date.now() + 10000;
     if (!circle) {
       st.viewCache.clear();
+      st.userDir = null;
       if (clearLastReplies) st.lastReplyCache.clear();
       for (const s of st.shards) if (s?.circle) st.circleFreshUntil.set(s.circle, until);
       return;
     }
+    if (st.userDir && st.userDir.circle === circle) st.userDir = null;
     st.circleFreshUntil.set(circle, until);
     const pref = `${circle}:`;
     const rPref = `raw:${circle}:`;
@@ -1656,6 +1670,72 @@
       return `<span class="badge bal" data-bal="${esc(addr)}"${prefAttr} title="${esc(title)}">${esc(txt)}</span>`;
     }
     return `<span class="badge bal hidden" data-bal="${esc(addr)}"${prefAttr}></span>`;
+  }
+
+  function getCachedBio(addr) {
+    return CIRCLE_RE.test(addr || '') ? str(st.bioCache.get(addr)) : '';
+  }
+
+  function shortBio(bio, max = 72) {
+    const s = str(bio).replace(/\s+/g, ' ').trim();
+    return s.length > max ? `${s.slice(0, max - 3).trimEnd()}...` : s;
+  }
+
+  function renderAuthorBioHtml(addr) {
+    const bio = getCachedBio(addr);
+    return `<div class="author-bio${bio ? '' : ' hidden'}" data-author-bio="${esc(addr)}">${esc(bio)}</div>`;
+  }
+
+  function renderTopicBioHtml(addr) {
+    const bio = getCachedBio(addr);
+    const sb = shortBio(bio);
+    return `<span class="topic-author-bio${sb ? '' : ' hidden'}" data-author-bio-short="${esc(addr)}"${bio ? ` title="${esc(bio)}"` : ''}>${esc(sb)}</span>`;
+  }
+
+  function applyBioDom(rootEl, addr, bio) {
+    const clean = lowerText(str(bio).trim());
+    const sb = shortBio(clean);
+    for (const el of rootEl.querySelectorAll(`[data-author-bio="${addr}"]`)) {
+      el.textContent = clean;
+      el.classList.toggle('hidden', !clean);
+    }
+    for (const el of rootEl.querySelectorAll(`[data-author-bio-short="${addr}"]`)) {
+      el.textContent = sb;
+      if (clean) el.setAttribute('title', clean);
+      else el.removeAttribute('title');
+      el.classList.toggle('hidden', !sb);
+    }
+  }
+
+  async function hydrateBios(rootEl, circle) {
+    if (!rootEl || !CIRCLE_RE.test(circle || '')) return;
+    const nodes = [
+      ...rootEl.querySelectorAll('[data-author-bio]'),
+      ...rootEl.querySelectorAll('[data-author-bio-short]')
+    ];
+    const missing = new Set();
+    for (const n of nodes) {
+      const a = n.getAttribute('data-author-bio') || n.getAttribute('data-author-bio-short') || '';
+      if (!CIRCLE_RE.test(a)) continue;
+      if (st.bioCache.has(a)) {
+        applyBioDom(rootEl, a, st.bioCache.get(a));
+      } else {
+        missing.add(a);
+      }
+    }
+    if (!missing.size) return;
+    let changed = false;
+    await Promise.all(Array.from(missing).map(async (addr) => {
+      try {
+        const u = normUser(await view(circle, 'get_user', [addr]));
+        if (!u) return;
+        const bio = u.exists ? str(u.bio).trim() : '';
+        st.bioCache.set(addr, bio);
+        changed = true;
+        applyBioDom(rootEl, addr, bio);
+      } catch (_) {}
+    }));
+    if (changed) scheduleSnapSave();
   }
 
   function renderAuthorLabelSync(addr, rawName, withShort = false) {
@@ -3205,11 +3285,14 @@
         for (const u of batch) {
           if (!u.addr || seen.has(u.addr)) continue;
           seen.add(u.addr);
-          list.push({ addr: u.addr, handle: u.handle, name: u.name });
+          const bio = str(u.bio).trim();
+          list.push({ addr: u.addr, handle: u.handle, name: u.name, bio });
           if (u.handle) byHandle.set(u.handle.toLowerCase(), u.addr);
+          st.bioCache.set(u.addr, bio);
         }
         if (batch.length < 50 || list.length >= num(res?.total)) break;
       }
+      if (list.length) scheduleSnapSave();
     } catch (_) {}
     st.userDir = { circle, ts: now, list, byHandle };
     return st.userDir;
@@ -3678,7 +3761,7 @@
         <td class="num muted">#${t.tid}</td>
         <td>
           <div class="topic-title"><a href="${esc(routeHref(`${prefix}/t/${t.tid}`))}">${esc(dec.text)}</a><span data-topic-notif="${t.tid}">${renderTopicNotifHtml(circle, t.tid)}</span>${badges}${pinBtn}</div>
-          <div class="topic-sub"><a href="${esc(routeHref(`${prefix}/c/${t.cat}`))}">${esc(cats[t.cat] || 'general')}</a> | by ${renderAvatarHtml(t.author, 'xs')}<a class="author-link" href="${esc(routeHref(`/u/${t.author}`))}" data-author-id="${esc(t.author)}" data-author-raw="${esc(t.author_name)}" data-author-short="1">${authorLabel}</a> ${renderWeightBadgeHtml(t.author, 'weight: ')}</div>
+          <div class="topic-sub"><a href="${esc(routeHref(`${prefix}/c/${t.cat}`))}">${esc(cats[t.cat] || 'general')}</a> | by ${renderAvatarHtml(t.author, 'xs')}<a class="author-link" href="${esc(routeHref(`/u/${t.author}`))}" data-author-id="${esc(t.author)}" data-author-raw="${esc(t.author_name)}" data-author-short="1">${authorLabel}</a> ${renderWeightBadgeHtml(t.author, 'weight: ')}${renderTopicBioHtml(t.author)}</div>
           <div class="topic-mobile-meta">#${t.tid} | ${t.replies} ${t.replies === 1 ? 'reply' : 'replies'} | score ${t.score}</div>
         </td>
         <td class="num">${t.replies}</td>
@@ -3774,7 +3857,8 @@
     const cats = m.categories || ['General'];
     const [data, boardsRes] = await Promise.all([
       view(route.active.circle, 'get_threads', [cat, route.page, 20]),
-      view(route.active.circle, 'get_boards', []).catch(() => null)
+      view(route.active.circle, 'get_boards', []).catch(() => null),
+      ensureUserDir(route.active.circle).catch(() => null)
     ]);
     const total = Math.max(0, num(data?.total));
     const threads = Array.isArray(data?.threads) ? data.threads : [];
@@ -3919,6 +4003,7 @@
 
     wireFeedComposer(route);
     hydrateLastReplies(app, route, threads, boardList).catch(() => {});
+    hydrateBios(app, route.active.circle).catch(() => {});
     hydrateBalances(app, true).catch(() => {});
   }
 
@@ -3928,8 +4013,10 @@
     const th = normThread(await view(route.active.circle, 'get_thread', [tid]));
     if (!th) { app.innerHTML = '<div class="box">Topic not found in this circle.</div>'; return; }
     const offset = route.offset > 0 ? route.offset : (route.page - 1) * 50;
-    const rpRaw = await view(route.active.circle, 'get_replies', [tid, offset, 50]);
-    await ensureUserDir(route.active.circle).catch(() => {});
+    const [rpRaw] = await Promise.all([
+      view(route.active.circle, 'get_replies', [tid, offset, 50]),
+      ensureUserDir(route.active.circle).catch(() => null)
+    ]);
     const rpTotal = Math.max(0, num(rpRaw?.total));
     const rpNext = Math.max(0, num(rpRaw?.next_offset));
     const replies = Array.isArray(rpRaw?.replies) ? rpRaw.replies.map(normReply).filter(Boolean) : [];
@@ -3962,6 +4049,7 @@
                 <div class="rank">${esc(ROLE[opts.role] || 'member')}</div>
               </div>
             </div>
+            ${renderAuthorBioHtml(opts.author)}
             <div class="stat weight-stat">${renderWeightBadgeHtml(opts.author, 'weight: ')}</div>
             <div class="stat">score: ${opts.score}</div>
             <div class="stat">tips: ${esc(fmtUnit(opts.tips))}</div>
@@ -4290,6 +4378,7 @@
     }
 
     hydrateMedia(app, route.active.circle).catch(() => {});
+    hydrateBios(app, route.active.circle).catch(() => {});
     hydrateBalances(app, true).catch(() => {});
   }
 
@@ -4318,6 +4407,10 @@
       posts = u.posts;
       tipsIn += BigInt(u.tips_in);
       tipsOut += BigInt(u.tips_out);
+    }
+    if (newestOk) {
+      st.bioCache.set(addr, str(bio).trim());
+      scheduleSnapSave();
     }
     const nameCollision = name ? await checkHandleCollision(name, addr) : null;
     const shownName = nameCollision ? `(suppressed: matches @${nameCollision})` : (name || '(unset)');
@@ -4357,7 +4450,12 @@
         if (col) return flashBanner('tx-banner', `This display name matches another user's registered @${col} username.`, 'err');
         try {
           sv.disabled = true;
-          await executeCircleCall('set_profile', [newName, newBio]);
+          const ok = await executeCircleCall('set_profile', [newName, newBio]);
+          if (ok) {
+            st.bioCache.set(st.account.address, newBio);
+            st.userDir = null;
+            scheduleSnapSave();
+          }
         } catch (err) {
           flashBanner('tx-banner', err.message || String(err), 'err');
           sv.disabled = false;
@@ -4488,6 +4586,7 @@
       const body = (await e2eDecrypt(t.body, route.active.circle, t.author, 'body')).text;
       if (!query || `${title} ${body} ${t.author_name} ${t.author}`.toLowerCase().includes(query)) hits.push(t);
     }
+    await ensureUserDir(route.active.circle).catch(() => null);
     const cats = route.active.meta.categories || [];
     const scope = total > list.length ? `scanned ${list.length} of ${total} topics` : `scanned all ${list.length} topics`;
     $('app').innerHTML = `
@@ -4495,6 +4594,7 @@
       <div class="table-wrap"><table class="board topics-table"><thead><tr><th class="num">ID</th><th>Topic</th><th class="num">Replies</th><th class="num">Score</th><th class="num">Last Activity</th></tr></thead>
       <tbody id="topics-tbody">${await renderThreadRows(hits, cats, route.prefix, route.active.circle, route.active.meta.privacy_mode)}</tbody></table></div>`;
     hydrateLastReplies($('app'), route, hits).catch(() => {});
+    hydrateBios($('app'), route.active.circle).catch(() => {});
     hydrateBalances($('app'), true).catch(() => {});
   }
 
@@ -4508,6 +4608,10 @@
     const total = Math.max(0, num(data?.total));
     const totalPages = Math.max(1, Math.ceil(total / 50));
     const users = Array.isArray(data?.users) ? data.users.map(normUser).filter(Boolean) : [];
+    for (const u of users) {
+      if (CIRCLE_RE.test(u.addr)) st.bioCache.set(u.addr, str(u.bio).trim());
+    }
+    if (users.length) scheduleSnapSave();
 
     const drawTable = (q, roleF) => {
       const ql = (q || '').trim().toLowerCase();
@@ -4516,7 +4620,7 @@
         if (roleF === 'mod' && u.role !== 1) return false;
         if (roleF === 'banned' && !u.banned) return false;
         if (!ql) return true;
-        return `${u.handle} ${u.name} ${u.addr}`.toLowerCase().includes(ql);
+        return `${u.handle} ${u.name} ${u.bio} ${u.addr}`.toLowerCase().includes(ql);
       });
       const tbody = $('users-tbody');
       if (!tbody) return;
@@ -4555,6 +4659,7 @@
               <a href="${esc(routeHref(`/u/${u.addr}`))}" aria-label="${esc(label)}">${renderAvatarHtml(u.addr, 'sm')}</a>
               <div class="user-row-meta">
                 <div class="topic-title"><a class="author-link" href="${esc(routeHref(`/u/${u.addr}`))}">${esc(label)}</a></div>
+                ${u.bio ? `<div class="user-bio">${esc(u.bio)}</div>` : ''}
                 <div class="topic-sub">${esc(sub)}<span class="mono nowrap">${esc(shortAddr(u.addr))}</span></div>
                 <div class="user-mobile-meta">rep ${u.rep} | ${u.posts} ${u.posts === 1 ? 'post' : 'posts'} | epoch ${u.joined}</div>
               </div>
@@ -4575,7 +4680,7 @@
     app.innerHTML = `
       <div class="cat-bar"><span>Registered Users (Circle #${route.active.index})</span><span>${total} total</span></div>
       <div class="filter-bar">
-        <input id="usr-q" class="input input-inline flex-1" type="search" placeholder="filter by username, display name, or address...">
+        <input id="usr-q" class="input input-inline flex-1" type="search" placeholder="filter by username, display name, bio, or address...">
         <select id="usr-rf" class="input input-inline">
           <option value="all">All roles</option>
           <option value="admin">Admins &amp; Owner</option>

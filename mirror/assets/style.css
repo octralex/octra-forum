@@ -234,6 +234,11 @@ td.post-author { width: 215px; background: var(--author-bg); border-right: 1px s
 .post-author-meta .uname { overflow-wrap: anywhere; margin-bottom: 1px; }
 .post-author-meta .rank { margin-bottom: 0; }
 .post-author .rank { color: var(--rank-text); font-size: 11px; margin-bottom: 6px; font-weight: 600; }
+.post-author .author-bio { color: var(--muted); font-size: 11px; line-height: 1.4; margin: 0 0 6px; overflow-wrap: anywhere; word-break: break-word; }
+.post-author .author-bio.hidden { display: none; }
+.user-bio { color: var(--muted); font-size: 12px; line-height: 1.4; margin-top: 2px; overflow-wrap: anywhere; word-break: break-word; }
+.topic-author-bio { color: var(--muted); font-size: 11px; padding-left: 6px; margin-left: 4px; border-left: 1px solid var(--border); overflow-wrap: anywhere; }
+.topic-author-bio.hidden { display: none; }
 .avatar { display: inline-block; flex-shrink: 0; border: 1px solid var(--border); border-radius: 3px; background: #fff; vertical-align: middle; }
 .avatar-xs { width: 14px; height: 14px; border-radius: 2px; vertical-align: -2px; margin-right: 4px; }
 .avatar-sm { width: 28px; height: 28px; }
@@ -393,6 +398,7 @@ table.post-table.nested-reply { margin-left: 24px; width: calc(100% - 24px); bor
   table.boards-table { table-layout: fixed; }
   table.boards-table th:nth-child(1), table.boards-table td:nth-child(1) { width: 128px; overflow-wrap: break-word; }
   .addr-parens { display: none; }
+  .topic-author-bio { display: block; border-left: none; padding-left: 0; margin-left: 0; margin-top: 2px; }
   table.topics-table { table-layout: fixed; }
   table.topics-table th:nth-child(1), table.topics-table td:nth-child(1),
   table.topics-table th:nth-child(3), table.topics-table td:nth-child(3),
