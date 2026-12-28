@@ -1,10 +1,10 @@
 {
-  "title": "Community Forum",
-  "subtitle": "Open-Source Onchain Discussion Board",
-  "description": "Stateless static interface reading linked WASM Circles directly via JSON-RPC.",
+  "title": "community forum",
+  "subtitle": "open-source onchain discussion board",
+  "description": "stateless static interface reading linked WASM circles directly via JSON-RPC.",
   "site_url": "https://forum.example",
   "og_image": "/assets/og-card.png",
-  "disclaimer": "Independent open-source interface provided as is, with no warranty, endorsement, or operator liability. All posts and media are submitted independently onchain by users.",
+  "disclaimer": "independent open-source interface provided as is, with no warranty, endorsement, or operator liability. all posts and media are submitted independently onchain by users.",
   "source_url": "https://github.com/octralex/octra-forum",
   "network": "mainnet",
   "unit": "OCT",
@@ -24,12 +24,12 @@
   },
   "faq": [
     {
-      "q": "What is this forum?",
-      "a": "A decentralized discussion board running on linked onchain WASM Circles with no backend server or central database."
+      "q": "what is this forum?",
+      "a": "a decentralized discussion board running on linked onchain WASM circles with no backend server or central database."
     },
     {
-      "q": "How do accounts work?",
-      "a": "Register a username and password to generate a password-encrypted onchain key vault, fund it with 1 OCT for fees and tips, and sign in from any browser."
+      "q": "how do accounts work?",
+      "a": "register a username and password to generate a password-encrypted onchain key vault, fund it with 1 OCT for fees and tips, and sign in from any browser."
     }
   ]
 }

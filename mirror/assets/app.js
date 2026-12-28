@@ -17,8 +17,49 @@
     .replace(/0/g, 'o').replace(/1/g, 'l').replace(/3/g, 'e').replace(/4/g, 'a').replace(/5/g, 's')
     .replace(/[^a-z0-9]+/g, '');
   const isReservedName = (s) => RESERVED_NAMES.has(normReserved(s));
-  const ROLE = ['Member', 'Moderator', 'Admin'];
-  const FLAG_ST = ['Open', 'Resolved', 'Dismissed'];
+  const ROLE = ['member', 'moderator', 'admin'];
+  const FLAG_ST = ['open', 'resolved', 'dismissed'];
+  const LOWER_TOKEN_RE = /((?:https?:\/\/|oct:\/\/)[^\s<>"')]+|\boct[1-9A-HJ-NP-Za-km-z]{30,52}\b|\boct[1-9A-HJ-NP-Za-km-z]{5,12}\.\.\.[1-9A-HJ-NP-Za-km-z]{4,8}\b|@[A-Za-z0-9_-]{3,32}\b|\b(?:0x)?[0-9a-fA-F]{16,}\b|[A-Za-z\u0400-\u04FF0-9]+)/g;
+  const ACRONYM_RE = /^(?:[A-Z\u0410-\u042F\u0401]{2,}|(?=[A-Z\u0410-\u042F\u04010-9]*[A-Z\u0410-\u042F\u0401])(?=[A-Z\u0410-\u042F\u04010-9]*[0-9])[A-Z\u0410-\u042F\u04010-9]{2,})$/;
+  const FORCE_LOWER = new Set(['OCTRA', 'PIN', 'LOCKED', 'HIDDEN', 'BANNED', 'UNENCRYPTED', 'ACTIVE', 'ARCHIVED', 'IMG', 'OP']);
+  const SKIP_CASE_SEL = 'code, pre, textarea, script, style, svg, .code-box, .mono, .addr, .copy-val, .funder-list, .uname, .author-link';
+
+  function lowerText(s) {
+    return String(s ?? '').replace(LOWER_TOKEN_RE, (tok) => {
+      if (tok.startsWith('http://') || tok.startsWith('https://') || tok.startsWith('oct://') || tok.startsWith('@')) return tok;
+      if (/^oct[1-9A-HJ-NP-Za-km-z]{30,52}$/.test(tok) || /^oct[1-9A-HJ-NP-Za-km-z]{5,12}\.\.\.[1-9A-HJ-NP-Za-km-z]{4,8}$/.test(tok)) return tok;
+      if (/^(?:0x)?[0-9a-fA-F]{16,}$/.test(tok)) return tok;
+      if (FORCE_LOWER.has(tok)) return tok.toLowerCase();
+      if (ACRONYM_RE.test(tok)) return tok;
+      return tok.toLowerCase();
+    });
+  }
+
+  function normalizeCase(root) {
+    if (!root) return;
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    let node;
+    while ((node = walker.nextNode())) {
+      const parent = node.parentElement;
+      if (!parent || parent.closest(SKIP_CASE_SEL)) continue;
+      const cur = node.nodeValue;
+      if (!cur || !/[A-Z\u0410-\u042F\u0401]/.test(cur)) continue;
+      const next = lowerText(cur);
+      if (next !== cur) node.nodeValue = next;
+    }
+    const attrs = ['placeholder', 'title', 'aria-label'];
+    const els = root.querySelectorAll('[placeholder],[title],[aria-label]');
+    for (const el of els) {
+      if (el.closest(SKIP_CASE_SEL)) continue;
+      for (const a of attrs) {
+        const v = el.getAttribute(a);
+        if (v && /[A-Z\u0410-\u042F\u0401]/.test(v)) {
+          const nv = lowerText(v);
+          if (nv !== v) el.setAttribute(a, nv);
+        }
+      }
+    }
+  }
   const B58 = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
   const PKCS8_PREFIX = Uint8Array.from([0x30,0x2e,0x02,0x01,0x00,0x30,0x05,0x06,0x03,0x2b,0x65,0x70,0x04,0x22,0x04,0x20]);
   const SPKI_PREFIX = Uint8Array.from([0x30,0x2a,0x30,0x05,0x06,0x03,0x2b,0x65,0x70,0x03,0x21,0x00]);
@@ -837,7 +878,7 @@
       const rawLang = (m[1] || '').trim().slice(0, 24);
       const code = m[2].replace(/\r?\n$/, '');
       const label = rawLang || 'code';
-      html += `<div class="code-wrap"><div class="code-head"><span class="code-lang">${esc(label)}</span><button type="button" class="code-copy" data-copy-code>Copy</button></div><pre class="code-pre"><code>${highlightCode(code, rawLang)}</code></pre></div>`;
+      html += `<div class="code-wrap"><div class="code-head"><span class="code-lang">${esc(label)}</span><button type="button" class="code-copy" data-copy-code>copy</button></div><pre class="code-pre"><code>${highlightCode(code, rawLang)}</code></pre></div>`;
       last = fenceRe.lastIndex;
     }
     if (last < text.length) html += renderProseBlock(text.slice(last));
@@ -1175,11 +1216,11 @@
       for (const el of nodes) {
         if (!el.isConnected || el.getAttribute('data-bal') !== addr) continue;
         const pref = el.getAttribute('data-bal-prefix') || '';
-        el.textContent = `${pref}${txt}`;
+        el.textContent = `${lowerText(pref)}${txt}`;
         if (info.hasFunders) {
-          el.title = `Holder weight (forum wallet + ${info.funders.length} linked wallet${info.funders.length > 1 ? 's' : ''}: ${info.funders.map((f) => shortAddr(f.addr)).join(', ')}, informational, self-custody wallets only)`;
+          el.title = `holder weight (forum wallet + ${info.funders.length} linked wallet${info.funders.length > 1 ? 's' : ''}: ${info.funders.map((f) => shortAddr(f.addr)).join(', ')}, informational, self-custody wallets only)`;
         } else {
-          el.title = 'Holder weight';
+          el.title = 'holder weight';
         }
         el.classList.remove('hidden');
       }
@@ -1228,7 +1269,7 @@
   async function updateHeaderButton() {
     const btn = $('wallet-btn');
     if (!st.account.signedIn) {
-      btn.textContent = 'Sign In / Register';
+      btn.textContent = 'sign in / register';
       btn.classList.remove('connected');
       btn.removeAttribute('title');
       return;
@@ -1237,7 +1278,7 @@
     const bal = await fetchBalance(st.account.address);
     const label = st.account.handle ? `@${st.account.handle}` : shortAddr(st.account.address);
     btn.textContent = `${label} | ${fmtUnit(bal ? bal.raw : 0n, true)}`;
-    btn.title = 'Forum wallet spendable balance (open account for combined weight, top-up, and withdrawals)';
+    btn.title = 'forum wallet spendable balance (open account for weight, top-up, and withdrawals)';
   }
 
   function flashBanner(id, text, kind = '') {
@@ -1246,19 +1287,19 @@
     const sticky = id === 'tx-banner' ? ' sticky-banner' : '';
     if (!text) { el.className = `banner${sticky} hidden`; el.textContent = ''; return; }
     el.className = `banner${sticky}${kind ? ` ${kind}` : ''}`;
-    el.textContent = text;
+    el.textContent = lowerText(text);
   }
 
-  function openConfirmModal(title, lines, okLabel = 'Confirm') {
+  function openConfirmModal(title, lines, okLabel = 'confirm') {
     return new Promise((resolve) => {
       const modal = $('confirm-modal');
-      $('cm-title').textContent = title;
+      $('cm-title').textContent = lowerText(title);
       const body = $('cm-body');
       body.innerHTML = `
-        <div class="code-box">${lines.map((l) => esc(l)).join('\n')}</div>
+        <div class="code-box">${lines.map((l) => esc(lowerText(l))).join('\n')}</div>
         <div class="form-row">
-          <button type="button" id="cm-ok" class="btn btn-primary">${esc(okLabel)}</button>
-          <button type="button" id="cm-cancel" class="btn">Cancel</button>
+          <button type="button" id="cm-ok" class="btn btn-primary">${esc(lowerText(okLabel))}</button>
+          <button type="button" id="cm-cancel" class="btn">cancel</button>
         </div>`;
       modal.classList.remove('hidden');
       const finish = (v) => {
@@ -1764,11 +1805,11 @@
 
   function renderChrome(route) {
     const m = route.active.meta;
-    const title = m.title || st.cfg.title || 'Forum';
+    const title = lowerText(m.title || st.cfg.title || 'forum');
     document.title = title;
     $('site-title').textContent = title;
     $('site-title').href = routeHref('/');
-    $('site-subtitle').textContent = m.description || st.cfg.subtitle || '';
+    $('site-subtitle').textContent = lowerText(m.description || st.cfg.subtitle || '');
 
     const nav = $('forum-nav');
     const isAdmin = st.userRole >= 2 || (effectiveAddr() && effectiveAddr() === m.owner);
@@ -1834,7 +1875,11 @@
         <span>|</span>
         <a href="/agent.json">agent.json</a>
       </div>
-      <div class="footer-disc">Reading <span class="mono">${esc(route.active.circle)}</span> directly via JSON-RPC | ${esc(disc)}</div>`;
+      <div class="footer-disc">reading <span class="mono">${esc(route.active.circle)}</span> directly via JSON-RPC | ${esc(lowerText(disc))}</div>`;
+    normalizeCase($('forum-nav'));
+    normalizeCase($('stats-strip'));
+    normalizeCase($('forum-footer'));
+    normalizeCase($('e2e-banner'));
   }
 
   async function renderThreadRows(threads, cats, prefix, circle, pmode, showModPin = false) {
@@ -1861,7 +1906,7 @@
         <td class="num muted">#${t.tid}</td>
         <td>
           <div class="topic-title"><a href="${esc(routeHref(`${prefix}/t/${t.tid}`))}">${esc(dec.text)}</a>${badges}${pinBtn}</div>
-          <div class="topic-sub"><a href="${esc(routeHref(`${prefix}/c/${t.cat}`))}">${esc(cats[t.cat] || 'General')}</a> | by <a href="${esc(routeHref(`/u/${t.author}`))}">${authorLabel}</a> <span class="badge bal hidden" data-bal="${esc(t.author)}" data-bal-prefix="Weight: "></span></div>
+          <div class="topic-sub"><a href="${esc(routeHref(`${prefix}/c/${t.cat}`))}">${esc(cats[t.cat] || 'general')}</a> | by <a class="author-link" href="${esc(routeHref(`/u/${t.author}`))}">${authorLabel}</a> <span class="badge bal hidden" data-bal="${esc(t.author)}" data-bal-prefix="weight: "></span></div>
         </td>
         <td class="num">${t.replies}</td>
         <td class="num">${t.score}</td>
@@ -1980,7 +2025,7 @@
         const lName = str(latest.author_name);
         const lCreated = Math.max(0, num(latest.created));
         const dec = latest.hidden ? { text: '[hidden]' } : await e2eDecrypt(str(latest.title), route.active.circle, lAuthor, 'title');
-        const author = lName ? `${esc(lName)} <span class="mono">(${esc(shortAddr(lAuthor))})</span>` : `<span class="mono">${esc(shortAddr(lAuthor))}</span>`;
+        const author = lName ? `<span class="author-link">${esc(lName)}</span> <span class="mono">(${esc(shortAddr(lAuthor))})</span>` : `<span class="mono">${esc(shortAddr(lAuthor))}</span>`;
         lastHtml = `<a href="${esc(routeHref(`${route.prefix}/t/${ltid}`))}">${esc(dec.text)}</a> <span class="muted">by ${author} | epoch ${lCreated}</span>`;
       }
       bRows.push(`<tr class="${cat === i ? 'active-board' : ''}">
@@ -2215,8 +2260,8 @@
       if (btn.hasAttribute('data-copy-code')) {
         const codeText = btn.closest('.code-wrap')?.querySelector('code')?.textContent || '';
         try { await navigator.clipboard.writeText(codeText); } catch (_) {}
-        btn.textContent = 'Copied';
-        setTimeout(() => { btn.textContent = 'Copy'; }, 1500);
+        btn.textContent = 'copied';
+        setTimeout(() => { btn.textContent = 'copy'; }, 1500);
         return;
       }
       const act = btn.getAttribute('data-act');
@@ -2605,10 +2650,10 @@
         }
         return `<tr>
           <td>
-            <div class="topic-title"><a href="${esc(routeHref(`/u/${u.addr}`))}">${esc(label)}</a></div>
+            <div class="topic-title"><a class="author-link" href="${esc(routeHref(`/u/${u.addr}`))}">${esc(label)}</a></div>
             <div class="topic-sub">${esc(sub)}<span class="mono">${esc(shortAddr(u.addr))}</span></div>
           </td>
-          <td><span class="badge ${roleCls}">${esc(roleLabel)}</span>${u.banned ? '<span class="badge err">BANNED</span>' : ''}</td>
+          <td><span class="badge ${roleCls}">${esc(roleLabel)}</span>${u.banned ? '<span class="badge err">banned</span>' : ''}</td>
           <td><span class="badge bal hidden" data-bal="${esc(u.addr)}"></span></td>
           <td class="num">${u.rep}</td>
           <td class="num">${u.posts}</td>
@@ -2616,6 +2661,7 @@
           ${isMod ? `<td>${actHtml}</td>` : ''}
         </tr>`;
       }).join('');
+      normalizeCase(tbody);
       hydrateBalances(tbody, true);
     };
 
@@ -3286,15 +3332,15 @@
       stopRegPoll();
       const body = $('wm-body');
       if (st.account.signedIn) {
-        $('wm-title').textContent = st.account.handle ? `Account @${st.account.handle}` : 'Forum Account';
+        $('wm-title').textContent = st.account.handle ? `account @${st.account.handle}` : 'forum account';
         const holder = await resolveHolderInfo(st.account.address, true, true);
         const funderHtml = holder.funders.length
-          ? holder.funders.map((f) => `<div class="form-row"><span class="mono">${esc(f.addr)}</span> <strong>${esc(fmtUnit(f.raw, true))}</strong> <button type="button" class="btn btn-sm" data-use-wd="${esc(f.addr)}">Use for Withdraw</button></div>`).join('')
-          : `<div class="muted">None linked yet. Send at least 0.1 ${esc(unit)} from any self-custody wallet to your forum address above, then click Refresh.</div>`;
+          ? holder.funders.map((f) => `<div class="form-row"><span class="mono">${esc(f.addr)}</span> <strong>${esc(fmtUnit(f.raw, true))}</strong> <button type="button" class="btn btn-sm" data-use-wd="${esc(f.addr)}">use for withdraw</button></div>`).join('')
+          : `<div class="muted">none linked yet. send at least 0.1 ${esc(unit)} from any self-custody wallet to your forum address above, then click refresh.</div>`;
         body.innerHTML = `
-          <div class="code-box">Username: <strong>${esc(st.account.handle ? '@' + st.account.handle : '(imported key)')}</strong>
-Forum Wallet Balance: <strong>${esc(fmtUnit(holder.posterRaw))}</strong> (spendable, shown only in top right)
-Weight: <strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.hasFunders ? ` (forum wallet + ${holder.funders.length} linked wallet${holder.funders.length > 1 ? 's' : ''}, shown in forum)` : ' (shown in forum)'}</div>
+          <div class="code-box">username: <strong>${esc(st.account.handle ? '@' + st.account.handle : '(imported key)')}</strong>
+forum wallet balance: <strong>${esc(fmtUnit(holder.posterRaw))}</strong> (spendable, shown only in top right)
+weight: <strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.hasFunders ? ` (forum wallet + ${holder.funders.length} linked wallet${holder.funders.length > 1 ? 's' : ''}, shown in forum)` : ' (shown in forum)'}</div>
           <div class="form-grid">
             <strong>Top Up Balance or Link Wallets for Weight</strong>
             <ul class="help-list">
@@ -3346,8 +3392,9 @@ Weight: <strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.hasFunders ? `
         const setMsg = (txt, cls = 'status-wait') => {
           const el = $('wm-msg');
           el.className = txt ? cls : '';
-          el.textContent = txt;
+          el.textContent = lowerText(txt);
         };
+        normalizeCase($('wallet-modal'));
         body.onclick = (e) => {
           const chip = e.target.closest('[data-use-wd]');
           if (chip) {
@@ -3432,11 +3479,11 @@ Weight: <strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.hasFunders ? `
         return;
       }
 
-      $('wm-title').textContent = 'Sign In or Register';
+      $('wm-title').textContent = 'sign in or register';
       body.innerHTML = `
         <div class="tab-bar">
-          <button type="button" class="tab-btn${tab === 'signin' ? ' active' : ''}" id="wm-tab-in">Sign In</button>
-          <button type="button" class="tab-btn${tab === 'register' ? ' active' : ''}" id="wm-tab-reg">Register New Account</button>
+          <button type="button" class="tab-btn${tab === 'signin' ? ' active' : ''}" id="wm-tab-in">sign in</button>
+          <button type="button" class="tab-btn${tab === 'register' ? ' active' : ''}" id="wm-tab-reg">register new account</button>
         </div>
         <div id="wm-pane"></div>
         <div id="wm-msg"></div>`;
@@ -3447,7 +3494,7 @@ Weight: <strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.hasFunders ? `
       const setMsg = (txt, cls = 'status-wait') => {
         const el = $('wm-msg');
         el.className = txt ? cls : '';
-        el.textContent = txt;
+        el.textContent = lowerText(txt);
       };
 
       if (tab === 'signin') {
@@ -3788,7 +3835,7 @@ Weight: <strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.hasFunders ? `
               render();
             } catch (err) {
               const sEl = $('rg-status');
-              if (sEl) { sEl.className = 'status-err'; sEl.textContent = `Registration status: ${err.message || err}`; }
+              if (sEl) { sEl.className = 'status-err'; sEl.textContent = lowerText(`registration status: ${err.message || err}`); }
             } finally {
               busy = false;
             }
@@ -3802,6 +3849,7 @@ Weight: <strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.hasFunders ? `
           }
         }
       }
+      normalizeCase($('wallet-modal'));
     };
     draw();
   }
@@ -3826,8 +3874,9 @@ Weight: <strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.hasFunders ? `
       else if (mThr) await renderThread(route, num(mThr[1]));
       else if (mUsr) await renderUser(mUsr[1]);
       else await renderFeed(route, -1);
+      normalizeCase($('app'));
     } catch (err) {
-      $('app').innerHTML = `<div class="box">Error loading state: ${esc(err.message || err)}</div>`;
+      $('app').innerHTML = `<div class="box">${esc(lowerText(`error loading state: ${err.message || err}`))}</div>`;
     }
   }
 

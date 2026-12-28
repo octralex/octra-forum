@@ -17,6 +17,21 @@ function sha8(filePath) {
   return crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex').slice(0, 8);
 }
 
+const LOWER_TOKEN_RE = /((?:https?:\/\/|oct:\/\/)[^\s<>"')]+|\boct[1-9A-HJ-NP-Za-km-z]{30,52}\b|\boct[1-9A-HJ-NP-Za-km-z]{5,12}\.\.\.[1-9A-HJ-NP-Za-km-z]{4,8}\b|@[A-Za-z0-9_-]{3,32}\b|\b(?:0x)?[0-9a-fA-F]{16,}\b|[A-Za-z\u0400-\u04FF0-9]+)/g;
+const ACRONYM_RE = /^(?:[A-Z\u0410-\u042F\u0401]{2,}|(?=[A-Z\u0410-\u042F\u04010-9]*[A-Z\u0410-\u042F\u0401])(?=[A-Z\u0410-\u042F\u04010-9]*[0-9])[A-Z\u0410-\u042F\u04010-9]{2,})$/;
+const FORCE_LOWER = new Set(['OCTRA', 'PIN', 'LOCKED', 'HIDDEN', 'BANNED', 'UNENCRYPTED', 'ACTIVE', 'ARCHIVED', 'IMG']);
+
+function lowerText(s) {
+  return String(s ?? '').replace(LOWER_TOKEN_RE, (tok) => {
+    if (tok.startsWith('http://') || tok.startsWith('https://') || tok.startsWith('oct://') || tok.startsWith('@')) return tok;
+    if (/^oct[1-9A-HJ-NP-Za-km-z]{30,52}$/.test(tok) || /^oct[1-9A-HJ-NP-Za-km-z]{5,12}\.\.\.[1-9A-HJ-NP-Za-km-z]{4,8}$/.test(tok)) return tok;
+    if (/^(?:0x)?[0-9a-fA-F]{16,}$/.test(tok)) return tok;
+    if (FORCE_LOWER.has(tok)) return tok.toLowerCase();
+    if (ACRONYM_RE.test(tok)) return tok;
+    return tok.toLowerCase();
+  });
+}
+
 function escAttr(s) {
   return String(s || '')
     .replace(/&/g, '&amp;')
@@ -53,6 +68,7 @@ if (fs.existsSync(wasmPath)) {
 const cssPath = path.join(ROOT, 'mirror', 'assets', 'style.css');
 const jsPath = path.join(ROOT, 'mirror', 'assets', 'app.js');
 const ogPath = path.join(ROOT, 'mirror', 'assets', 'og-card.png');
+const iconSvgPath = path.join(ROOT, 'mirror', 'assets', 'icon.svg');
 const cfgPath = path.join(ROOT, 'mirror', 'forum.config.json');
 let cfg = {};
 let connectOrigins = [];
@@ -70,13 +86,13 @@ if (!fs.existsSync(ogPath) || process.argv.includes('--card')) {
   let host = '';
   try { host = cfg.site_url ? new URL(cfg.site_url).host : ''; } catch (_) {}
   const cardPng = await renderForumCard({
-    siteName: String(cfg.title || 'Forum').trim(),
-    tag: String(cfg.network || '').trim(),
-    title: String(cfg.title || 'Forum').trim(),
-    excerpt: String(cfg.description || cfg.subtitle || '').trim(),
+    siteName: lowerText(String(cfg.title || 'forum').trim()),
+    tag: lowerText(String(cfg.network || '').trim()),
+    title: lowerText(String(cfg.title || 'forum').trim()),
+    excerpt: lowerText(String(cfg.description || cfg.subtitle || '').trim()),
     author: '',
     metaItems: cfg.root_circle ? [String(cfg.root_circle)] : [],
-    host
+    host: host.toLowerCase()
   });
   fs.writeFileSync(ogPath, cardPng);
 }
@@ -84,15 +100,16 @@ if (!fs.existsSync(ogPath) || process.argv.includes('--card')) {
 const cssHash = fs.existsSync(cssPath) ? sha8(cssPath) : version;
 const jsHash = fs.existsSync(jsPath) ? sha8(jsPath) : version;
 const ogHash = fs.existsSync(ogPath) ? sha8(ogPath) : version;
-out.assets = { style_css: cssHash, app_js: jsHash, og_card: ogHash };
+const iconHash = fs.existsSync(iconSvgPath) ? sha8(iconSvgPath) : version;
+out.assets = { style_css: cssHash, app_js: jsHash, og_card: ogHash, icon: iconHash };
 
 fs.writeFileSync(path.join(ROOT, 'mirror', 'version.json'), JSON.stringify(out, null, 2) + '\n');
 const connectSrc = ["'self'", ...connectOrigins].join(' ');
 const metaCsp = `default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; connect-src ${connectSrc}; object-src 'none'; base-uri 'none'; form-action 'self'`;
 const headerCsp = `${metaCsp}; frame-ancestors 'none'; upgrade-insecure-requests`;
 
-const siteTitle = String(cfg.title || 'Forum').trim();
-const siteDesc = String(cfg.description || cfg.subtitle || siteTitle).trim();
+const siteTitle = lowerText(String(cfg.title || 'forum').trim());
+const siteDesc = lowerText(String(cfg.description || cfg.subtitle || siteTitle).trim());
 const themeColor = String(cfg.theme?.header_bg || '#243f6b').trim();
 const siteOrigin = String(cfg.site_url || '').replace(/\/+$/, '');
 const rawOgImg = String(cfg.og_image || '/assets/og-card.png').trim();
@@ -105,6 +122,7 @@ if (fs.existsSync(idxPath)) {
   let html = fs.readFileSync(idxPath, 'utf8');
   html = html.replace(/(\/assets\/style\.css)\?v=[^"']+/g, `$1?v=${cssHash}`);
   html = html.replace(/(\/assets\/app\.js)\?v=[^"']+/g, `$1?v=${jsHash}`);
+  html = html.replace(/(\/assets\/icon\.(?:svg|png))\?v=[^"']+/g, `$1?v=${iconHash}`);
   html = html.replace(
     /(<meta\s+http-equiv="Content-Security-Policy"\s+content=")[^"]*(")/i,
     (_, a, b) => `${a}${metaCsp}${b}`

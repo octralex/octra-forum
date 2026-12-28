@@ -694,7 +694,7 @@ test('social preview edge function renders dynamic metadata, protects E2E privac
     if (method === 'get_thread' && params[0] === 2) {
       return new Response(JSON.stringify({
         jsonrpc: '2.0', id: 1,
-        result: { result: JSON.stringify({ tid: 2, cat: 1, author: ALICE, author_name: 'lambda0xe', created: 2924018, edited: 0, replies: 7, hidden: false, title: 'Price $& <test>', body: '```py\nprint(1)\n```\nHello world', media: '/kv/1' }) }
+        result: { result: JSON.stringify({ tid: 2, cat: 1, author: ALICE, author_name: 'lambda0xe', created: 2924018, edited: 0, replies: 7, hidden: false, title: 'Price $& <test> HFHE RPC Octra', body: '```py\nprint(1)\n```\nHello world', media: '/kv/1' }) }
       }), { status: 200 });
     }
     if (method === 'get_thread' && params[0] === 4) {
@@ -725,7 +725,7 @@ test('social preview edge function renders dynamic metadata, protects E2E privac
     assert.ok(botRes.headers.get('Content-Security-Policy').includes('https://octra.network'));
     assert.equal(botRes.headers.get('X-Frame-Options'), 'DENY');
     const botHtml = await botRes.text();
-    assert.ok(botHtml.includes('<title>Price $&amp; &lt;test&gt; | Octra Forum</title>'));
+    assert.ok(botHtml.includes('<title>price $&amp; &lt;test&gt; HFHE RPC octra | octra forum</title>'));
     assert.ok(botHtml.includes(`property="og:image" content="https://octra.forum/og/media/${rootCircle}/1.webp"`));
     assert.ok(botHtml.includes('property="og:type" content="article"'));
     assert.ok(!botHtml.includes('property="og:image:width"'));
@@ -751,7 +751,7 @@ test('social preview edge function renders dynamic metadata, protects E2E privac
 
     const e2eRes = await onRequest({ request: new Request('https://octra.forum/t/9', { headers: { 'User-Agent': 'Twitterbot/1.0' } }), env: { ASSETS: mockAssets } });
     const e2eHtml = await e2eRes.text();
-    assert.ok(e2eHtml.includes('Encrypted Topic | Octra Forum'));
+    assert.ok(e2eHtml.includes('encrypted topic | octra forum'));
     assert.ok(!e2eHtml.includes('ciphertext') && !e2eHtml.includes('secretbody'));
     assert.ok(e2eHtml.includes('/assets/og-card.png'));
 
@@ -762,7 +762,7 @@ test('social preview edge function renders dynamic metadata, protects E2E privac
     assert.equal(humanRes.status, 200);
     assert.ok(humanRes.headers.get('Content-Security-Policy').includes("default-src 'none'"));
     const humanHtml = await humanRes.text();
-    assert.ok(humanHtml.includes('<title>Octra Forum</title>'));
+    assert.ok(humanHtml.includes('<title>octra forum</title>'));
 
     const okMedia = await onRequest({ request: new Request(`https://octra.forum/og/media/${rootCircle}/1.webp`), env: { ASSETS: mockAssets } });
     assert.equal(okMedia.status, 200);

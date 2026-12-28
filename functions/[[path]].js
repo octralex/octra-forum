@@ -5,13 +5,27 @@ const MEDIA_ROUTE_RE = /^\/og\/media\/(oct[1-9A-HJ-NP-Za-km-z]{40,48})\/(\d+)\.(
 const CARD_ROUTE_RE = /^\/og\/card(?:\/s\/(\d+))?\/(t\/(\d+)|c\/(\d+)|u\/(oct[1-9A-HJ-NP-Za-km-z]{40,48}))\.png$/;
 const KV_MEDIA_RE = /^\/kv\/(\d+)$/;
 const CRAWLER_RE = /bot|crawl|spider|slurp|telegram|twitter|discord|slack|whatsapp|facebookexternalhit|facebot|linkedin|vkshare|pinterest|skypeuripreview|embedly|iframely|opengraph|metainspector|applebot|cardyb|mastodon|synapse|reddit|viber|line\/|micromessenger|snapchat|notion|unfurl|preview|headless|curl|wget|httpie|python-requests|go-http-client/i;
-const ROLE = ['Member', 'Moderator', 'Admin'];
+const ROLE = ['member', 'moderator', 'admin'];
 const MIME_TO_EXT = {
   'image/webp': 'webp',
   'image/png': 'png',
   'image/jpeg': 'jpg',
   'image/gif': 'gif'
 };
+const LOWER_TOKEN_RE = /((?:https?:\/\/|oct:\/\/)[^\s<>"')]+|\boct[1-9A-HJ-NP-Za-km-z]{30,52}\b|\boct[1-9A-HJ-NP-Za-km-z]{5,12}\.\.\.[1-9A-HJ-NP-Za-km-z]{4,8}\b|@[A-Za-z0-9_-]{3,32}\b|\b(?:0x)?[0-9a-fA-F]{16,}\b|[A-Za-z\u0400-\u04FF0-9]+)/g;
+const ACRONYM_RE = /^(?:[A-Z\u0410-\u042F\u0401]{2,}|(?=[A-Z\u0410-\u042F\u04010-9]*[A-Z\u0410-\u042F\u0401])(?=[A-Z\u0410-\u042F\u04010-9]*[0-9])[A-Z\u0410-\u042F\u04010-9]{2,})$/;
+const FORCE_LOWER = new Set(['OCTRA', 'PIN', 'LOCKED', 'HIDDEN', 'BANNED', 'UNENCRYPTED', 'ACTIVE', 'ARCHIVED', 'IMG', 'OP']);
+
+function lowerText(s) {
+  return String(s ?? '').replace(LOWER_TOKEN_RE, (tok) => {
+    if (tok.startsWith('http://') || tok.startsWith('https://') || tok.startsWith('oct://') || tok.startsWith('@')) return tok;
+    if (/^oct[1-9A-HJ-NP-Za-km-z]{30,52}$/.test(tok) || /^oct[1-9A-HJ-NP-Za-km-z]{5,12}\.\.\.[1-9A-HJ-NP-Za-km-z]{4,8}$/.test(tok)) return tok;
+    if (/^(?:0x)?[0-9a-fA-F]{16,}$/.test(tok)) return tok;
+    if (FORCE_LOWER.has(tok)) return tok.toLowerCase();
+    if (ACRONYM_RE.test(tok)) return tok;
+    return tok.toLowerCase();
+  });
+}
 
 const memMetaCache = new Map();
 const memCardCache = new Map();
@@ -281,37 +295,38 @@ async function loadAssetJson(env, origin, assetPath) {
 }
 
 function buildCardOpts(kind, arg, active, data, cfg, host) {
-  const siteTitle = String(cfg?.title || 'Forum').trim();
-  const siteDesc = String(cfg?.description || cfg?.subtitle || '').trim();
+  const siteTitle = lowerText(String(cfg?.title || 'forum').trim());
+  const siteDesc = lowerText(String(cfg?.description || cfg?.subtitle || '').trim());
   const m = active?.meta || {};
-  const cats = Array.isArray(m.categories) && m.categories.length ? m.categories : ['General'];
+  const cats = Array.isArray(m.categories) && m.categories.length ? m.categories : ['general'];
   const pmode = Number(m.privacy_mode) || 0;
-  const forumName = String(m.title || siteTitle).trim();
+  const forumName = lowerText(String(m.title || siteTitle).trim());
+  const lowHost = String(host || '').toLowerCase();
 
   if (kind === 't' && data && typeof data === 'object') {
     if (pmode === 1 || isEncryptedText(data.title) || isEncryptedText(data.body)) {
       return {
         siteName: forumName,
-        tag: 'Encrypted',
-        title: 'Encrypted Topic',
-        excerpt: `Passphrase-encrypted discussion on ${forumName}.`,
+        tag: 'encrypted',
+        title: 'encrypted topic',
+        excerpt: `passphrase-encrypted discussion on ${forumName}.`,
         author: '',
         metaItems: [`#${arg}`, shortAddr(active.circle)],
-        host
+        host: lowHost
       };
     }
     if (data.hidden) {
       return {
         siteName: forumName,
         tag: '',
-        title: `Topic #${arg}`,
+        title: `topic #${arg}`,
         excerpt: siteDesc,
         author: '',
         metaItems: [shortAddr(active.circle)],
-        host
+        host: lowHost
       };
     }
-    const board = cleanText(cats[Number(data.cat) || 0] || 'General', 36);
+    const board = lowerText(cleanText(cats[Number(data.cat) || 0] || 'general', 36));
     const author = data.author_name ? `@${cleanText(data.author_name, 32)}` : shortAddr(data.author);
     const created = Math.max(0, Number(data.created) || 0);
     const items = [`#${arg}`];
@@ -320,44 +335,44 @@ function buildCardOpts(kind, arg, active, data, cfg, host) {
     return {
       siteName: forumName,
       tag: board,
-      title: cleanText(data.title || `Topic #${arg}`, 160),
-      excerpt: cleanText(stripMarkdown(data.body), 200),
+      title: lowerText(cleanText(data.title || `topic #${arg}`, 160)),
+      excerpt: lowerText(cleanText(stripMarkdown(data.body), 200)),
       author,
       metaItems: items,
-      host
+      host: lowHost
     };
   }
 
   if (kind === 'c') {
-    const bName = cleanText(cats[arg] || `Board #${arg}`, 60);
+    const bName = lowerText(cleanText(cats[arg] || `board #${arg}`, 60));
     const tc = Math.max(0, Number(m.thread_count) || 0);
     const pc = Math.max(0, Number(m.post_count) || 0);
     return {
       siteName: forumName,
-      tag: 'Board',
+      tag: 'board',
       title: bName,
-      excerpt: `Community discussions in ${bName}.`,
+      excerpt: `community discussions in ${bName}.`,
       author: '',
       metaItems: [`${tc} topics`, `${pc} replies`, shortAddr(active.circle)],
-      host
+      host: lowHost
     };
   }
 
   if (kind === 'u') {
     const exists = Boolean(data && data.exists);
     const uname = exists && data.name ? `@${cleanText(data.name, 32)}` : shortAddr(arg);
-    const role = exists ? (ROLE[Math.max(0, Math.min(2, Number(data.role) || 0))] || 'Member') : 'Profile';
+    const role = exists ? (ROLE[Math.max(0, Math.min(2, Number(data.role) || 0))] || 'member') : 'profile';
     const posts = exists ? Math.max(0, Number(data.posts) || 0) : 0;
     const rep = exists ? (Number(data.rep) || 0) : 0;
-    const bio = exists ? cleanText(data.bio, 180) : '';
+    const bio = exists ? lowerText(cleanText(data.bio, 180)) : '';
     return {
       siteName: forumName,
       tag: role,
       title: uname,
-      excerpt: bio || `Member profile on ${forumName}.`,
+      excerpt: bio || `member profile on ${forumName}.`,
       author: '',
       metaItems: exists ? [`${posts} posts`, `rep ${rep}`, shortAddr(arg)] : [shortAddr(arg)],
-      host
+      host: lowHost
     };
   }
 
@@ -491,8 +506,8 @@ async function resolveRouteMeta(context, url, cfg, ver) {
   const origin = String(cfg?.site_url || url.origin).replace(/\/+$/, '');
   let host = url.host;
   try { host = new URL(origin).host; } catch (_) {}
-  const siteTitle = String(cfg?.title || 'Forum').trim();
-  const siteDesc = String(cfg?.description || cfg?.subtitle || siteTitle).trim();
+  const siteTitle = lowerText(String(cfg?.title || 'forum').trim());
+  const siteDesc = lowerText(String(cfg?.description || cfg?.subtitle || siteTitle).trim());
   const rawOg = String(cfg?.og_image || '/assets/og-card.png').trim();
   const ogHash = ver?.assets?.og_card || '';
   const ogRel = ogHash && !rawOg.includes('?') ? `${rawOg}?v=${ogHash}` : rawOg;
@@ -522,13 +537,13 @@ async function resolveRouteMeta(context, url, cfg, ver) {
   const shardPrefix = shardIdx ? `/s/${shardIdx}` : '';
 
   const staticPages = {
-    '/faq': [`FAQ | ${siteTitle}`, `Frequently asked questions about ${siteTitle}.`],
-    '/docs': [`Documentation | ${siteTitle}`, `Architecture, protocol details, and usage documentation for ${siteTitle}.`],
-    '/circles': [`Linked Circles | ${siteTitle}`, `Inspect active and archived onchain Circles powering ${siteTitle}.`],
-    '/shards': [`Linked Circles | ${siteTitle}`, `Inspect active and archived onchain Circles powering ${siteTitle}.`],
-    '/users': [`Members | ${siteTitle}`, `Registered accounts, roles, and reputation on ${siteTitle}.`],
-    '/mod': [`Moderation Log | ${siteTitle}`, `Public onchain moderation history and reports on ${siteTitle}.`],
-    '/launch': [`Launch Your Own Forum | ${siteTitle}`, `Deploy an independent onchain discussion forum using linked WASM Circles.`]
+    '/faq': [`FAQ | ${siteTitle}`, `frequently asked questions about ${siteTitle}.`],
+    '/docs': [`documentation | ${siteTitle}`, `architecture, protocol details, and usage documentation for ${siteTitle}.`],
+    '/circles': [`linked circles | ${siteTitle}`, `inspect active and archived onchain circles powering ${siteTitle}.`],
+    '/shards': [`linked circles | ${siteTitle}`, `inspect active and archived onchain circles powering ${siteTitle}.`],
+    '/users': [`members | ${siteTitle}`, `registered accounts, roles, and reputation on ${siteTitle}.`],
+    '/mod': [`moderation log | ${siteTitle}`, `public onchain moderation history and reports on ${siteTitle}.`],
+    '/launch': [`launch your own forum | ${siteTitle}`, `deploy an independent onchain discussion forum using linked WASM circles.`]
   };
   if (staticPages[p]) {
     base.title = staticPages[p][0];
@@ -548,9 +563,9 @@ async function resolveRouteMeta(context, url, cfg, ver) {
   if (!active) return { meta: base, cacheable: false };
 
   const m = active.meta || {};
-  const cats = Array.isArray(m.categories) && m.categories.length ? m.categories : ['General'];
+  const cats = Array.isArray(m.categories) && m.categories.length ? m.categories : ['general'];
   const pmode = Number(m.privacy_mode) || 0;
-  const forumName = String(m.title || siteTitle).trim();
+  const forumName = lowerText(String(m.title || siteTitle).trim());
   base.siteName = forumName;
 
   if (tm) {
@@ -558,21 +573,21 @@ async function resolveRouteMeta(context, url, cfg, ver) {
     const th = data;
     if (!th || typeof th !== 'object') return { meta: base, cacheable: false };
     if (pmode === 1 || isEncryptedText(th.title) || isEncryptedText(th.body)) {
-      base.title = `Encrypted Topic | ${forumName}`;
-      base.description = `Passphrase-encrypted discussion on ${forumName}.`;
+      base.title = `encrypted topic | ${forumName}`;
+      base.description = `passphrase-encrypted discussion on ${forumName}.`;
       return { meta: base, cacheable: true };
     }
     if (th.hidden) {
-      base.title = `Topic #${tid} | ${forumName}`;
+      base.title = `topic #${tid} | ${forumName}`;
       base.description = siteDesc;
       return { meta: base, cacheable: true };
     }
-    const tTitle = cleanText(th.title || `Topic #${tid}`, 100);
+    const tTitle = lowerText(cleanText(th.title || `topic #${tid}`, 100));
     const author = th.author_name ? `@${cleanText(th.author_name, 32)}` : shortAddr(th.author);
-    const board = cleanText(cats[Number(th.cat) || 0] || 'General', 40);
+    const board = lowerText(cleanText(cats[Number(th.cat) || 0] || 'general', 40));
     const replies = Math.max(0, Number(th.replies) || 0);
     const stats = `${board} | by ${author} | ${replies} ${replies === 1 ? 'reply' : 'replies'}`;
-    const excerpt = cleanText(stripMarkdown(th.body), 160);
+    const excerpt = lowerText(cleanText(stripMarkdown(th.body), 160));
     base.type = 'article';
     base.title = `${tTitle} | ${forumName}`;
     base.description = excerpt ? cleanText(`${stats} - ${excerpt}`, 240) : stats;
@@ -594,7 +609,7 @@ async function resolveRouteMeta(context, url, cfg, ver) {
       }
     }
     if (!useCustomMedia) {
-      const cardVer = fnv8(`t|${tid}|${th.title}|${th.author_name}|${th.created}|${th.edited}|${th.cat}|${active.circle}|c3`);
+      const cardVer = fnv8(`t|${tid}|${th.title}|${th.author_name}|${th.created}|${th.edited}|${th.cat}|${active.circle}|c4`);
       const cardUrl = `${origin}/og/card${shardPrefix}/t/${tid}.png?v=${cardVer}`;
       base.image = cardUrl;
       base.imageType = 'image/png';
@@ -608,12 +623,12 @@ async function resolveRouteMeta(context, url, cfg, ver) {
 
   if (cm) {
     const cat = Number(cm[1]);
-    const bName = cleanText(cats[cat] || `Board #${cat}`, 60);
+    const bName = lowerText(cleanText(cats[cat] || `board #${cat}`, 60));
     const tc = Math.max(0, Number(m.thread_count) || 0);
     const pc = Math.max(0, Number(m.post_count) || 0);
-    const cardVer = fnv8(`c|${cat}|${bName}|${tc}|${pc}|${active.circle}|c3`);
+    const cardVer = fnv8(`c|${cat}|${bName}|${tc}|${pc}|${active.circle}|c4`);
     base.title = `${bName} | ${forumName}`;
-    base.description = `Topics in ${bName} on ${forumName} (${tc} topics, ${pc} replies).`;
+    base.description = `topics in ${bName} on ${forumName} (${tc} topics, ${pc} replies).`;
     base.image = `${origin}/og/card${shardPrefix}/c/${cat}.png?v=${cardVer}`;
     base.imageAlt = bName;
     const cardOpts = buildCardOpts('c', cat, active, null, cfg, host);
@@ -626,18 +641,18 @@ async function resolveRouteMeta(context, url, cfg, ver) {
     const u = data;
     if (!u || !u.exists) {
       base.title = `${shortAddr(addr)} | ${forumName}`;
-      base.description = `Member profile on ${forumName}.`;
+      base.description = `member profile on ${forumName}.`;
       return { meta: base, cacheable: Boolean(u) };
     }
     const uname = u.name ? `@${cleanText(u.name, 32)}` : shortAddr(addr);
-    const role = ROLE[Math.max(0, Math.min(2, Number(u.role) || 0))] || 'Member';
+    const role = ROLE[Math.max(0, Math.min(2, Number(u.role) || 0))] || 'member';
     const posts = Math.max(0, Number(u.posts) || 0);
     const rep = Number(u.rep) || 0;
-    const bio = cleanText(u.bio, 160);
-    const cardVer = fnv8(`u|${addr}|${uname}|${role}|${posts}|${rep}|${bio}|c3`);
+    const bio = lowerText(cleanText(u.bio, 160));
+    const cardVer = fnv8(`u|${addr}|${uname}|${role}|${posts}|${rep}|${bio}|c4`);
     base.type = 'profile';
     base.title = `${uname} | ${forumName}`;
-    base.description = bio ? cleanText(`${role} on ${forumName} - ${bio}`, 220) : `${role} on ${forumName} | ${posts} posts | Reputation ${rep}`;
+    base.description = bio ? cleanText(`${role} on ${forumName} - ${bio}`, 220) : `${role} on ${forumName} | ${posts} posts | reputation ${rep}`;
     base.image = `${origin}/og/card/u/${addr}.png?v=${cardVer}`;
     base.imageAlt = uname;
     const cardOpts = buildCardOpts('u', addr, active, u, cfg, host);
@@ -680,7 +695,7 @@ export async function onRequest(context) {
 
   const cache = typeof caches !== 'undefined' ? caches.default : null;
   const bypassCache = url.searchParams.has('og');
-  const cacheVer = `${ver?.assets?.og_card || '0'}_c3`;
+  const cacheVer = `${ver?.assets?.og_card || '0'}_c4`;
   const cacheKey = new Request(`${url.origin}/__og_${cacheVer}${url.pathname}`, { method: 'GET' });
   if (cache && !bypassCache) {
     const cached = await cache.match(cacheKey);
