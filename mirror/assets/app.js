@@ -1726,10 +1726,12 @@
     if (el) {
       const p = fmtUnitPrice();
       if (p && o) {
-        el.textContent = ` | ${unitLabel()} ${p}`;
+        el.innerHTML = `<span class="stats-sep">|</span><span>${esc(unitLabel())} ${esc(p)}</span>`;
+        el.classList.remove('hidden');
         el.title = `live onchain ${o.pair} oracle (${shortAddr(o.program)})`;
       } else {
         el.textContent = '';
+        el.classList.add('hidden');
         el.removeAttribute('title');
       }
     }
@@ -3206,9 +3208,9 @@
 
     const totalThreads = st.shards.reduce((a, s) => a + s.meta.thread_count, 0);
     const totalPosts = st.shards.reduce((a, s) => a + s.meta.post_count, 0);
-    const modeBadge = m.privacy_mode === 1 ? ' | Private E2E' : (m.privacy_mode === 2 ? ' | Sealed' : '');
+    const modeBadge = m.privacy_mode === 1 ? '<span class="stats-sep">|</span><span class="nowrap">Private E2E</span>' : (m.privacy_mode === 2 ? '<span class="stats-sep">|</span><span class="nowrap">Sealed</span>' : '');
     $('stats-strip').innerHTML =
-      `<span>Circle #${route.active.index}/${st.shards.length} | ${totalThreads} topics | ${totalPosts} replies | ${m.user_count} users | <span class="nowrap">epoch ${m.epoch}</span><span id="oracle-price" class="nowrap"></span>${modeBadge}</span>` +
+      `<span class="stats-left"><span class="nowrap">Circle #${route.active.index}/${st.shards.length}</span><span class="stats-sep">|</span><span class="nowrap">${totalThreads} topics</span><span class="stats-sep">|</span><span class="nowrap">${totalPosts} replies</span><span class="stats-sep">|</span><span class="nowrap">${m.user_count} users</span><span class="stats-sep">|</span><span class="nowrap">epoch ${m.epoch}</span><span id="oracle-price" class="stats-left hidden"></span>${modeBadge}</span>` +
       `<span class="mono nowrap">${esc(st.cfg.network || 'network')} | ${esc(shortAddr(route.active.circle))}</span>`;
 
     updateOracleDom();
@@ -4186,11 +4188,17 @@
       postMap.set(pKey, opts);
       const unenc = m.privacy_mode === 1 && !opts.hidden && opts.plaintext ? ' <span class="badge err">UNENCRYPTED</span>' : '';
       const postAnchor = opts.tt === 0 ? `op-${opts.tid}` : `r-${opts.seq}`;
-      const permLabel = opts.tt === 0 ? '#op' : `#${opts.seq}`;
+      const modBtnsHtml = [
+        canEdit ? `<button type="button" class="btn btn-sm" data-act="edit-toggle" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}">edit</button>` : '',
+        writable ? `<button type="button" class="btn btn-sm" data-act="flag" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}">flag</button>` : '',
+        writable && isMod && opts.tt === 0 ? `<button type="button" class="btn btn-sm" data-act="mod" data-mact="${th.pinned ? 'unpin' : 'pin'}" data-a1="${th.tid}" data-a2="0">${th.pinned ? 'unpin' : 'pin'}</button>` : '',
+        writable && isMod && opts.tt === 0 ? `<button type="button" class="btn btn-sm" data-act="mod" data-mact="${th.locked ? 'unlock' : 'lock'}" data-a1="${th.tid}" data-a2="0">${th.locked ? 'unlock' : 'lock'}</button>` : '',
+        canHide ? `<button type="button" class="btn btn-sm btn-danger" data-act="mod" data-mact="${opts.hidden ? 'unhide' : 'hide'}" data-a1="${opts.tid}" data-a2="${opts.seq}">${opts.hidden ? 'unhide' : 'hide'}</button>` : ''
+      ].filter(Boolean).join('');
       return `
       <table id="${postAnchor}" class="post-table${opts.nested ? ' nested-reply' : ''}" data-post-key="${pKey}">
         <colgroup><col class="col-author"><col></colgroup>
-        <tr class="post-head"><td colspan="2"><div class="post-head-flex"><span>${esc(opts.headLeft)}${unenc}</span><span class="post-head-right">${opts.headRight ? `<span>${esc(opts.headRight)}</span>` : ''}<a class="post-num" href="#${postAnchor}">${permLabel}</a></span></div></td></tr>
+        <tr class="post-head"><td colspan="2"><div class="post-head-flex"><span><a class="post-num" href="#${postAnchor}">${esc(opts.headLabel)}</a> | ${esc(opts.headMeta)}${unenc}</span>${opts.headRight ? `<span class="post-head-right">${esc(opts.headRight)}</span>` : ''}</div></td></tr>
         <tr>
           <td class="post-author">
             <div class="post-author-wrap">
@@ -4212,17 +4220,15 @@
             <div class="post-text">${opts.hidden ? esc(opts.body) : renderPostBody(opts.body)}</div>
             ${!opts.hidden && opts.media ? `<div data-media="${esc(opts.media)}" class="muted">loading onchain media...</div>` : ''}
             <div class="post-actions">
-              <span class="vote-pill${opts.score > 0 ? ' pos' : opts.score < 0 ? ' neg' : ''}" title="net upvotes">${opts.score >= 0 ? '▲' : '▼'} ${opts.score}</span>
-              ${writable && !isOwn ? `<button type="button" class="btn btn-sm" data-act="vote" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}" data-delta="1">upvote</button>` : ''}
-              ${writable && !isOwn ? `<button type="button" class="btn btn-sm" data-act="vote" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}" data-delta="-1">downvote</button>` : ''}
-              ${BigInt(opts.tips) > 0n ? `<span class="tip-pill" data-usd-raw="${esc(opts.tips)}" data-usd-mode="title" data-title-base="total tips received" title="total tips received">tips: ${esc(fmtUnit(opts.tips, true))}</span>` : ''}
-              ${writable && !isOwn ? `<button type="button" class="btn btn-sm" data-act="tip-toggle" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}">tip ${esc(unit)}</button>` : ''}
-              ${writable && opts.tt === 1 && !th.locked ? `<button type="button" class="btn btn-sm" data-act="reply-to" data-seq="${opts.seq}">reply</button>` : ''}
-              ${canEdit ? `<button type="button" class="btn btn-sm" data-act="edit-toggle" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}">edit</button>` : ''}
-              ${writable ? `<button type="button" class="btn btn-sm" data-act="flag" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}">flag</button>` : ''}
-              ${writable && isMod && opts.tt === 0 ? `<button type="button" class="btn btn-sm" data-act="mod" data-mact="${th.pinned ? 'unpin' : 'pin'}" data-a1="${th.tid}" data-a2="0">${th.pinned ? 'unpin' : 'pin'}</button>` : ''}
-              ${writable && isMod && opts.tt === 0 ? `<button type="button" class="btn btn-sm" data-act="mod" data-mact="${th.locked ? 'unlock' : 'lock'}" data-a1="${th.tid}" data-a2="0">${th.locked ? 'unlock' : 'lock'}</button>` : ''}
-              ${canHide ? `<button type="button" class="btn btn-sm btn-danger" data-act="mod" data-mact="${opts.hidden ? 'unhide' : 'hide'}" data-a1="${opts.tid}" data-a2="${opts.seq}">${opts.hidden ? 'unhide' : 'hide'}</button>` : ''}
+              <div class="post-actions-main">
+                <span class="vote-pill${opts.score > 0 ? ' pos' : opts.score < 0 ? ' neg' : ''}" title="net upvotes">${opts.score >= 0 ? '▲' : '▼'} ${opts.score}</span>
+                ${writable && !isOwn ? `<button type="button" class="btn btn-sm" data-act="vote" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}" data-delta="1">upvote</button>` : ''}
+                ${writable && !isOwn ? `<button type="button" class="btn btn-sm" data-act="vote" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}" data-delta="-1">downvote</button>` : ''}
+                ${BigInt(opts.tips) > 0n ? `<span class="tip-pill" data-usd-raw="${esc(opts.tips)}" data-usd-mode="title" data-title-base="total tips received" title="total tips received">tips: ${esc(fmtUnit(opts.tips, true))}</span>` : ''}
+                ${writable && !isOwn ? `<button type="button" class="btn btn-sm" data-act="tip-toggle" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}">tip ${esc(unit)}</button>` : ''}
+                ${writable && opts.tt === 1 && !th.locked ? `<button type="button" class="btn btn-sm" data-act="reply-to" data-seq="${opts.seq}">reply</button>` : ''}
+              </div>
+              ${modBtnsHtml ? `<div class="post-actions-mod">${modBtnsHtml}</div>` : ''}
             </div>
             ${writable && !isOwn ? `
             <div class="inline-edit" data-tip-box="${pKey}" hidden>
@@ -4255,8 +4261,9 @@
     html += `<div class="cat-bar"><span>#${th.tid} ${esc(decThTitle.text)}</span><span>${esc(catLabel)}</span></div>`;
     html += buildPost({
       tt: 0, tid: th.tid, seq: 0, nested: false,
-      headLeft: `OP #${th.tid} | epoch ${th.created}${th.edited ? ` (edited ${th.edited})` : ''}`,
-      headRight: `${th.pinned ? '[pinned] ' : ''}${th.locked ? '[LOCKED]' : ''}`,
+      headLabel: `OP #${th.tid}`,
+      headMeta: `epoch ${th.created}${th.edited ? ` (edited ${th.edited})` : ''}`,
+      headRight: `${th.pinned ? '[pinned] ' : ''}${th.locked ? '[LOCKED]' : ''}`.trim(),
       author: th.author, name: th.author_name, role: th.author_role,
       score: th.score, tips: th.tips, body: decThBody.text, rawTitle: decThTitle.text, rawBody: decThBody.text,
       decryptOk: decThTitle.ok && decThBody.ok, plaintext: decThTitle.plaintext || decThBody.plaintext,
@@ -4273,7 +4280,8 @@
       const decBody = await e2eDecrypt(r.body, route.active.circle, r.author, 'body');
       html += buildPost({
         tt: 1, tid: th.tid, seq: r.seq, nested: r.parent > 0,
-        headLeft: `Reply #${r.seq}${r.parent ? ` -> #${r.parent}` : ''} | epoch ${r.created}${r.edited ? ` (edited ${r.edited})` : ''}`,
+        headLabel: `Reply #${r.seq}${r.parent ? ` -> #${r.parent}` : ''}`,
+        headMeta: `epoch ${r.created}${r.edited ? ` (edited ${r.edited})` : ''}`,
         headRight: '',
         author: r.author, name: r.author_name, role: r.author_role,
         score: r.score, tips: r.tips, body: decBody.text, rawBody: decBody.text,
@@ -5308,7 +5316,7 @@
             <label class="field-label" for="ln-pass">Shared Passphrase (stays strictly on your device)</label>
             <input id="ln-pass" class="input" type="password" placeholder="enter strong passphrase" autocomplete="off">
           </div>
-          <label id="ln-gate-wrap"><input id="ln-gated" type="checkbox" checked> Require member allowlist for posting</label>
+          <label class="check-row" id="ln-gate-wrap"><input id="ln-gated" type="checkbox" checked> Require member allowlist for posting</label>
           <div id="ln-seal-opts" class="form-row" hidden>
             <label for="ln-keyid">Key ID:</label>
             <input id="ln-keyid" class="input input-inline" type="text" value="k1">
@@ -5825,7 +5833,7 @@
               <label class="field-label" for="si-pass">passphrase</label>
               <input id="si-pass" class="input" type="password" placeholder="your forum passphrase" autocomplete="current-password">
             </div>
-            <label><input type="checkbox" id="si-persist"> stay signed in on this browser</label>
+            <label class="check-row"><input type="checkbox" id="si-persist"> stay signed in on this browser</label>
             <div class="form-row">
               <button type="button" id="si-go" class="btn btn-primary">Sign In</button>
             </div>
@@ -5900,11 +5908,11 @@
           pane.innerHTML = `
             <div class="form-grid">
               <div class="muted"><strong>how registration works:</strong></div>
-              <ul class="help-list">
-                <li><strong>1.</strong> pick a username and strong passphrase to create an encrypted forum wallet.</li>
-                <li><strong>2.</strong> send <strong>1 ${esc(unit)}</strong> from your own wallet (never an exchange) to activate your account and link your forum weight.</li>
-                <li><strong>3.</strong> your 1 ${esc(unit)} stays yours for fees and tips and can be withdrawn anytime.</li>
-              </ul>
+              <ol class="help-list">
+                <li>pick a username and strong passphrase to create an encrypted forum wallet.</li>
+                <li>send <strong>1 ${esc(unit)}</strong> from your own wallet (never an exchange) to activate your account and link your forum weight.</li>
+                <li>your 1 ${esc(unit)} stays yours for fees and tips and can be withdrawn anytime.</li>
+              </ol>
               <div>
                 <label class="field-label" for="rg-handle">username (3-32 chars: letters, numbers, _ or -)</label>
                 <input id="rg-handle" class="input" type="text" maxlength="32" placeholder="choose a username" autocomplete="username">
@@ -5922,7 +5930,7 @@
                 <input id="rg-p2" class="input" type="password" placeholder="repeat passphrase" autocomplete="new-password">
               </div>
               <div id="rg-gen-show" class="code-box" hidden></div>
-              <label><input type="checkbox" id="rg-persist"> stay signed in on this browser</label>
+              <label class="check-row"><input type="checkbox" id="rg-persist"> stay signed in on this browser</label>
               <div class="form-row">
                 <button type="button" id="rg-next" class="btn btn-primary">continue</button>
               </div>
