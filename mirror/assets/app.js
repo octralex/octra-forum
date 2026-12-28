@@ -3004,7 +3004,7 @@
       ? logs.map((l) => {
         const tgt = str(l.target);
         const note = str(l.note);
-        const isAddr = ADDR_RE.test(tgt);
+        const isAddr = CIRCLE_RE.test(tgt);
         const tgtMob = isAddr ? shortAddr(tgt) : tgt;
         return `<tr>
           <td class="col-hide-sm">#${num(l.mid)}</td>
