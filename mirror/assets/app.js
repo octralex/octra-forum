@@ -27,7 +27,7 @@
   const LOWER_TOKEN_RE = /((?:https?:\/\/|oct:\/\/)[^\s<>"')]+|\boct[1-9A-HJ-NP-Za-km-z]{30,52}\b|\boct[1-9A-HJ-NP-Za-km-z]{5,12}\.\.\.[1-9A-HJ-NP-Za-km-z]{4,8}\b|@[A-Za-z0-9_-]{3,32}\b|\b(?:0x)?[0-9a-fA-F]{16,}\b|[A-Za-z\u0400-\u04FF0-9]+)/g;
   const ACRONYM_RE = /^(?:[A-Z\u0410-\u042F\u0401]{2,}|(?=[A-Z\u0410-\u042F\u04010-9]*[A-Z\u0410-\u042F\u0401])(?=[A-Z\u0410-\u042F\u04010-9]*[0-9])[A-Z\u0410-\u042F\u04010-9]{2,})$/;
   const FORCE_LOWER = new Set(['OCTRA', 'PIN', 'PINNED', 'LOCKED', 'HIDDEN', 'BANNED', 'UNENCRYPTED', 'ACTIVE', 'ARCHIVED', 'IMG', 'OP']);
-  const SKIP_CASE_SEL = 'code, pre, textarea, script, style, svg, .code-box, .mono, .addr, .copy-val, .funder-list, .uname, .author-link';
+  const SKIP_CASE_SEL = 'code, pre, textarea, script, style, svg, .code-box, .mono, .addr, .copy-val, .funder-list, .uname, .author-link, .mention, .mention-menu';
   const SKIP_CASE_ATTR_SEL = 'code, pre, script, style, svg, .code-box, .mono, .addr, .copy-val, .funder-list';
 
   function lowerText(s) {
@@ -96,6 +96,8 @@
     txProofCache: new Map(),
     txDetailCache: new Map(),
     lastReplyCache: new Map(),
+    userDir: null,
+    feedCache: null,
     usingSnapshot: false,
     e2eKey: null,
     e2eCircle: '',
@@ -912,6 +914,15 @@
     });
     s = s.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
     s = s.replace(/(^|[^*])\*([^*\s\n](?:[^*\n]*[^*\s\n])?)\*(?!\*)/g, '$1<em>$2</em>');
+    const myLow = (st.account.signedIn && st.account.handle) ? st.account.handle.toLowerCase() : '';
+    const byHandle = st.userDir?.byHandle || null;
+    s = s.replace(/(^|[\s(])@([A-Za-z0-9_-]{3,32})(?=$|[^A-Za-z0-9_-])/g, (_, pre, h) => {
+      const low = h.toLowerCase();
+      const cls = myLow && low === myLow ? 'mention mention-me' : 'mention';
+      const addr = byHandle ? byHandle.get(low) : '';
+      if (addr) return `${pre}<a class="${cls}" href="${esc(routeHref(`/u/${addr}`))}">@${esc(h)}</a>`;
+      return `${pre}<span class="${cls}">@${esc(h)}</span>`;
+    });
     return s.replace(/\u0000CODE(\d+)\u0000/g, (_, i) => codes[Number(i)] || '');
   }
 
@@ -2928,9 +2939,15 @@
     $('site-subtitle').textContent = lowerText(m.description || st.cfg.subtitle || '');
 
     const nav = $('forum-nav');
-    const isAdmin = st.userRole >= 2 || (effectiveAddr() && effectiveAddr() === m.owner);
+    const effNav = effectiveAddr();
+    const isAdmin = st.userRole >= 2 || (effNav && effNav === m.owner);
+    const navUnread = st.account.signedIn && st.feedCache && st.feedCache.circle === route.active.circle && st.feedCache.addr === st.account.address
+      ? st.feedCache.unreadCount : 0;
     let navHtml = '<div class="nav-links">';
     navHtml += `<a href="${esc(routeHref(`${route.prefix}/`))}" class="${route.p === '/' || route.p.startsWith('/c/') ? 'active' : ''}">Board Index</a>`;
+    if (st.account.signedIn || route.p === '/feed') {
+      navHtml += `<a href="${esc(routeHref(`${route.prefix}/feed`))}" class="${route.p === '/feed' ? 'active' : ''}">my feed<span id="nav-feed-badge" class="nav-badge${navUnread > 0 ? '' : ' hidden'}">${navUnread > 0 ? navUnread : ''}</span></a>`;
+    }
     navHtml += `<a href="${esc(routeHref(`${route.prefix}/users`))}" class="${route.p === '/users' ? 'active' : ''}">Users</a>`;
     navHtml += `<a href="${esc(routeHref(`${route.prefix}/mod`))}" class="${route.p === '/mod' ? 'active' : ''}">Moderation</a>`;
     navHtml += `<a href="${esc(routeHref('/circles'))}" class="${route.p === '/circles' || route.p === '/shards' ? 'active' : ''}">Circles</a>`;
@@ -3164,6 +3181,468 @@
     }
   }
 
+  async function ensureUserDir(circle, force = false) {
+    if (!CIRCLE_RE.test(circle || '')) return { circle: '', ts: 0, list: [], byHandle: new Map() };
+    const now = Date.now();
+    if (!force && st.userDir && st.userDir.circle === circle && now - st.userDir.ts < 60000) {
+      return st.userDir;
+    }
+    const list = [];
+    const byHandle = new Map();
+    const seen = new Set();
+    try {
+      for (let pg = 1; pg <= 4; pg++) {
+        const res = await view(circle, 'get_users', [pg, 50]);
+        const batch = Array.isArray(res?.users) ? res.users.map(normUser).filter(Boolean) : [];
+        if (!batch.length) break;
+        for (const u of batch) {
+          if (!u.addr || seen.has(u.addr)) continue;
+          seen.add(u.addr);
+          list.push({ addr: u.addr, handle: u.handle, name: u.name });
+          if (u.handle) byHandle.set(u.handle.toLowerCase(), u.addr);
+        }
+        if (batch.length < 50 || list.length >= num(res?.total)) break;
+      }
+    } catch (_) {}
+    st.userDir = { circle, ts: now, list, byHandle };
+    return st.userDir;
+  }
+
+  function stripCodeForMentions(text) {
+    return String(text || '')
+      .replace(/```[\s\S]*?```/g, ' ')
+      .replace(/`[^`\n]+`/g, ' ');
+  }
+
+  function hasMention(text, handle) {
+    if (!handle || !text) return false;
+    const escH = handle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re = new RegExp(`(^|[^A-Za-z0-9_-])@${escH}(?=$|[^A-Za-z0-9_-])`, 'i');
+    return re.test(stripCodeForMentions(text));
+  }
+
+  function feedSeenKey(circle, addr) {
+    return `octra_forum_seen_v1:${circle}:${addr}`;
+  }
+
+  function loadFeedSeen(circle, addr) {
+    try {
+      const o = JSON.parse(localStorage.getItem(feedSeenKey(circle, addr)) || 'null');
+      if (o && typeof o === 'object') {
+        return {
+          allEpoch: Math.max(0, num(o.allEpoch)),
+          topics: o.topics && typeof o.topics === 'object' ? o.topics : {}
+        };
+      }
+    } catch (_) {}
+    return { allEpoch: 0, topics: {} };
+  }
+
+  function saveFeedSeen(circle, addr, data) {
+    try {
+      const entries = Object.entries(data.topics || {}).slice(-300);
+      localStorage.setItem(feedSeenKey(circle, addr), JSON.stringify({
+        allEpoch: Math.max(0, num(data.allEpoch)),
+        topics: Object.fromEntries(entries)
+      }));
+    } catch (_) {}
+  }
+
+  function getTopicSeenEpoch(seen, tid) {
+    return Math.max(num(seen?.allEpoch), num(seen?.topics?.[String(tid)]));
+  }
+
+  function recomputeFeedUnread(cache) {
+    if (!cache || !cache.circle || !cache.addr) return cache;
+    const seen = loadFeedSeen(cache.circle, cache.addr);
+    const byTid = new Map();
+    let unreadCount = 0;
+    for (const it of cache.items) {
+      const seenEp = getTopicSeenEpoch(seen, it.tid);
+      it.unread = Boolean((it.isMention || it.isReply) && it.created > seenEp);
+      if (!it.isMention && !it.isReply) continue;
+      let rec = byTid.get(it.tid);
+      if (!rec) {
+        rec = { unreadMentions: 0, unreadReplies: 0, totalMentions: 0, totalReplies: 0, latestEpoch: 0 };
+        byTid.set(it.tid, rec);
+      }
+      if (it.isMention) rec.totalMentions++;
+      if (it.isReply) rec.totalReplies++;
+      if (it.created > rec.latestEpoch) rec.latestEpoch = it.created;
+      if (it.unread) {
+        unreadCount++;
+        if (it.isMention) rec.unreadMentions++;
+        if (it.isReply) rec.unreadReplies++;
+      }
+    }
+    cache.byTid = byTid;
+    cache.unreadCount = unreadCount;
+    return cache;
+  }
+
+  function markTopicSeen(circle, addr, tid, epoch) {
+    if (!CIRCLE_RE.test(circle || '') || !CIRCLE_RE.test(addr || '') || !tid) return;
+    const seen = loadFeedSeen(circle, addr);
+    const k = String(tid);
+    const nextEp = Math.max(num(seen.topics[k]), num(epoch));
+    if (nextEp > num(seen.topics[k])) {
+      seen.topics[k] = nextEp;
+      saveFeedSeen(circle, addr, seen);
+    }
+    if (st.feedCache && st.feedCache.circle === circle && st.feedCache.addr === addr) {
+      recomputeFeedUnread(st.feedCache);
+      applyFeedIndicators($('app'));
+    }
+  }
+
+  function markAllFeedSeen(circle, addr, maxEpoch) {
+    if (!CIRCLE_RE.test(circle || '') || !CIRCLE_RE.test(addr || '')) return;
+    const seen = loadFeedSeen(circle, addr);
+    seen.allEpoch = Math.max(num(seen.allEpoch), num(maxEpoch));
+    saveFeedSeen(circle, addr, seen);
+    if (st.feedCache && st.feedCache.circle === circle && st.feedCache.addr === addr) {
+      recomputeFeedUnread(st.feedCache);
+      applyFeedIndicators($('app'));
+    }
+  }
+
+  function renderTopicNotifHtml(circle, tid) {
+    if (!st.account.signedIn || !st.feedCache || st.feedCache.circle !== circle || st.feedCache.addr !== st.account.address) {
+      return '';
+    }
+    const rec = st.feedCache.byTid?.get(tid);
+    if (!rec) return '';
+    const parts = [];
+    if (rec.unreadMentions > 0) {
+      const lbl = rec.unreadMentions === 1 ? '@mentioned' : `${rec.unreadMentions} mentions`;
+      parts.push(`<span class="badge notif-mention" title="you were tagged in this topic">${lbl}</span>`);
+    }
+    if (rec.unreadReplies > 0) {
+      const lbl = rec.unreadReplies === 1 ? 'replied' : `${rec.unreadReplies} replies`;
+      parts.push(`<span class="badge notif-reply" title="new reply to your topic or post">${lbl}</span>`);
+    }
+    return parts.join('');
+  }
+
+  function applyFeedIndicators(rootEl = $('app')) {
+    const badge = $('nav-feed-badge');
+    const active = st.active?.circle || '';
+    const okCache = Boolean(st.account.signedIn && st.feedCache && st.feedCache.circle === active && st.feedCache.addr === st.account.address);
+    const cnt = okCache ? st.feedCache.unreadCount : 0;
+    if (badge) {
+      if (cnt > 0) {
+        badge.textContent = cnt > 99 ? '99+' : String(cnt);
+        badge.classList.remove('hidden');
+      } else {
+        badge.textContent = '';
+        badge.classList.add('hidden');
+      }
+    }
+    if (!rootEl) return;
+    const slots = rootEl.querySelectorAll('[data-topic-notif]');
+    for (const slot of slots) {
+      const tid = num(slot.getAttribute('data-topic-notif'));
+      const html = renderTopicNotifHtml(active, tid);
+      if (slot.innerHTML !== html) slot.innerHTML = html;
+    }
+  }
+
+  let feedScanInflight = null;
+  async function scanPersonalFeed(circle, m, force = false) {
+    if (!st.account.signedIn || !CIRCLE_RE.test(circle || '') || !m) return null;
+    if (m.privacy_mode === 1 && !st.e2eKey) return null;
+    const myAddr = st.account.address;
+    const myHandle = str(st.account.handle);
+    const key = `${circle}:${myAddr}:${myHandle.toLowerCase()}:${metaFingerprint(m)}`;
+    if (!force && st.feedCache && st.feedCache.key === key) {
+      return recomputeFeedUnread(st.feedCache);
+    }
+    if (feedScanInflight && feedScanInflight.key === key) return feedScanInflight.promise;
+    const promise = (async () => {
+      const data = await view(circle, 'get_threads', [-1, 1, 25]).catch(() => null);
+      const threads = Array.isArray(data?.threads) ? data.threads.map(normThread).filter(Boolean) : [];
+      const items = [];
+      let maxEpoch = num(m.epoch);
+      await Promise.all(threads.map(async (t) => {
+        if (t.hidden) return;
+        if (t.created > maxEpoch) maxEpoch = t.created;
+        const decTitle = (await e2eDecrypt(t.title, circle, t.author, 'title')).text;
+        const decBody = (await e2eDecrypt(t.body, circle, t.author, 'body')).text;
+        const isMyTopic = t.author === myAddr;
+        const opMention = !isMyTopic && myHandle && (hasMention(decTitle, myHandle) || hasMention(decBody, myHandle));
+        if (isMyTopic || opMention) {
+          items.push({
+            tid: t.tid,
+            seq: 0,
+            cat: t.cat,
+            title: decTitle,
+            author: t.author,
+            author_name: t.author_name,
+            created: t.created,
+            body: decBody,
+            replies: t.replies,
+            score: t.score,
+            isMention: Boolean(opMention),
+            isReply: false,
+            isMyTopic: Boolean(isMyTopic)
+          });
+        }
+        if (t.replies <= 0) return;
+        const off = Math.max(0, t.replies - 50);
+        const rpRaw = await view(circle, 'get_replies', [t.tid, off, 50]).catch(() => null);
+        const replies = Array.isArray(rpRaw?.replies) ? rpRaw.replies.map(normReply).filter(Boolean) : [];
+        const mySeqs = new Set();
+        for (const r of replies) {
+          if (!r.hidden && r.author === myAddr) mySeqs.add(r.seq);
+        }
+        for (const r of replies) {
+          if (r.hidden) continue;
+          if (r.created > maxEpoch) maxEpoch = r.created;
+          if (r.author === myAddr) continue;
+          const rBody = (await e2eDecrypt(r.body, circle, r.author, 'body')).text;
+          const isMention = Boolean(myHandle && hasMention(rBody, myHandle));
+          const isDirectReply = r.parent > 0 && mySeqs.has(r.parent);
+          const isTopicReply = isMyTopic;
+          if (isMention || isDirectReply || isTopicReply) {
+            items.push({
+              tid: t.tid,
+              seq: r.seq,
+              cat: t.cat,
+              title: decTitle,
+              author: r.author,
+              author_name: r.author_name,
+              created: r.created,
+              body: rBody,
+              replies: t.replies,
+              score: r.score,
+              isMention,
+              isReply: Boolean(isDirectReply || isTopicReply),
+              isMyTopic: false
+            });
+          }
+        }
+      }));
+      items.sort((a, b) => (b.created - a.created) || (b.tid - a.tid) || (b.seq - a.seq));
+      const cache = recomputeFeedUnread({ key, circle, addr: myAddr, items, byTid: new Map(), unreadCount: 0, maxEpoch });
+      st.feedCache = cache;
+      return cache;
+    })().finally(() => {
+      if (feedScanInflight && feedScanInflight.key === key) feedScanInflight = null;
+    });
+    feedScanInflight = { key, promise };
+    return promise;
+  }
+
+  function attachMentionAutocomplete(ta, circle) {
+    if (!ta || ta.dataset.mentionBound === '1') return;
+    ta.dataset.mentionBound = '1';
+    const wrap = document.createElement('div');
+    wrap.className = 'mention-wrap';
+    ta.parentNode.insertBefore(wrap, ta);
+    wrap.appendChild(ta);
+    const menu = document.createElement('div');
+    menu.className = 'mention-menu hidden';
+    wrap.appendChild(menu);
+
+    let matches = [];
+    let activeIdx = 0;
+    let triggerStart = -1;
+
+    const closeMenu = () => {
+      matches = [];
+      activeIdx = 0;
+      triggerStart = -1;
+      menu.classList.add('hidden');
+      menu.replaceChildren();
+    };
+
+    const insertHandle = (handle) => {
+      if (triggerStart < 0) return;
+      const end = ta.selectionStart || 0;
+      const before = ta.value.slice(0, triggerStart);
+      const after = ta.value.slice(end);
+      const ins = `@${handle} `;
+      ta.value = `${before}${ins}${after}`;
+      const pos = before.length + ins.length;
+      ta.focus();
+      try { ta.setSelectionRange(pos, pos); } catch (_) {}
+      closeMenu();
+    };
+
+    const renderMenu = () => {
+      if (!matches.length) { closeMenu(); return; }
+      menu.innerHTML = matches.map((u, i) => `
+        <button type="button" class="mention-item${i === activeIdx ? ' active' : ''}" data-mi="${i}">
+          ${renderAvatarHtml(u.addr, 'xs')}
+          <strong>@${esc(u.handle)}</strong>
+          <span class="mono">${esc(shortAddr(u.addr))}</span>
+        </button>`).join('');
+      menu.classList.remove('hidden');
+    };
+
+    menu.addEventListener('mousedown', (e) => {
+      const btn = e.target.closest('[data-mi]');
+      if (!btn) return;
+      e.preventDefault();
+      const idx = num(btn.getAttribute('data-mi'), -1);
+      if (idx >= 0 && matches[idx]) insertHandle(matches[idx].handle);
+    });
+
+    const updateSuggestions = async () => {
+      const pos = ta.selectionStart || 0;
+      const prefix = ta.value.slice(0, pos);
+      const m = prefix.match(/(^|[\s(])@([A-Za-z0-9_-]{0,32})$/);
+      if (!m) { closeMenu(); return; }
+      triggerStart = pos - m[2].length - 1;
+      const q = m[2].toLowerCase();
+      const dir = await ensureUserDir(circle);
+      const curPos = ta.selectionStart || 0;
+      if (curPos !== pos) return;
+      const myLow = (st.account.signedIn && st.account.handle) ? st.account.handle.toLowerCase() : '';
+      const withHandles = dir.list.filter((u) => u.handle);
+      const scored = [];
+      for (const u of withHandles) {
+        const hl = u.handle.toLowerCase();
+        const nl = str(u.name).toLowerCase();
+        if (!q) {
+          if (myLow && hl === myLow) continue;
+          scored.push({ u, rank: 1 });
+        } else if (hl.startsWith(q)) {
+          scored.push({ u, rank: 0 });
+        } else if (hl.includes(q) || nl.includes(q)) {
+          scored.push({ u, rank: 1 });
+        }
+      }
+      scored.sort((a, b) => (a.rank - b.rank) || a.u.handle.localeCompare(b.u.handle));
+      matches = scored.slice(0, 8).map((x) => x.u);
+      activeIdx = 0;
+      renderMenu();
+    };
+
+    ta.addEventListener('input', () => { updateSuggestions().catch(() => {}); });
+    ta.addEventListener('click', () => { updateSuggestions().catch(() => {}); });
+    ta.addEventListener('blur', () => { setTimeout(closeMenu, 150); });
+    ta.addEventListener('keydown', (e) => {
+      if (menu.classList.contains('hidden') || !matches.length) return;
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        activeIdx = (activeIdx + 1) % matches.length;
+        renderMenu();
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        activeIdx = (activeIdx - 1 + matches.length) % matches.length;
+        renderMenu();
+      } else if (e.key === 'Enter' || e.key === 'Tab') {
+        e.preventDefault();
+        insertHandle(matches[activeIdx].handle);
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        closeMenu();
+      }
+    });
+  }
+
+  async function renderPersonalFeed(route) {
+    const app = $('app');
+    const m = route.active.meta;
+    const cats = m.categories || ['general'];
+    if (!st.account.signedIn) {
+      app.innerHTML = `
+        <div class="cat-bar"><span>my feed</span></div>
+        <div class="box form-grid">
+          <div class="muted">sign in to view topics you started, replies to your posts, and @mentions across this circle.</div>
+          <div class="form-row"><button type="button" id="feed-signin-btn" class="btn btn-primary">sign in / register</button></div>
+        </div>`;
+      const btn = $('feed-signin-btn');
+      if (btn) btn.onclick = () => openAccountModal('signin');
+      return;
+    }
+    if (m.privacy_mode === 1 && !st.e2eKey) {
+      app.innerHTML = `
+        <div class="cat-bar"><span>my feed</span></div>
+        <div class="box muted">unlock the forum passphrase above to scan encrypted mentions and replies.</div>`;
+      return;
+    }
+    app.innerHTML = '<div class="cat-bar"><span>my feed</span></div><div class="box muted">scanning recent topics for mentions and replies...</div>';
+    const feed = await scanPersonalFeed(route.active.circle, m, false);
+    const items = feed?.items || [];
+    applyFeedIndicators(app);
+    let tab = route.sp.get('tab') || 'all';
+    if (!['all', 'mentions', 'replies', 'mine'].includes(tab)) tab = 'all';
+
+    const drawFeed = () => {
+      const cntAll = items.length;
+      const cntMentions = items.filter((x) => x.isMention).length;
+      const cntReplies = items.filter((x) => x.isReply).length;
+      const cntMine = items.filter((x) => x.isMyTopic).length;
+      const unread = feed?.unreadCount || 0;
+      const filtered = items.filter((x) => {
+        if (tab === 'mentions') return x.isMention;
+        if (tab === 'replies') return x.isReply;
+        if (tab === 'mine') return x.isMyTopic;
+        return true;
+      });
+      const rows = filtered.length
+        ? filtered.map((it) => {
+          const href = `${routeHref(`${route.prefix}/t/${it.tid}`)}${it.seq > 0 ? `#r-${it.seq}` : ''}`;
+          const pills = [
+            it.isMention ? '<span class="badge notif-mention">@mentioned</span>' : '',
+            it.isReply ? '<span class="badge notif-reply">replied</span>' : '',
+            it.isMyTopic ? '<span class="badge">your topic</span>' : ''
+          ].join('');
+          const cleanExcerpt = stripCodeForMentions(it.body).replace(/\s+/g, ' ').trim();
+          const excerpt = cleanExcerpt.length > 180 ? `${cleanExcerpt.slice(0, 180)}...` : cleanExcerpt;
+          const byLabel = renderAuthorLabelSync(it.author, it.author_name, false);
+          return `<tr class="${it.unread ? 'feed-row-unread' : ''}">
+            <td class="num muted">#${it.tid}${it.seq > 0 ? `:${it.seq}` : ''}</td>
+            <td>
+              <div class="topic-title"><a href="${esc(href)}">${esc(it.title)}</a>${pills}</div>
+              <div class="topic-sub"><a href="${esc(routeHref(`${route.prefix}/c/${it.cat}`))}">${esc(cats[it.cat] || 'general')}</a> | by ${renderAvatarHtml(it.author, 'xs')}<a class="author-link" href="${esc(routeHref(`/u/${it.author}`))}" data-author-id="${esc(it.author)}" data-author-raw="${esc(it.author_name)}">${byLabel}</a></div>
+              ${excerpt ? `<div class="feed-excerpt">${esc(excerpt)}</div>` : ''}
+            </td>
+            <td class="num muted nowrap">epoch ${it.created}</td>
+          </tr>`;
+        }).join('')
+        : `<tr><td colspan="3" class="muted">no ${tab === 'all' ? 'activity' : tab} yet in the latest 25 topics.</td></tr>`;
+
+      app.innerHTML = `
+        <div class="cat-bar">
+          <span>my feed${st.account.handle ? ` (@${esc(st.account.handle)})` : ''}</span>
+          <div class="cat-bar-right">
+            ${unread > 0 ? '<button type="button" id="feed-mark-read" class="btn btn-sm">mark all read</button>' : ''}
+          </div>
+        </div>
+        <div class="filter-bar">
+          <button type="button" class="filter-pill${tab === 'all' ? ' active' : ''}" data-feed-tab="all">all (${cntAll})</button>
+          <button type="button" class="filter-pill${tab === 'mentions' ? ' active' : ''}" data-feed-tab="mentions">mentions (${cntMentions})</button>
+          <button type="button" class="filter-pill${tab === 'replies' ? ' active' : ''}" data-feed-tab="replies">replies (${cntReplies})</button>
+          <button type="button" class="filter-pill${tab === 'mine' ? ' active' : ''}" data-feed-tab="mine">my topics (${cntMine})</button>
+        </div>
+        <div class="table-wrap"><table class="board">
+          <thead><tr><th class="num">ID</th><th>Activity</th><th class="num">Epoch</th></tr></thead>
+          <tbody>${rows}</tbody>
+        </table></div>`;
+      normalizeCase(app);
+      hydrateAuthors(app).catch(() => {});
+
+      const markBtn = $('feed-mark-read');
+      if (markBtn) {
+        markBtn.onclick = () => {
+          markAllFeedSeen(route.active.circle, st.account.address, Math.max(num(feed?.maxEpoch), num(m.epoch)));
+          drawFeed();
+        };
+      }
+      app.onclick = (e) => {
+        const tb = e.target.closest('[data-feed-tab]');
+        if (!tb) return;
+        tab = tb.getAttribute('data-feed-tab') || 'all';
+        drawFeed();
+      };
+    };
+
+    drawFeed();
+  }
+
   async function renderThreadRows(threads, cats, prefix, circle, pmode, showModPin = false) {
     if (!threads.length) return '<tr><td colspan="5" class="muted">No topics found.</td></tr>';
     const items = [];
@@ -3191,7 +3670,7 @@
         html: `<tr data-topic-row="${t.tid}" data-pinned="${t.pinned ? '1' : '0'}" data-topic-epoch="${actEpoch}">
         <td class="num muted">#${t.tid}</td>
         <td>
-          <div class="topic-title"><a href="${esc(routeHref(`${prefix}/t/${t.tid}`))}">${esc(dec.text)}</a>${badges}${pinBtn}</div>
+          <div class="topic-title"><a href="${esc(routeHref(`${prefix}/t/${t.tid}`))}">${esc(dec.text)}</a><span data-topic-notif="${t.tid}">${renderTopicNotifHtml(circle, t.tid)}</span>${badges}${pinBtn}</div>
           <div class="topic-sub"><a href="${esc(routeHref(`${prefix}/c/${t.cat}`))}">${esc(cats[t.cat] || 'general')}</a> | by ${renderAvatarHtml(t.author, 'xs')}<a class="author-link" href="${esc(routeHref(`/u/${t.author}`))}" data-author-id="${esc(t.author)}" data-author-raw="${esc(t.author_name)}" data-author-short="1">${authorLabel}</a> ${renderWeightBadgeHtml(t.author, 'weight: ')}</div>
           <div class="topic-mobile-meta">#${t.tid} | ${t.replies} ${t.replies === 1 ? 'reply' : 'replies'} | score ${t.score}</div>
         </td>
@@ -3221,6 +3700,7 @@
       { file: 'nt-file', btn: 'nt-attach', clr: 'nt-attach-clr', info: 'nt-attach-info', img: 'nt-attach-img' },
       'nt-body', m.max_media_kb, m.privacy_mode === 1
     );
+    attachMentionAutocomplete($('nt-body'), route.active.circle);
     const tBtn = $('toggle-compose');
     if (tBtn) {
       tBtn.onclick = () => {
@@ -3443,6 +3923,7 @@
     if (!th) { app.innerHTML = '<div class="box">Topic not found in this circle.</div>'; return; }
     const offset = route.offset > 0 ? route.offset : (route.page - 1) * 50;
     const rpRaw = await view(route.active.circle, 'get_replies', [tid, offset, 50]);
+    await ensureUserDir(route.active.circle).catch(() => {});
     const rpTotal = Math.max(0, num(rpRaw?.total));
     const rpNext = Math.max(0, num(rpRaw?.next_offset));
     const replies = Array.isArray(rpRaw?.replies) ? rpRaw.replies.map(normReply).filter(Boolean) : [];
@@ -3463,7 +3944,7 @@
       postMap.set(pKey, opts);
       const unenc = m.privacy_mode === 1 && !opts.hidden && opts.plaintext ? ' <span class="badge err">UNENCRYPTED</span>' : '';
       return `
-      <table class="post-table${opts.nested ? ' nested-reply' : ''}" data-post-key="${pKey}">
+      <table id="${opts.tt === 0 ? `op-${opts.tid}` : `r-${opts.seq}`}" class="post-table${opts.nested ? ' nested-reply' : ''}" data-post-key="${pKey}">
         <colgroup><col class="col-author"><col></colgroup>
         <tr class="post-head"><td colspan="2"><div class="post-head-flex"><span>${esc(opts.headLeft)}${unenc}</span><span>${esc(opts.headRight)}</span></div></td></tr>
         <tr>
@@ -3751,6 +4232,22 @@
       { file: 'rp-file', btn: 'rp-attach', clr: 'rp-attach-clr', info: 'rp-attach-info', img: 'rp-attach-img' },
       'rp-body', m.max_media_kb, m.privacy_mode === 1
     );
+    attachMentionAutocomplete($('rp-body'), route.active.circle);
+    for (const eb of app.querySelectorAll('[data-edit-body]')) {
+      attachMentionAutocomplete(eb, route.active.circle);
+    }
+    if (st.account.signedIn) {
+      let maxEp = Math.max(th.created, th.edited);
+      for (const r of replies) maxEp = Math.max(maxEp, r.created, r.edited);
+      markTopicSeen(route.active.circle, st.account.address, th.tid, maxEp);
+    }
+    if (location.hash && /^#r-\d+$/.test(location.hash)) {
+      const targetEl = $(location.hash.slice(1));
+      if (targetEl) {
+        targetEl.classList.add('post-highlight');
+        setTimeout(() => targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' }), 60);
+      }
+    }
     const rpSubmit = $('rp-submit');
     if (rpSubmit) {
       rpSubmit.onclick = async () => {
@@ -4992,6 +5489,7 @@
         $('ac-logout').onclick = async () => {
           st.account = { signedIn: false, handle: '', address: '', mainAddr: '', proofTx: '', verifiedMain: false, privB64: '', pubB64: '', cryptoKey: null, persist: false };
           st.localNonce.clear();
+          st.feedCache = null;
           clearStageBar(false);
           saveSession();
           await refreshAccountContext();
@@ -5387,6 +5885,7 @@
       else if (route.p === '/faq') await renderFaq(route);
       else if (route.p === '/launch') renderLaunch();
       else if (route.p === '/users') await renderUsers(route);
+      else if (route.p === '/feed') await renderPersonalFeed(route);
       else if (route.p === '/admin') await renderAdmin(route);
       else if (route.p === '/recent') await renderFeed(route, -1);
       else if (route.p === '/mod') await renderMod(route);
@@ -5397,6 +5896,11 @@
       else await renderFeed(route, -1);
       normalizeCase($('app'));
       applyStagedMarkers($('app'));
+      if (st.account.signedIn && route.p !== '/feed') {
+        scanPersonalFeed(route.active.circle, route.active.meta, false)
+          .then(() => applyFeedIndicators($('app')))
+          .catch(() => {});
+      }
     } catch (err) {
       $('app').innerHTML = `<div class="box">${esc(lowerText(`error loading state: ${err.message || err}`))}</div>`;
     }

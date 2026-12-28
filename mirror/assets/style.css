@@ -162,8 +162,10 @@ a:hover { text-decoration: underline; }
 .search-form input { width: 200px; height: 32px; border: 1px solid var(--header-border); border-radius: 3px; padding: 0 9px; font-family: inherit; font-size: 12px; line-height: 1; background: var(--surface-subtle); color: var(--text); }
 .forum-nav { margin-top: 10px; padding-top: 8px; border-top: 1px solid rgba(255,255,255,0.2); font-size: 12px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; }
 .forum-nav .nav-links { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; }
-.forum-nav a { color: #e8f0fa; font-weight: 600; }
+.forum-nav a { color: #e8f0fa; font-weight: 600; display: inline-flex; align-items: center; gap: 5px; }
 .forum-nav a.active { text-decoration: underline; color: #ffe08a; }
+.nav-badge { display: inline-flex; align-items: center; justify-content: center; min-width: 16px; height: 16px; padding: 0 5px; border-radius: 9px; background: var(--accent); color: #fff; font-size: 10px; font-weight: 700; line-height: 1; text-decoration: none; }
+.nav-badge.hidden { display: none; }
 .shard-select { height: 26px; font-family: inherit; font-size: 12px; line-height: 1; padding: 0 8px; background: var(--surface-subtle); color: var(--text); border: 1px solid var(--header-border); border-radius: 3px; }
 .stats-strip { background: var(--bar-bg); border: 1px solid var(--border); border-radius: 3px; padding: 6px 12px; margin-bottom: 6px; font-size: 12px; color: var(--heading); display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
 .notice-bar { background: var(--panel-bg); border: 1px solid var(--border-soft); border-radius: 3px; color: var(--muted); padding: 6px 12px; margin-bottom: 10px; font-size: 11px; display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
@@ -190,6 +192,8 @@ table.kv-table td { overflow-wrap: anywhere; word-break: break-word; }
 .muted { color: var(--muted); font-size: 12px; }
 .topic-title { font-weight: 600; font-size: 13px; display: flex; align-items: center; flex-wrap: wrap; gap: 5px; }
 .topic-title .badge { margin-left: 0; }
+[data-topic-notif] { display: inline-flex; align-items: center; gap: 5px; }
+[data-topic-notif]:empty { display: none; }
 .topic-sub { color: var(--muted); font-size: 12px; margin-top: 3px; word-break: break-word; line-height: 1.6; }
 .topic-mobile-meta, .user-mobile-meta, .board-mobile-count, .circle-mobile-meta, .mod-mobile-meta, .short-only { display: none; }
 .badge { display: inline-block; background: var(--badge-bg); border: 1px solid var(--border); color: var(--badge-text); font-size: 10px; font-weight: 600; padding: 1px 5px; margin-left: 5px; border-radius: 3px; vertical-align: middle; white-space: nowrap; }
@@ -204,6 +208,19 @@ table.board td > .badge:first-child { margin-left: 0; }
 .badge.bal { background: var(--bal-bg); border-color: var(--bal-border); color: var(--bal-text); font-family: var(--font-mono); }
 .badge.verified { background: var(--verified-bg); border-color: var(--verified-border); color: var(--verified-text); font-family: var(--font-mono); }
 .badge.priv { background: var(--priv-bg); border-color: var(--priv-border); color: var(--priv-text); }
+.badge.notif-mention { background: var(--staged-bg); border-color: var(--staged-border); color: var(--staged-text); }
+.badge.notif-reply { background: var(--ok-bg); border-color: var(--ok-strong-border); color: var(--ok-strong-text); }
+.mention { color: var(--link); font-weight: 600; }
+.mention-me { background: var(--staged-bg); border: 1px solid var(--staged-border); color: var(--staged-text); border-radius: 3px; padding: 0 4px; font-weight: 700; }
+table.post-table.post-highlight { border-color: var(--accent); box-shadow: 0 0 0 2px var(--staged-border); }
+tr.feed-row-unread td:first-child { box-shadow: inset 3px 0 0 var(--accent); }
+.feed-excerpt { color: var(--muted); font-size: 12px; margin-top: 4px; line-height: 1.45; overflow-wrap: anywhere; }
+.mention-wrap { position: relative; }
+.mention-menu { position: absolute; left: 0; top: 100%; margin-top: 3px; z-index: 600; min-width: 240px; max-width: 100%; max-height: 220px; overflow-y: auto; background: var(--panel-bg); border: 1px solid var(--border); border-radius: 4px; box-shadow: 0 8px 22px rgba(0, 0, 0, 0.24); padding: 3px; display: grid; gap: 2px; }
+.mention-menu.hidden { display: none; }
+.mention-item { width: 100%; border: none; background: transparent; color: var(--text); font-family: inherit; font-size: 12px; padding: 5px 8px; border-radius: 3px; cursor: pointer; display: flex; align-items: center; gap: 7px; text-align: left; }
+.mention-item:hover, .mention-item.active { background: var(--bar-bg); color: var(--heading); }
+.mention-item .mono { margin-left: auto; color: var(--muted); font-size: 10px; }
 table.post-table { width: 100%; table-layout: fixed; border-collapse: collapse; background: var(--panel-bg); border: 1px solid var(--border); margin-bottom: 10px; }
 col.col-author { width: 215px; }
 table.post-table .post-head td { background: var(--bar-bg); color: var(--heading); font-size: 12px; padding: 6px 10px; border-bottom: 1px solid var(--border); }
@@ -312,7 +329,7 @@ textarea.input { height: auto; padding: 7px 9px; line-height: 1.5; }
 tr.active-board td { background: var(--active-board-bg) !important; }
 .color-in { width: 44px; height: 30px; padding: 2px; border: 1px solid var(--border); border-radius: 3px; background: var(--input-bg); cursor: pointer; }
 .filter-bar { background: var(--panel-bg); border: 1px solid var(--border); border-top: none; padding: 8px 10px; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
-.filter-pill { height: 26px; display: inline-flex; align-items: center; gap: 4px; padding: 0 10px; border-radius: 3px; border: 1px solid var(--border); background: var(--pill-bg); color: var(--heading); font-size: 12px; line-height: 1; font-weight: 600; }
+.filter-pill { height: 26px; display: inline-flex; align-items: center; gap: 4px; padding: 0 10px; border-radius: 3px; border: 1px solid var(--border); background: var(--pill-bg); color: var(--heading); font-family: inherit; font-size: 12px; line-height: 1; font-weight: 600; cursor: pointer; }
 .filter-pill:hover { background: var(--bar-bg); text-decoration: none; }
 .filter-pill.active { background: var(--accent); border-color: var(--header-border); color: #fff; }
 .admin-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; }
