@@ -1451,7 +1451,7 @@
         const safe = await resolveSafeAuthorLabel(addr, raw, handle);
         if (!el.isConnected) continue;
         if (el.getAttribute('data-author-short') === '1') {
-          el.innerHTML = `${esc(safe)} <span class="mono">(${esc(shortAddr(addr))})</span>`;
+          el.innerHTML = `${esc(safe)}<span class="addr-parens"> <span class="mono nowrap">(${esc(shortAddr(addr))})</span></span>`;
         } else {
           el.textContent = safe;
         }
@@ -2135,8 +2135,8 @@
     const totalPosts = st.shards.reduce((a, s) => a + s.meta.post_count, 0);
     const modeBadge = m.privacy_mode === 1 ? ' | Private E2E' : (m.privacy_mode === 2 ? ' | Sealed' : '');
     $('stats-strip').innerHTML =
-      `<span>Circle #${route.active.index}/${st.shards.length} | ${totalThreads} topics | ${totalPosts} replies | ${m.user_count} users | epoch ${m.epoch}${modeBadge}</span>` +
-      `<span class="mono">${esc(st.cfg.network || 'network')} | ${esc(shortAddr(route.active.circle))}</span>`;
+      `<span>Circle #${route.active.index}/${st.shards.length} | ${totalThreads} topics | ${totalPosts} replies | ${m.user_count} users | <span class="nowrap">epoch ${m.epoch}</span>${modeBadge}</span>` +
+      `<span class="mono nowrap">${esc(st.cfg.network || 'network')} | ${esc(shortAddr(route.active.circle))}</span>`;
 
     renderE2eBanner(route);
 
@@ -2201,24 +2201,53 @@
 
   function formatTopicLastCell(t, lastReply) {
     if (lastReply) {
-      const rName = lastReply.author_name ? esc(lastReply.author_name) : `<span class="mono">${esc(shortAddr(lastReply.author))}</span>`;
-      return `<div class="last-act"><a class="author-link" href="${esc(routeHref(`/u/${lastReply.author}`))}" data-author-id="${esc(lastReply.author)}" data-author-raw="${esc(lastReply.author_name)}">${rName}</a><div class="muted">epoch ${lastReply.created}</div></div>`;
+      const rName = lastReply.author_name ? esc(lastReply.author_name) : `<span class="mono nowrap">${esc(shortAddr(lastReply.author))}</span>`;
+      return `<div class="last-act"><a class="author-link" href="${esc(routeHref(`/u/${lastReply.author}`))}" data-author-id="${esc(lastReply.author)}" data-author-raw="${esc(lastReply.author_name)}">${rName}</a><div class="muted nowrap">epoch ${lastReply.created}</div></div>`;
     }
-    return `<div class="last-act muted">epoch ${t.created}</div>`;
+    return `<div class="last-act muted nowrap">epoch ${t.created}</div>`;
   }
 
   function formatBoardLatestHtml(prefix, topic, titleText, lastReply) {
     const tLink = `<a href="${esc(routeHref(`${prefix}/t/${topic.tid}`))}">${esc(lowerText(titleText))}</a>`;
     if (lastReply) {
       const rAuthor = lastReply.author_name
-        ? `<a class="author-link" href="${esc(routeHref(`/u/${lastReply.author}`))}" data-author-id="${esc(lastReply.author)}" data-author-raw="${esc(lastReply.author_name)}" data-author-short="1">${esc(lastReply.author_name)} <span class="mono">(${esc(shortAddr(lastReply.author))})</span></a>`
-        : `<a class="mono" href="${esc(routeHref(`/u/${lastReply.author}`))}" data-author-id="${esc(lastReply.author)}" data-author-raw="">${esc(shortAddr(lastReply.author))}</a>`;
-      return `${tLink} <span class="muted">last reply by ${rAuthor} | epoch ${lastReply.created}</span>`;
+        ? `<a class="author-link" href="${esc(routeHref(`/u/${lastReply.author}`))}" data-author-id="${esc(lastReply.author)}" data-author-raw="${esc(lastReply.author_name)}" data-author-short="1">${esc(lastReply.author_name)}<span class="addr-parens"> <span class="mono nowrap">(${esc(shortAddr(lastReply.author))})</span></span></a>`
+        : `<a class="mono nowrap" href="${esc(routeHref(`/u/${lastReply.author}`))}" data-author-id="${esc(lastReply.author)}" data-author-raw="">${esc(shortAddr(lastReply.author))}</a>`;
+      return `${tLink} <span class="muted">last reply by ${rAuthor} | <span class="nowrap">epoch ${lastReply.created}</span></span>`;
     }
     const oAuthor = topic.author_name
-      ? `<a class="author-link" href="${esc(routeHref(`/u/${topic.author}`))}" data-author-id="${esc(topic.author)}" data-author-raw="${esc(topic.author_name)}" data-author-short="1">${esc(topic.author_name)} <span class="mono">(${esc(shortAddr(topic.author))})</span></a>`
-      : `<a class="mono" href="${esc(routeHref(`/u/${topic.author}`))}" data-author-id="${esc(topic.author)}" data-author-raw="">${esc(shortAddr(topic.author))}</a>`;
-    return `${tLink} <span class="muted">by ${oAuthor} | epoch ${topic.created}</span>`;
+      ? `<a class="author-link" href="${esc(routeHref(`/u/${topic.author}`))}" data-author-id="${esc(topic.author)}" data-author-raw="${esc(topic.author_name)}" data-author-short="1">${esc(topic.author_name)}<span class="addr-parens"> <span class="mono nowrap">(${esc(shortAddr(topic.author))})</span></span></a>`
+      : `<a class="mono nowrap" href="${esc(routeHref(`/u/${topic.author}`))}" data-author-id="${esc(topic.author)}" data-author-raw="">${esc(shortAddr(topic.author))}</a>`;
+    return `${tLink} <span class="muted">by ${oAuthor} | <span class="nowrap">epoch ${topic.created}</span></span>`;
+  }
+
+  function sortBoardRows(tbody) {
+    if (!tbody || !tbody.isConnected) return;
+    const rows = Array.from(tbody.querySelectorAll('tr[data-board-row]'));
+    if (rows.length < 2) return;
+    rows.sort((a, b) => {
+      const ea = num(a.getAttribute('data-board-epoch'));
+      const eb = num(b.getAttribute('data-board-epoch'));
+      if (eb !== ea) return eb - ea;
+      return num(a.getAttribute('data-board-row')) - num(b.getAttribute('data-board-row'));
+    });
+    for (const r of rows) tbody.appendChild(r);
+  }
+
+  function sortTopicRows(tbody) {
+    if (!tbody || !tbody.isConnected) return;
+    const rows = Array.from(tbody.querySelectorAll('tr[data-topic-row]'));
+    if (rows.length < 2) return;
+    rows.sort((a, b) => {
+      const pa = num(a.getAttribute('data-pinned'));
+      const pb = num(b.getAttribute('data-pinned'));
+      if (pb !== pa) return pb - pa;
+      const ea = num(a.getAttribute('data-topic-epoch'));
+      const eb = num(b.getAttribute('data-topic-epoch'));
+      if (eb !== ea) return eb - ea;
+      return num(b.getAttribute('data-topic-row')) - num(a.getAttribute('data-topic-row'));
+    });
+    for (const r of rows) tbody.appendChild(r);
   }
 
   async function hydrateLastReplies(rootEl, route, threads, boardList = null) {
@@ -2255,10 +2284,14 @@
         const cell = rootEl.querySelector(`[data-topic-last="${t.tid}"]`);
         if (cell && cell.isConnected) {
           cell.innerHTML = formatTopicLastCell(t, lr);
+          const tr = cell.closest('tr[data-topic-row]');
+          if (tr) tr.setAttribute('data-topic-epoch', String(lr.created));
           hydrateAuthors(cell).catch(() => {});
         }
       }
     }));
+
+    sortTopicRows(rootEl.querySelector('#topics-tbody'));
 
     if (Array.isArray(boardList)) {
       const m = route.active.meta;
@@ -2301,14 +2334,17 @@
         }
         const dec = best.hidden ? { text: '[hidden]' } : await e2eDecrypt(best.title, circle, best.author, 'title');
         cell.innerHTML = formatBoardLatestHtml(route.prefix, best, dec.text, bestReply);
+        const tr = cell.closest('tr[data-board-row]');
+        if (tr) tr.setAttribute('data-board-epoch', String(bestEpoch));
         hydrateAuthors(cell).catch(() => {});
       }
+      sortBoardRows(rootEl.querySelector('#boards-tbody'));
     }
   }
 
   async function renderThreadRows(threads, cats, prefix, circle, pmode, showModPin = false) {
     if (!threads.length) return '<tr><td colspan="5" class="muted">No topics found.</td></tr>';
-    const rows = [];
+    const items = [];
     for (const raw of threads) {
       const t = normThread(raw);
       if (!t) continue;
@@ -2323,22 +2359,30 @@
         BigInt(t.tips) > 0n ? `<span class="badge tip">${esc(fmtUnit(t.tips, true))}</span>` : ''
       ].join('');
       const authorLabel = t.author_name
-        ? `${esc(t.author_name)} <span class="mono">(${esc(shortAddr(t.author))})</span>`
-        : `<span class="mono">${esc(shortAddr(t.author))}</span>`;
-      const pinBtn = showModPin ? ` <button type="button" class="btn btn-sm" data-quick-pin="${t.tid}" data-pinned="${t.pinned ? '1' : '0'}">${t.pinned ? 'Unpin' : 'Pin'}</button>` : '';
+        ? `${esc(t.author_name)}<span class="addr-parens"> <span class="mono nowrap">(${esc(shortAddr(t.author))})</span></span>`
+        : `<span class="mono nowrap">${esc(shortAddr(t.author))}</span>`;
+      const pinBtn = showModPin ? `<button type="button" class="btn btn-pin-quick" data-quick-pin="${t.tid}" data-pinned="${t.pinned ? '1' : '0'}">${t.pinned ? 'unpin' : 'pin'}</button>` : '';
       const cachedLast = t.replies > 0 ? (st.lastReplyCache.get(`${circle}:${t.tid}:${t.replies}`) || null) : null;
-      rows.push(`<tr>
+      const actEpoch = cachedLast ? cachedLast.created : t.created;
+      items.push({
+        pinned: t.pinned ? 1 : 0,
+        actEpoch,
+        tid: t.tid,
+        html: `<tr data-topic-row="${t.tid}" data-pinned="${t.pinned ? '1' : '0'}" data-topic-epoch="${actEpoch}">
         <td class="num muted">#${t.tid}</td>
         <td>
           <div class="topic-title"><a href="${esc(routeHref(`${prefix}/t/${t.tid}`))}">${esc(dec.text)}</a>${badges}${pinBtn}</div>
           <div class="topic-sub"><a href="${esc(routeHref(`${prefix}/c/${t.cat}`))}">${esc(cats[t.cat] || 'general')}</a> | by <a class="author-link" href="${esc(routeHref(`/u/${t.author}`))}" data-author-id="${esc(t.author)}" data-author-raw="${esc(t.author_name)}" data-author-short="1">${authorLabel}</a> <span class="badge bal hidden" data-bal="${esc(t.author)}" data-bal-prefix="weight: "></span></div>
+          <div class="topic-mobile-meta">#${t.tid} | ${t.replies} ${t.replies === 1 ? 'reply' : 'replies'} | score ${t.score}</div>
         </td>
         <td class="num">${t.replies}</td>
         <td class="num">${t.score}</td>
         <td class="num" data-topic-last="${t.tid}">${formatTopicLastCell(t, cachedLast)}</td>
-      </tr>`);
+      </tr>`
+      });
     }
-    return rows.join('');
+    items.sort((a, b) => (b.pinned - a.pinned) || (b.actEpoch - a.actEpoch) || (b.tid - a.tid));
+    return items.map((x) => x.html).join('');
   }
 
   function renderBoardFilterBar(cats, activeCat, prefix) {
@@ -2438,12 +2482,13 @@
       }
     }
 
-    const bRows = [];
+    const bItems = [];
     for (let i = 0; i < cats.length; i++) {
       const b = boardList[i] || { cat: i, name: cats[i], count: 0, latest: null };
       const cnt = Math.max(0, num(b.count));
       const latest = b.latest && typeof b.latest === 'object' ? b.latest : null;
       let lastHtml = '<span class="muted">No topics yet</span>';
+      let ep = 0;
       if (latest) {
         const ltid = Math.max(0, num(latest.tid));
         const lAuthor = str(latest.author);
@@ -2452,14 +2497,20 @@
         const dec = latest.hidden ? { text: '[hidden]' } : await e2eDecrypt(str(latest.title), route.active.circle, lAuthor, 'title');
         const matched = threads.map(normThread).find((x) => x && x.tid === ltid);
         const cachedLast = matched && matched.replies > 0 ? (st.lastReplyCache.get(`${route.active.circle}:${ltid}:${matched.replies}`) || null) : null;
+        ep = cachedLast ? cachedLast.created : lCreated;
         lastHtml = formatBoardLatestHtml(route.prefix, { tid: ltid, author: lAuthor, author_name: lName, created: lCreated }, dec.text, cachedLast);
       }
-      bRows.push(`<tr class="${cat === i ? 'active-board' : ''}">
+      bItems.push({
+        idx: i,
+        ep,
+        html: `<tr class="${cat === i ? 'active-board' : ''}" data-board-row="${i}" data-board-epoch="${ep}">
         <td class="board-name"><a href="${esc(routeHref(`${route.prefix}/c/${i}`))}">${esc(cats[i])}</a></td>
         <td class="num">${cnt}</td>
         <td data-board-latest="${i}">${lastHtml}</td>
-      </tr>`);
+      </tr>`
+      });
     }
+    bItems.sort((a, b) => (b.ep - a.ep) || (a.idx - b.idx));
     const boardsBlock = `
       <div class="cat-bar">
         <span>Boards</span>
@@ -2467,10 +2518,10 @@
           ${st.userRole >= 2 || (eff && eff === m.owner) ? `<a class="btn btn-sm" href="${esc(routeHref(`${route.prefix}/admin`))}">Manage Boards</a>` : ''}
         </div>
       </div>
-      <table class="board">
+      <div class="table-wrap"><table class="board boards-table">
         <thead><tr><th>Board</th><th class="num">Topics</th><th>Latest Activity</th></tr></thead>
-        <tbody>${bRows.join('')}</tbody>
-      </table>`;
+        <tbody id="boards-tbody">${bItems.map((x) => x.html).join('')}</tbody>
+      </table></div>`;
 
     const crumbs = cat >= 0
       ? `<div class="crumbs"><a href="${esc(routeHref(`${route.prefix}/`))}">Board Index</a> <span>&rsaquo;</span> <span>${esc(heading)}</span></div>`
@@ -2509,10 +2560,10 @@
           <span class="muted">${eff ? `Posting as ${st.account.handle ? '@' + esc(st.account.handle) : esc(shortAddr(eff))}` : 'Sign in or register to publish'}</span>
         </div>
       </div>
-      <table class="board">
+      <div class="table-wrap"><table class="board topics-table">
         <thead><tr><th class="num">ID</th><th>Topic</th><th class="num">Replies</th><th class="num">Score</th><th class="num">Last Activity</th></tr></thead>
-        <tbody>${rowsHtml}</tbody>
-      </table>
+        <tbody id="topics-tbody">${rowsHtml}</tbody>
+      </table></div>
       <div class="pager">
         <span>Page ${route.page} of ${totalPages}</span>
         <div>
@@ -2880,7 +2931,7 @@
     app.innerHTML = `
       ${!newestOk ? '<div class="banner err">Unable to read profile from the active circle (RPC error), so profile editing is disabled to prevent overwriting newer data.</div>' : ''}
       <div class="cat-bar"><span>Profile${holder.handle ? ` (@${esc(holder.handle)})` : ''}</span><span>${esc(ROLE[role] || 'Member')}${banned ? ' [BANNED]' : ''}</span></div>
-      <table class="board">
+      <div class="table-wrap"><table class="board kv-table">
         <tr><th class="th-label">Username</th><td>${holder.handle ? `<strong class="uname">@${esc(holder.handle)}</strong>` : '<span class="muted">(unregistered address)</span>'}</td></tr>
         <tr><th>Display Name</th><td>${esc(shownName)}</td></tr>
         <tr><th>Forum Account Address</th><td class="mono">${esc(addr)}</td></tr>
@@ -2891,7 +2942,7 @@
         <tr><th>Lifetime Reputation</th><td>${rep}</td></tr>
         <tr><th>Tips Received</th><td>${esc(fmtUnit(tipsIn))}</td></tr>
         <tr><th>Tips Sent</th><td>${esc(fmtUnit(tipsOut))}</td></tr>
-      </table>
+      </table></div>
       ${isSelf ? `
       <div class="box form-grid">
         <strong>Edit Profile</strong>
@@ -2963,9 +3014,9 @@
         </div>
       </div>` : ''}
       <div class="cat-bar"><span>Flags (Circle #${route.active.index})</span><span>${num(fl?.total)} total</span></div>
-      <table class="board"><thead><tr><th>ID</th><th>Status</th><th>Target</th><th>Reason</th><th>Reporter</th>${isMod ? '<th>Action</th>' : ''}</tr></thead><tbody>${flagRows}</tbody></table>
+      <div class="table-wrap"><table class="board"><thead><tr><th>ID</th><th>Status</th><th>Target</th><th>Reason</th><th>Reporter</th>${isMod ? '<th>Action</th>' : ''}</tr></thead><tbody>${flagRows}</tbody></table></div>
       <div class="cat-bar"><span>Moderation Log</span><span>${num(ml?.total)} total</span></div>
-      <table class="board"><thead><tr><th>ID</th><th>Action</th><th>Target</th><th>Note</th><th>Actor</th><th class="num">Epoch</th></tr></thead><tbody>${logRows}</tbody></table>`;
+      <div class="table-wrap"><table class="board"><thead><tr><th>ID</th><th>Action</th><th>Target</th><th>Note</th><th>Actor</th><th class="num">Epoch</th></tr></thead><tbody>${logRows}</tbody></table></div>`;
 
     app.onclick = async (e) => {
       const b = e.target.closest('[data-res-flag]');
@@ -2985,7 +3036,7 @@
       const pct = Math.min(100, Math.round((s.meta.kv_bytes / 33554432) * 1000) / 10);
       return `<tr>
         <td class="num">#${s.index}</td>
-        <td><a href="${esc(routeHref(s.index === st.shards[st.shards.length - 1].index ? '/' : `/s/${s.index}/`))}" class="mono">${esc(s.circle)}</a></td>
+        <td><a href="${esc(routeHref(s.index === st.shards[st.shards.length - 1].index ? '/' : `/s/${s.index}/`))}" class="mono nowrap"><span class="full-only">${esc(s.circle)}</span><span class="short-only">${esc(shortAddr(s.circle))}</span></a></td>
         <td>${s.meta.archived ? '<span class="badge arch">ARCHIVED</span>' : '<span class="badge ok">ACTIVE</span>'}</td>
         <td class="num">${s.meta.thread_count}</td>
         <td class="num">${s.meta.post_count}</td>
@@ -2994,7 +3045,7 @@
     }).join('');
     $('app').innerHTML = `
       <div class="cat-bar"><span>Linked Circles</span><span>${st.shards.length} ${st.shards.length === 1 ? 'circle' : 'circles'}</span></div>
-      <table class="board"><thead><tr><th class="num">#</th><th>Circle ID</th><th>Status</th><th class="num">Topics</th><th class="num">Replies</th><th class="num">Storage</th></tr></thead><tbody>${rows}</tbody></table>`;
+      <div class="table-wrap"><table class="board circles-table"><thead><tr><th class="num">#</th><th>Circle ID</th><th>Status</th><th class="num">Topics</th><th class="num">Replies</th><th class="num">Storage</th></tr></thead><tbody>${rows}</tbody></table></div>`;
   }
 
   async function renderSearch(route, q) {
@@ -3027,8 +3078,8 @@
     const scope = total > list.length ? `scanned ${list.length} of ${total} topics` : `scanned all ${list.length} topics`;
     $('app').innerHTML = `
       <div class="cat-bar"><span>Search: ${esc(q)}</span><span>${hits.length} matches (${scope} in Circle #${route.active.index})</span></div>
-      <table class="board"><thead><tr><th class="num">ID</th><th>Topic</th><th class="num">Replies</th><th class="num">Score</th><th class="num">Last Activity</th></tr></thead>
-      <tbody>${await renderThreadRows(hits, cats, route.prefix, route.active.circle, route.active.meta.privacy_mode)}</tbody></table>`;
+      <div class="table-wrap"><table class="board topics-table"><thead><tr><th class="num">ID</th><th>Topic</th><th class="num">Replies</th><th class="num">Score</th><th class="num">Last Activity</th></tr></thead>
+      <tbody id="topics-tbody">${await renderThreadRows(hits, cats, route.prefix, route.active.circle, route.active.meta.privacy_mode)}</tbody></table></div>`;
     hydrateLastReplies($('app'), route, hits).catch(() => {});
     hydrateBalances($('app'), true).catch(() => {});
   }
@@ -3087,13 +3138,14 @@
         return `<tr>
           <td>
             <div class="topic-title"><a class="author-link" href="${esc(routeHref(`/u/${u.addr}`))}">${esc(label)}</a></div>
-            <div class="topic-sub">${esc(sub)}<span class="mono">${esc(shortAddr(u.addr))}</span></div>
+            <div class="topic-sub">${esc(sub)}<span class="mono nowrap">${esc(shortAddr(u.addr))}</span></div>
+            <div class="user-mobile-meta">rep ${u.rep} | ${u.posts} ${u.posts === 1 ? 'post' : 'posts'} | epoch ${u.joined}</div>
           </td>
           <td><span class="badge ${roleCls}">${esc(roleLabel)}</span>${u.banned ? '<span class="badge err">banned</span>' : ''}</td>
           <td><span class="badge bal hidden" data-bal="${esc(u.addr)}"></span></td>
-          <td class="num">${u.rep}</td>
-          <td class="num">${u.posts}</td>
-          <td class="num muted">${u.joined}</td>
+          <td class="num col-hide-sm">${u.rep}</td>
+          <td class="num col-hide-sm">${u.posts}</td>
+          <td class="num muted col-hide-sm">${u.joined}</td>
           ${isMod ? `<td>${actHtml}</td>` : ''}
         </tr>`;
       }).join('');
@@ -3112,10 +3164,10 @@
           <option value="banned">Banned</option>
         </select>
       </div>
-      <table class="board">
-        <thead><tr><th>User</th><th>Role</th><th>Weight</th><th class="num">Rep</th><th class="num">Posts</th><th class="num">Joined</th>${isMod ? '<th>Actions</th>' : ''}</tr></thead>
+      <div class="table-wrap"><table class="board users-table">
+        <thead><tr><th>User</th><th>Role</th><th>Weight</th><th class="num col-hide-sm">Rep</th><th class="num col-hide-sm">Posts</th><th class="num col-hide-sm">Joined</th>${isMod ? '<th>Actions</th>' : ''}</tr></thead>
         <tbody id="users-tbody"></tbody>
-      </table>
+      </table></div>
       ${totalPages > 1 ? `<div class="pager"><span>Page ${route.page} of ${totalPages}</span><div>
         ${route.page > 1 ? `<a class="btn" href="${esc(routeHref(`${route.prefix}/users`, { page: route.page - 1 }))}">Prev</a>` : ''}
         ${route.page < totalPages ? `<a class="btn" href="${esc(routeHref(`${route.prefix}/users`, { page: route.page + 1 }))}">Next</a>` : ''}
@@ -3273,10 +3325,10 @@
       </div>
 
       <div class="cat-bar"><span>Pinned Topics</span><span>${pinned.length} / 16 pinned</span></div>
-      <table class="board">
+      <div class="table-wrap"><table class="board">
         <thead><tr><th class="num">ID</th><th>Topic</th><th>Board</th><th>Action</th></tr></thead>
         <tbody>${pinRowsHtml}</tbody>
-      </table>
+      </table></div>
       ${isAdmin && unpinned.length ? `
       <div class="box form-row">
         <select id="adm-pin-sel" class="input flex-1">${pinOpts}</select>
@@ -3421,7 +3473,7 @@
       },
       {
         q: `How do I register an account, and why does it ask for 1 ${unit}?`,
-        a: `1) Click Sign In / Register and open Register New Account. 2) Pick a username (3-32 characters) and a strong unique passphrase (click Generate for a 24-character random passphrase and save it in a password manager). Your browser generates a dedicated forum wallet and encrypts it locally before storing it onchain. 3) Send at least 1 ${unit} from a self-custody wallet you control (never an exchange) to the generated forum address. Once confirmed onchain, registration finishes automatically. The 1 ${unit} is not a fee paid to anyone: it stays 100% yours inside your forum wallet for tiny network fees and tips, and can be withdrawn anytime.`
+        a: `1. Click Sign In / Register and open Register New Account.\n2. Pick a username (3-32 characters) and a strong unique passphrase (click Generate for a 24-character random passphrase and save it in a password manager). Your browser generates a dedicated forum wallet and encrypts it locally before storing it onchain.\n3. Send at least 1 ${unit} from a self-custody wallet you control (never an exchange) to the generated forum address. Once confirmed onchain, registration finishes automatically.\n4. The 1 ${unit} is not a fee paid to anyone: it stays 100% yours inside your forum wallet for tiny network fees and tips, and can be withdrawn anytime.`
       },
       {
         q: `How does Weight work, and how do I link a wallet?`,
@@ -3449,17 +3501,25 @@
       }
     ];
 
+    const renderFaqAnswer = (text) => {
+      const lines = String(text || '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+      return lines.map((line) => {
+        const cls = /^\d+[.)]\s+/.test(line) ? ' class="faq-step"' : '';
+        return `<div${cls}>${formatInlineMd(line)}</div>`;
+      }).join('');
+    };
+
     const faqHtml = items.map((it) => `
       <div class="faq-item">
         <div class="faq-q">${esc(it.q)}</div>
-        <p class="faq-a">${esc(it.a)}</p>
+        <div class="faq-a">${renderFaqAnswer(it.a)}</div>
       </div>`).join('');
 
     $('app').innerHTML = `
       <div class="cat-bar"><span>${esc(title)} FAQ</span><span>${esc(st.cfg.network || 'network')}</span></div>
       <div class="box docs-box">${faqHtml}</div>
       <div class="cat-bar"><span>Current Onchain Rules &amp; Posting Limits</span><span>Live Policy</span></div>
-      <table class="board">
+      <div class="table-wrap"><table class="board kv-table">
         <tbody>
           <tr><th class="th-label">Status</th><td>${m.read_only ? '<span class="badge err">Read-Only</span>' : '<span class="badge ok">Open</span>'}${m.reg_paused ? ' <span class="badge arch">Registrations Paused</span>' : ''}</td></tr>
           <tr><th>New-Account Cooldown</th><td>${esc(fmtCd(m.reg_cooldown))}</td></tr>
@@ -3470,7 +3530,7 @@
           <tr><th>Image Uploads</th><td>${m.media_enabled !== false ? `Enabled (max ${m.max_media_kb} KB base64 onchain)` : 'Disabled'}</td></tr>
           <tr><th>Active Circle</th><td class="mono">${esc(route.active.circle)}</td></tr>
         </tbody>
-      </table>`;
+      </table></div>`;
   }
 
   function renderDocs() {
@@ -3484,7 +3544,7 @@
         <p>This discussion board runs on a general-purpose, MIT-licensed onchain forum engine. It requires no backend server, no external database, and no browser wallet extension: all program state, boards, topics, replies, votes, tips, moderation logs, encrypted user vaults, and uploaded images live inside linked WebAssembly Circles queried directly via JSON-RPC.</p>
 
         <h3>Technologies Used</h3>
-        <table class="board">
+        <div class="table-wrap"><table class="board docs-table">
           <thead><tr><th>Layer</th><th>Technology</th><th>Role</th></tr></thead>
           <tbody>
             <tr><td><strong>Onchain Program</strong></td><td><code>wasm_v1</code> WebAssembly (<code>#![no_std]</code> Rust -> <code>wasm32-unknown-unknown</code>, Binaryen <code>wasm-opt -Oz</code>, zero crates)</td><td>Enforces board rules, indexed boards, anti-spam cooldowns, reputation gates, roles, hash-sharded voting, encrypted account vaults, native tipping, media storage, and staged linked-circle rollover (~26.9 KB binary ${wasmSha}).</td></tr>
@@ -3495,7 +3555,7 @@
             <tr><td><strong>Static Web Client</strong></td><td>Zero-dependency HTML/CSS/JS SPA with strict CSP (<code>_headers</code> + <code>&lt;meta&gt;</code>)</td><td>Hostable on any root-path static CDN or Pages host and fully customizable via <code>forum.config.json</code>.</td></tr>
             <tr><td><strong>CLI &amp; Automation</strong></td><td>Zero-dependency Node 20+ ESM CLI (<code>cli/forum.mjs</code>), <a href="/llms.txt">/llms.txt</a>, <a href="/agent.json">/agent.json</a></td><td>Supports deployment, upgrades, administration, moderation, staged rollover, and machine-readable agent discovery.</td></tr>
           </tbody>
-        </table>
+        </table></div>
 
         <h3>Deploy &amp; Customize Your Own Instance</h3>
         <ul>
@@ -3850,7 +3910,7 @@ weight: <strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.hasFunders ? '
             <div class="form-grid mt-8">
               <div class="muted">Note: older vault ciphertexts stay in immutable chain history. If your old passphrase was leaked, withdraw funds to a brand-new account instead.</div>
               <div class="form-row">
-                <input id="cp-pass1" class="input flex-1" type="password" placeholder="New strong passphrase (use generate)" autocomplete="new-password">
+                <input id="cp-pass1" class="input flex-1" type="password" placeholder="new passphrase or generate" autocomplete="new-password">
                 <button type="button" id="cp-gen" class="btn btn-sm">Generate</button>
               </div>
               <div id="cp-meter" class="pw-meter"></div>
@@ -4130,7 +4190,7 @@ weight: <strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.hasFunders ? '
               <div>
                 <label class="field-label" for="rg-p1">Forum Passphrase (strong &amp; unique, save in a password manager)</label>
                 <div class="form-row">
-                  <input id="rg-p1" class="input flex-1" type="password" placeholder="choose a strong passphrase (or click generate)" autocomplete="new-password">
+                  <input id="rg-p1" class="input flex-1" type="password" placeholder="strong passphrase or generate" autocomplete="new-password">
                   <button type="button" id="rg-gen" class="btn btn-sm">Generate</button>
                 </div>
                 <div id="rg-meter" class="pw-meter"></div>

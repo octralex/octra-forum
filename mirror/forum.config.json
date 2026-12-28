@@ -33,7 +33,11 @@
     },
     {
       "q": "how do i register an account, and why does it ask for 1 OCT?",
-      "a": "1) click sign in / register and open register new account. 2) pick a username (3-32 characters) and a strong unique passphrase (click generate for a 24-character random passphrase and save it in a password manager). your browser generates a dedicated forum wallet and encrypts it locally before storing it onchain. 3) send at least 1 OCT from a self-custody wallet you control (never an exchange) to the generated forum address. once confirmed onchain, registration finishes automatically. the 1 OCT is not a fee paid to anyone: it stays 100% yours inside your forum wallet for tiny network fees and tips, and can be withdrawn back anytime."
+      "a": "1. click sign in / register and open register new account.\n2. pick a username (3-32 characters) and a strong unique passphrase (click generate for a 24-character random passphrase and save it in a password manager). your browser generates a dedicated forum wallet and encrypts it locally before storing it onchain.\n3. send at least 1 OCT from a self-custody wallet you control (never an exchange) to the generated forum address. once confirmed onchain, registration finishes automatically.\n4. the 1 OCT is not a fee paid to anyone: it stays 100% yours inside your forum wallet for tiny network fees and tips, and can be withdrawn back anytime."
+    },
+    {
+      "q": "where do i get OCT, and how do i install and use the web client to fund my wallet?",
+      "a": "1. learn about native OCT and how to bridge wrapped OCT from ethereum to octra mainnet in the official docs: [role of OCT](https://docs.octra.org/oct-docs/role-of-oct/), [bridging](https://docs.octra.org/oct-docs/bridging/), and [contract addresses](https://docs.octra.org/oct-docs/contract-addresses/).\n2. install the official octra web client (webcli): [installing the client](https://docs.octra.org/user-docs/installing-the-client/).\n3. create or import a self-custody wallet and back up your recovery material: [generating a wallet](https://docs.octra.org/user-docs/generating-a-wallet/) and [backing up and restoring](https://docs.octra.org/user-docs/backing-up-and-restoring/).\n4. select mainnet in the client and send at least 1 OCT to your generated forum address: [using the client](https://docs.octra.org/user-docs/using-the-client/) and [sending transactions](https://docs.octra.org/user-docs/sending-transactions/)."
     },
     {
       "q": "how does weight work, and how do i link a wallet?",
