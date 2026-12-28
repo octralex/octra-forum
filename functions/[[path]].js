@@ -116,9 +116,9 @@ function getRpcUrls(cfg) {
   return list.filter((u) => typeof u === 'string' && /^https?:\/\//i.test(u));
 }
 
-async function rpcViewRaw(rpcUrls, circle, method, params = [], timeoutMs = 2500) {
+async function rpcViewRaw(rpcUrls, circle, method, params = [], timeoutMs = 3000) {
   if (!rpcUrls.length || !CIRCLE_RE.test(circle)) return null;
-  const maxAttempts = Math.min(3, Math.max(rpcUrls.length, 2));
+  const maxAttempts = Math.min(4, Math.max(rpcUrls.length + 1, 3));
   for (let i = 0; i < maxAttempts; i++) {
     const endpoint = rpcUrls[i % rpcUrls.length];
     const ctrl = new AbortController();
@@ -130,15 +130,22 @@ async function rpcViewRaw(rpcUrls, circle, method, params = [], timeoutMs = 2500
         body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'circle_view', params: [circle, method, params] }),
         signal: ctrl.signal
       });
-      if (!res.ok) continue;
+      if (!res.ok) {
+        if (i + 1 < maxAttempts) await new Promise((r) => setTimeout(r, 200 * (i + 1)));
+        continue;
+      }
       const data = await res.json();
       if (data?.error) {
-        if (data.error.code === -32005 || data.error.code === -32012) continue;
+        if ((data.error.code === -32005 || data.error.code === -32012) && i + 1 < maxAttempts) {
+          await new Promise((r) => setTimeout(r, 250 * (i + 1)));
+          continue;
+        }
         return null;
       }
       const r = data?.result;
       return r && typeof r === 'object' && 'result' in r ? r.result : r;
     } catch (_) {
+      if (i + 1 < maxAttempts) await new Promise((r) => setTimeout(r, 200 * (i + 1)));
     } finally {
       clearTimeout(timer);
     }
@@ -286,17 +293,17 @@ async function resolveRouteMeta(url, cfg, ver) {
   if (staticPages[p]) {
     base.title = staticPages[p][0];
     base.description = staticPages[p][1];
-    return base;
+    return { meta: base, cacheable: true };
   }
 
   const rpcUrls = getRpcUrls(cfg);
   const tm = p.match(/^\/t\/(\d+)$/);
   const cm = p.match(/^\/c\/(\d+)$/);
   const um = p.match(/^\/u\/(oct[1-9A-HJ-NP-Za-km-z]{40,48})$/);
-  if (!tm && !cm && !um) return base;
+  if (!tm && !cm && !um) return { meta: base, cacheable: true };
 
   const shards = await walkShards(rpcUrls, cfg);
-  if (!shards.length) return base;
+  if (!shards.length) return { meta: base, cacheable: false };
   const tip = shards[shards.length - 1];
   const active = shardIdx ? (shards.find((s) => s.index === shardIdx) || tip) : tip;
   const m = active.meta || {};
@@ -307,17 +314,17 @@ async function resolveRouteMeta(url, cfg, ver) {
 
   if (tm) {
     const tid = Number(tm[1]);
-    const th = await rpcViewJson(rpcUrls, active.circle, 'get_thread', [tid], 2500);
-    if (!th || typeof th !== 'object') return base;
+    const th = await rpcViewJson(rpcUrls, active.circle, 'get_thread', [tid], 3000);
+    if (!th || typeof th !== 'object') return { meta: base, cacheable: false };
     if (pmode === 1 || isEncryptedText(th.title) || isEncryptedText(th.body)) {
       base.title = `Encrypted Topic | ${forumName}`;
       base.description = `Passphrase-encrypted discussion on ${forumName}.`;
-      return base;
+      return { meta: base, cacheable: true };
     }
     if (th.hidden) {
       base.title = `Topic #${tid} | ${forumName}`;
       base.description = siteDesc;
-      return base;
+      return { meta: base, cacheable: true };
     }
     const tTitle = cleanText(th.title || `Topic #${tid}`, 100);
     const author = th.author_name ? `@${cleanText(th.author_name, 32)}` : shortAddr(th.author);
@@ -334,7 +341,7 @@ async function resolveRouteMeta(url, cfg, ver) {
     const km = mediaPath.match(KV_MEDIA_RE);
     if (km) {
       const kvId = Number(km[1]);
-      const rawMedia = await rpcViewRaw(rpcUrls, active.circle, 'get_media', [kvId], 1800);
+      const rawMedia = await rpcViewRaw(rpcUrls, active.circle, 'get_media', [kvId], 2000);
       const parsed = parseOnchainMedia(rawMedia);
       if (parsed) {
         base.image = `${origin}/og/media/${active.circle}/${kvId}.${parsed.ext}`;
@@ -343,7 +350,7 @@ async function resolveRouteMeta(url, cfg, ver) {
         base.imageHeight = 0;
       }
     }
-    return base;
+    return { meta: base, cacheable: true };
   }
 
   if (cm) {
@@ -353,16 +360,16 @@ async function resolveRouteMeta(url, cfg, ver) {
     const pc = Math.max(0, Number(m.post_count) || 0);
     base.title = `${bName} | ${forumName}`;
     base.description = `Topics in ${bName} on ${forumName} (${tc} topics, ${pc} replies).`;
-    return base;
+    return { meta: base, cacheable: true };
   }
 
   if (um) {
     const addr = um[1];
-    const u = await rpcViewJson(rpcUrls, active.circle, 'get_user', [addr], 2500);
+    const u = await rpcViewJson(rpcUrls, active.circle, 'get_user', [addr], 3000);
     if (!u || !u.exists) {
       base.title = `${shortAddr(addr)} | ${forumName}`;
       base.description = `Member profile on ${forumName}.`;
-      return base;
+      return { meta: base, cacheable: Boolean(u) };
     }
     const uname = u.name ? `@${cleanText(u.name, 32)}` : shortAddr(addr);
     const role = ROLE[Math.max(0, Math.min(2, Number(u.role) || 0))] || 'Member';
@@ -372,10 +379,10 @@ async function resolveRouteMeta(url, cfg, ver) {
     base.type = 'profile';
     base.title = `${uname} | ${forumName}`;
     base.description = bio ? cleanText(`${role} on ${forumName} - ${bio}`, 220) : `${role} on ${forumName} | ${posts} posts | Reputation ${rep}`;
-    return base;
+    return { meta: base, cacheable: true };
   }
 
-  return base;
+  return { meta: base, cacheable: true };
 }
 
 export async function onRequest(context) {
@@ -414,14 +421,16 @@ export async function onRequest(context) {
   ]);
 
   let html = baseHtml;
+  let cacheable = false;
   try {
-    const meta = await resolveRouteMeta(url, cfg || {}, ver || {});
-    html = rewriteMeta(baseHtml, meta);
+    const resolved = await resolveRouteMeta(url, cfg || {}, ver || {});
+    html = rewriteMeta(baseHtml, resolved.meta);
+    cacheable = resolved.cacheable;
   } catch (_) {}
 
-  const headers = buildSecurityHeaders(cfg, { 'Cache-Control': 'public, max-age=60' });
+  const headers = buildSecurityHeaders(cfg, { 'Cache-Control': cacheable ? 'public, max-age=60' : 'no-store' });
   const res = new Response(html, { status: 200, headers });
-  if (cache && !bypassCache && typeof context.waitUntil === 'function') {
+  if (cache && cacheable && !bypassCache && typeof context.waitUntil === 'function') {
     context.waitUntil(cache.put(cacheKey, res.clone()));
   }
   return request.method === 'HEAD' ? new Response(null, { status: 200, headers }) : res;
