@@ -2832,13 +2832,24 @@
     scheduleSnapSave();
   }
 
+  const darkSchemeMq = typeof window !== 'undefined' && window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
+
   function applyTheme() {
-    const t = st.cfg.theme || {};
+    const isDark = Boolean(darkSchemeMq && darkSchemeMq.matches);
+    const t = (isDark ? st.cfg?.theme_dark : st.cfg?.theme) || {};
     const root = document.documentElement.style;
-    if (t.header_bg) root.setProperty('--header-bg', t.header_bg);
-    if (t.header_border) root.setProperty('--header-border', t.header_border);
-    if (t.accent) root.setProperty('--accent', t.accent);
-    if (t.page_bg) root.setProperty('--page-bg', t.page_bg);
+    const setOrClear = (prop, val) => {
+      if (val) root.setProperty(prop, val);
+      else root.removeProperty(prop);
+    };
+    setOrClear('--header-bg', t.header_bg);
+    setOrClear('--header-border', t.header_border);
+    setOrClear('--accent', t.accent);
+    setOrClear('--link', t.link || (!isDark ? t.accent : ''));
+    setOrClear('--page-bg', t.page_bg);
+  }
+  if (darkSchemeMq && typeof darkSchemeMq.addEventListener === 'function') {
+    darkSchemeMq.addEventListener('change', () => { if (st.cfg) applyTheme(); });
   }
 
   function parseRoute() {
