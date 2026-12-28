@@ -93,6 +93,20 @@
     userRole: 0,
     replyParent: 0,
     regPollTimer: null,
+    localNonce: new Map(),
+    submitChain: Promise.resolve(),
+    stageItems: [],
+    stageNextId: 1,
+    stagePumping: false,
+    stageClearTimer: null,
+    stageRefreshTimer: null,
+    stageNeedRefresh: false,
+    stageRefreshEpoch: 0,
+    stageNeedAcctRefresh: false,
+    stageSkipScroll: false,
+    stageRefreshPendingUi: false,
+    stageCircles: new Set(),
+    directTxBusy: 0,
     account: {
       signedIn: false,
       handle: '',
@@ -1102,7 +1116,7 @@
 
   async function rpcCall(method, params = [], opts = null) {
     const urls = st.cfg.rpc_urls?.length ? st.cfg.rpc_urls : [st.cfg.rpc_url];
-    const maxAttempts = method === 'octra_submit' ? 1 : Math.max(urls.length * 2, 8);
+    const maxAttempts = (method === 'octra_submit' || method === 'octra_submitBatch') ? 1 : Math.max(urls.length * 2, 8);
     const headers = { 'Content-Type': 'application/json' };
     if (opts?.fresh) headers['X-Fresh'] = '1';
     let lastErr;
@@ -1683,17 +1697,24 @@
     return want.toString();
   }
 
-  async function waitTxConfirmed(txHash, opType = 'circle_call') {
+  async function waitTxConfirmed(txHash, opType = 'circle_call', waitBehind = null) {
     let lastTx = null;
-    for (let i = 0; i < 120; i++) {
-      await wait(i === 0 ? 500 : 400);
+    let headElapsed = 0;
+    let totalElapsed = 0;
+    while (headElapsed < 90000 && totalElapsed < 360000) {
+      const behind = typeof waitBehind === 'function' && waitBehind();
+      const stepMs = behind ? 1000 : (headElapsed === 0 ? 450 : 450);
+      await wait(stepMs);
+      totalElapsed += stepMs;
+      if (behind) continue;
+      headElapsed += stepMs;
       if (opType === 'circle_call') {
         const rcpt = await rpcCall('contract_receipt', [txHash]).catch(() => null);
         if (rcpt && typeof rcpt === 'object' && typeof rcpt.success === 'boolean') {
           if (rcpt.success === false) throw new Error(formatRpcError(rcpt.error, 'program execution failed'));
           return { tx: lastTx || { status: 'confirmed', epoch: rcpt.epoch }, receipt: rcpt };
         }
-        if (i === 4 || (i > 4 && i % 6 === 0)) {
+        if (headElapsed >= 2250 && Math.floor(headElapsed / 450) % 6 === 0) {
           const tx = await rpcCall('octra_transaction', [txHash]).catch(() => null);
           if (tx && tx.status) lastTx = tx;
           if (tx && tx.status && tx.status !== 'pending' && tx.status !== 'confirmed') {
@@ -1715,44 +1736,258 @@
     throw new Error(`Transaction ${txHash.slice(0, 12)}... is still pending confirmation.`);
   }
 
-  async function submitSignedTx(signer, to, amountRaw, ou, opType, encryptedData = null, message = null, nonceOverride = null) {
-    const needNonce = nonceOverride === null || nonceOverride === undefined;
-    const targetShard = opType === 'circle_call' ? st.shards.find((s) => s.circle === to) : null;
-    const callCtx = opType === 'circle_call'
-      ? {
-        method: encryptedData || '',
-        meta: encryptedData === 'init' ? { kv_entries: 0, kv_bytes: 0 } : (targetShard?.meta || st.active?.meta || null),
-        payloadBytes: message ? utf8Len(message) : 0
+  function withSubmitLock(fn) {
+    const run = st.submitChain.then(fn, fn);
+    st.submitChain = run.catch(() => {});
+    return run;
+  }
+
+  function isNonceError(errOrMsg) {
+    const msg = typeof errOrMsg === 'string' ? errOrMsg : (errOrMsg?.message || '');
+    return /nonce too low|already used|duplicate nonce|invalid nonce/i.test(msg);
+  }
+
+  function nextBaseNonce(addr, rpcBal) {
+    const rpcN = rpcBal ? rpcBal.nonce : 0;
+    const prev = st.localNonce.get(addr);
+    if (prev && (hasActiveStage() || Date.now() - prev.ts < 120000)) return Math.max(rpcN, prev.nonce);
+    return rpcN;
+  }
+
+  function noteAcceptedNonce(addr, nonce) {
+    const n = num(nonce);
+    if (n <= 0) return;
+    const prev = st.localNonce.get(addr);
+    const next = prev ? Math.max(prev.nonce, n) : n;
+    st.localNonce.set(addr, { nonce: next, ts: Date.now() });
+  }
+
+  function hasActiveStage() {
+    return st.stageItems.some((x) => x.status === 'queued' || x.status === 'submitting' || x.status === 'staged');
+  }
+
+  function isTxBusy() {
+    return st.directTxBusy > 0 || hasActiveStage();
+  }
+
+  function pendingStageSpendRaw(addr, excludeIds = null) {
+    let sum = 0n;
+    for (const x of st.stageItems) {
+      if (x.addr !== addr) continue;
+      if (excludeIds && excludeIds.has(x.id)) continue;
+      if (x.status === 'queued' || x.status === 'submitting' || x.status === 'staged') {
+        sum += BigInt(bigStr(x.spendRaw));
       }
-      : null;
-    const [rt, useOu, bal] = await Promise.all([
-      getRuntimeVersion(),
-      resolveFee(opType, ou, encryptedData ? encryptedData.length : 0, false, callCtx),
-      needNonce ? fetchBalance(signer.address, true) : Promise.resolve(null)
-    ]);
-    let nonce = nonceOverride;
-    if (needNonce) {
-      if (!bal) throw new Error('Unable to fetch current account nonce from RPC. Please retry.');
-      nonce = bal.nonce + 1;
     }
-    const nowMs = Date.now();
+    return sum;
+  }
+
+  async function buildSignedEnv(signer, spec, nonce, tsMs, rt, useOu) {
     const tx = {
       from: signer.address,
-      to_: to,
-      amount: String(amountRaw),
+      to_: spec.to,
+      amount: String(spec.amountRaw),
       nonce,
-      ou: useOu,
-      timestamp: (nowMs % 1000 === 0 ? nowMs + 1 : nowMs) / 1000,
-      op_type: opType
+      ou: String(useOu),
+      timestamp: (tsMs % 1000 === 0 ? tsMs + 1 : tsMs) / 1000,
+      op_type: spec.opType
     };
-    if (encryptedData) tx.encrypted_data = encryptedData;
-    if (message) tx.message = message;
+    if (spec.encryptedData) tx.encrypted_data = spec.encryptedData;
+    if (spec.message) tx.message = spec.message;
     const sigBuf = new Uint8Array(await crypto.subtle.sign('Ed25519', signer.cryptoKey, txSigningPayload(tx, rt)));
-    const env = { ...tx, signature: bytesToB64(sigBuf), public_key: signer.pubB64 };
-    const sub = await rpcCall('octra_submit', [env]);
-    const txHash = sub?.tx_hash || sub?.hash;
-    if (!txHash) throw new Error('transaction submit failed');
-    return txHash;
+    return { ...tx, signature: bytesToB64(sigBuf), public_key: signer.pubB64 };
+  }
+
+  async function submitSignedTx(signer, to, amountRaw, ou, opType, encryptedData = null, message = null, nonceOverride = null) {
+    return withSubmitLock(async () => {
+      const needNonce = nonceOverride === null || nonceOverride === undefined;
+      const targetShard = opType === 'circle_call' ? st.shards.find((s) => s.circle === to) : null;
+      const callCtx = opType === 'circle_call'
+        ? {
+          method: encryptedData || '',
+          meta: encryptedData === 'init' ? { kv_entries: 0, kv_bytes: 0 } : (targetShard?.meta || st.active?.meta || null),
+          payloadBytes: message ? utf8Len(message) : 0
+        }
+        : null;
+      const [rt, useOu, bal] = await Promise.all([
+        getRuntimeVersion(),
+        resolveFee(opType, ou, encryptedData ? encryptedData.length : 0, false, callCtx),
+        needNonce ? fetchBalance(signer.address, true) : Promise.resolve(null)
+      ]);
+      const spec = { to, amountRaw, opType, encryptedData, message };
+      for (let attempt = 0; attempt < 2; attempt++) {
+        let curBal = bal;
+        if (attempt > 0 && needNonce) {
+          st.localNonce.delete(signer.address);
+          curBal = await fetchBalance(signer.address, true);
+        }
+        let nonce = nonceOverride;
+        if (needNonce) {
+          if (!curBal) throw new Error('Unable to fetch current account nonce from RPC. Please retry.');
+          nonce = nextBaseNonce(signer.address, curBal) + 1;
+        }
+        const env = await buildSignedEnv(signer, spec, nonce, Date.now(), rt, useOu);
+        try {
+          const sub = await rpcCall('octra_submit', [env]);
+          const txHash = sub?.tx_hash || sub?.hash;
+          if (!txHash) throw new Error('transaction submit failed');
+          noteAcceptedNonce(signer.address, nonce);
+          return txHash;
+        } catch (err) {
+          if (attempt === 0 && needNonce && isNonceError(err)) continue;
+          throw err;
+        }
+      }
+      throw new Error('transaction submit failed');
+    });
+  }
+
+  async function submitSignedBatch(signer, items) {
+    return withSubmitLock(async () => {
+      const [rt, bal] = await Promise.all([
+        getRuntimeVersion(),
+        fetchBalance(signer.address, true)
+      ]);
+      if (!bal) {
+        return items.map((item) => ({ item, ok: false, error: 'Unable to fetch current account nonce from RPC. Please retry.' }));
+      }
+      const excludeIds = new Set(items.map((x) => x.id));
+      let avail = bal.raw - pendingStageSpendRaw(signer.address, excludeIds);
+      if (avail < 0n) avail = 0n;
+      const preResults = new Map();
+      const ready = [];
+      let cumEntries = 0;
+      let cumBytes = 0;
+      let estJsonBytes = 32;
+      for (const item of items) {
+        const msg = JSON.stringify(item.params);
+        const pBytes = utf8Len(msg);
+        const shard = st.shards.find((s) => s.circle === item.circle);
+        const baseMeta = shard?.meta || st.active?.meta || { kv_entries: 0, kv_bytes: 0 };
+        const adjMeta = {
+          kv_entries: Math.max(0, num(baseMeta.kv_entries)) + cumEntries,
+          kv_bytes: Math.max(0, num(baseMeta.kv_bytes)) + cumBytes
+        };
+        let useOu;
+        try {
+          useOu = await resolveFee('circle_call', item.ou, item.method.length, false, {
+            method: item.method,
+            meta: adjMeta,
+            payloadBytes: pBytes
+          });
+        } catch (err) {
+          preResults.set(item.id, { item, ok: false, error: err?.message || 'Unable to fetch fee quote.' });
+          continue;
+        }
+        const need = BigInt(bigStr(item.amountRaw)) + BigInt(bigStr(useOu));
+        if (need > avail) {
+          preResults.set(item.id, {
+            item,
+            ok: false,
+            error: `Insufficient forum balance (${fmtUnit(avail)} available after staged actions).`
+          });
+          continue;
+        }
+        const approxSize = pBytes + 420;
+        if (ready.length > 0 && estJsonBytes + approxSize > 96000) {
+          preResults.set(item.id, { item, requeue: true });
+          continue;
+        }
+        avail -= need;
+        cumEntries += 2;
+        cumBytes += pBytes + 128;
+        estJsonBytes += approxSize;
+        ready.push({
+          item,
+          useOu,
+          spendRaw: need.toString(),
+          spec: {
+            to: item.circle,
+            amountRaw: item.amountRaw,
+            opType: 'circle_call',
+            encryptedData: item.method,
+            message: msg
+          }
+        });
+      }
+
+      if (!ready.length) {
+        return items.map((item) => preResults.get(item.id) || { item, ok: false, error: 'Nothing to submit.' });
+      }
+
+      const sendEntries = async (curBal) => {
+        const base = nextBaseNonce(signer.address, curBal);
+        const nowMs = Date.now();
+        const envs = await Promise.all(ready.map((r, i) => {
+          const ts = nowMs + i * 2;
+          return buildSignedEnv(signer, r.spec, base + i + 1, ts, rt, r.useOu);
+        }));
+        if (envs.length === 1) {
+          try {
+            const sub = await rpcCall('octra_submit', [envs[0]]);
+            const txHash = sub?.tx_hash || sub?.hash;
+            if (!txHash) return [{ status: 'rejected', reason: 'transaction submit failed', nonce: envs[0].nonce }];
+            return [{ status: 'accepted', tx_hash: txHash, nonce: envs[0].nonce }];
+          } catch (err) {
+            return [{ status: 'rejected', reason: err?.message || 'transaction submit failed', nonce: envs[0].nonce }];
+          }
+        }
+        try {
+          const res = await rpcCall('octra_submitBatch', [envs]);
+          if (res && Array.isArray(res.results) && res.results.length === envs.length) {
+            return res.results;
+          }
+          throw Object.assign(new Error('unexpected batch response'), { rpcCode: -32601 });
+        } catch (err) {
+          if (err?.rpcCode === -32601 || /method not (found|allowed)/i.test(err?.message || '')) {
+            const seqOut = [];
+            let blocked = false;
+            for (let i = 0; i < envs.length; i++) {
+              if (blocked) {
+                seqOut.push({ status: 'rejected', reason: 'skipped after previous action failed', nonce: envs[i].nonce });
+                continue;
+              }
+              try {
+                const sub = await rpcCall('octra_submit', [envs[i]]);
+                const txHash = sub?.tx_hash || sub?.hash;
+                if (!txHash) {
+                  blocked = true;
+                  seqOut.push({ status: 'rejected', reason: 'transaction submit failed', nonce: envs[i].nonce });
+                } else {
+                  seqOut.push({ status: 'accepted', tx_hash: txHash, nonce: envs[i].nonce });
+                }
+              } catch (sErr) {
+                blocked = true;
+                seqOut.push({ status: 'rejected', reason: sErr?.message || 'transaction submit failed', nonce: envs[i].nonce });
+              }
+            }
+            return seqOut;
+          }
+          return envs.map((e) => ({ status: 'rejected', reason: err?.message || 'batch submit failed', nonce: e.nonce }));
+        }
+      };
+
+      let rows = await sendEntries(bal);
+      const anyAccepted = rows.some((r) => r?.status === 'accepted' && r?.tx_hash);
+      if (!anyAccepted && rows[0] && isNonceError(rows[0].reason)) {
+        st.localNonce.delete(signer.address);
+        const freshBal = await fetchBalance(signer.address, true);
+        if (freshBal) rows = await sendEntries(freshBal);
+      }
+
+      const byId = new Map(preResults);
+      for (let i = 0; i < ready.length; i++) {
+        const r = ready[i];
+        const row = rows[i] || {};
+        if (row.status === 'accepted' && row.tx_hash) {
+          noteAcceptedNonce(signer.address, row.nonce);
+          byId.set(r.item.id, { item: r.item, ok: true, txHash: row.tx_hash, nonce: num(row.nonce), spendRaw: r.spendRaw });
+        } else {
+          byId.set(r.item.id, { item: r.item, ok: false, error: str(row.reason) || 'transaction rejected' });
+        }
+      }
+      return items.map((item) => byId.get(item.id) || { item, ok: false, error: 'transaction rejected' });
+    });
   }
 
   function metaFingerprint(m) {
@@ -1760,48 +1995,388 @@
     return `${m.thread_count}:${m.post_count}:${m.flag_count}:${m.mod_count}:${m.user_count}:${m.kv_entries}:${m.kv_bytes}:${m.next_circle}:${m.read_only ? 1 : 0}:${m.reg_paused ? 1 : 0}:${(m.categories || []).join(',')}`;
   }
 
-  async function executeCircleCall(method, params, amountRaw = '0', ou = '10000', targetCircle = null, evictAddr = '') {
-    const cid = targetCircle || st.active?.circle;
-    if (!cid) throw new Error('no active circle');
+  function applyStagedMarkers(root = $('app')) {
+    if (!root) return;
+    const activeBySel = new Map();
+    for (const item of st.stageItems) {
+      if (!item.markerSel) continue;
+      if (item.status === 'queued' || item.status === 'submitting' || item.status === 'staged') {
+        activeBySel.set(item.markerSel, item);
+      }
+    }
+    root.querySelectorAll('.btn-staged').forEach((el) => {
+      const sel = el.getAttribute('data-stage-sel') || '';
+      if (!sel || !activeBySel.has(sel)) {
+        el.classList.remove('btn-staged');
+        const orig = el.getAttribute('data-orig-label');
+        if (orig !== null) {
+          el.textContent = orig;
+          el.removeAttribute('data-orig-label');
+        }
+        el.removeAttribute('data-stage-sel');
+        el.disabled = false;
+      }
+    });
+    for (const [sel, item] of activeBySel.entries()) {
+      let els = [];
+      try { els = Array.from(root.querySelectorAll(sel)); } catch (_) {}
+      for (const el of els) {
+        if (el.getAttribute('data-orig-label') === null) {
+          el.setAttribute('data-orig-label', el.textContent);
+        }
+        el.setAttribute('data-stage-sel', sel);
+        el.classList.add('btn-staged');
+        el.disabled = true;
+        el.textContent = item.markerText || (item.status === 'staged' ? 'staged' : 'staging...');
+      }
+    }
+  }
+
+  function clearStageBar(onlySettled = false) {
+    if (st.stageClearTimer) { clearTimeout(st.stageClearTimer); st.stageClearTimer = null; }
+    if (onlySettled) {
+      st.stageItems = st.stageItems.filter((x) => x.status === 'queued' || x.status === 'submitting' || x.status === 'staged');
+    } else {
+      st.stageItems = [];
+      st.stageRefreshPendingUi = false;
+    }
+    renderStageBar();
+    applyStagedMarkers($('app'));
+  }
+
+  function renderStageBar() {
+    const bar = $('stage-bar');
+    if (!bar) return;
+    if (st.stageClearTimer) { clearTimeout(st.stageClearTimer); st.stageClearTimer = null; }
+    if (!st.stageItems.length && !st.stageRefreshPendingUi) {
+      bar.className = 'stage-bar sticky-banner hidden';
+      bar.replaceChildren();
+      return;
+    }
+    let queued = 0;
+    let staged = 0;
+    let confirmed = 0;
+    let failed = 0;
+    for (const x of st.stageItems) {
+      if (x.status === 'queued' || x.status === 'submitting') queued++;
+      else if (x.status === 'staged') staged++;
+      else if (x.status === 'confirmed') confirmed++;
+      else if (x.status === 'failed') failed++;
+    }
+    const active = queued + staged;
+    let cls = 'stage-bar sticky-banner';
+    let summary = '';
+    if (active > 0) {
+      const parts = [];
+      if (staged > 0) parts.push(`${staged} staged onchain`);
+      if (queued > 0) parts.push(`${queued} signing`);
+      if (confirmed > 0) parts.push(`${confirmed} confirmed`);
+      if (failed > 0) parts.push(`${failed} failed`);
+      summary = `staged actions: ${parts.join(', ')} (confirming onchain...)`;
+    } else if (failed > 0) {
+      cls += ' err';
+      summary = confirmed > 0 ? `${confirmed} confirmed, ${failed} failed` : `${failed} ${failed === 1 ? 'action' : 'actions'} failed`;
+    } else if (confirmed > 0) {
+      cls += ' ok';
+      summary = `${confirmed} ${confirmed === 1 ? 'action' : 'actions'} confirmed onchain`;
+    } else if (st.stageRefreshPendingUi) {
+      cls += ' ok';
+      summary = 'updates confirmed onchain';
+    }
+
+    const chipsHtml = st.stageItems.slice(-16).map((x) => {
+      const tag = x.status === 'queued' || x.status === 'submitting'
+        ? 'signing'
+        : (x.status === 'staged'
+          ? 'staged'
+          : (x.status === 'confirmed'
+            ? 'confirmed'
+            : `failed: ${(x.error || 'error').slice(0, 64)}`));
+      const tip = x.txHash ? `tx ${x.txHash.slice(0, 12)}... (nonce #${x.nonce})` : (x.error || x.label);
+      return `<span class="stage-chip ${esc(x.status)}" title="${esc(tip)}">${esc(lowerText(x.label))} · ${esc(lowerText(tag))}</span>`;
+    }).join('');
+
+    const actionsHtml = [
+      st.stageRefreshPendingUi ? '<button type="button" id="stage-refresh-btn" class="btn btn-sm btn-primary">refresh view</button>' : '',
+      active === 0 ? '<button type="button" id="stage-clear-btn" class="btn btn-sm">dismiss</button>' : ''
+    ].filter(Boolean).join('');
+
+    bar.className = cls;
+    bar.innerHTML = `
+      <div class="stage-head">
+        <span>${esc(lowerText(summary))}</span>
+        ${actionsHtml ? `<div class="stage-head-actions">${actionsHtml}</div>` : ''}
+      </div>
+      ${chipsHtml ? `<div class="stage-chips">${chipsHtml}</div>` : ''}`;
+    normalizeCase(bar);
+
+    const clr = $('stage-clear-btn');
+    if (clr) clr.onclick = () => clearStageBar(false);
+    const refBtn = $('stage-refresh-btn');
+    if (refBtn) {
+      refBtn.onclick = async () => {
+        st.stageRefreshPendingUi = false;
+        const y = window.scrollY;
+        await walkShards(true).catch(() => {});
+        await render();
+        window.scrollTo(0, y);
+        renderStageBar();
+      };
+    }
+
+    if (active === 0 && failed === 0 && !st.stageRefreshPendingUi && confirmed > 0) {
+      st.stageClearTimer = setTimeout(() => clearStageBar(true), 4500);
+    }
+  }
+
+  function hasBlockingDraft(skipReplyBox = false) {
+    const app = $('app');
+    if (!app) return false;
+    if (app.querySelector('[data-edit-box]:not([hidden])')) return true;
+    const cp = $('compose-panel');
+    if (cp && !cp.hidden) {
+      const ntT = $('nt-title')?.value.trim() || '';
+      const ntB = $('nt-body')?.value.trim() || '';
+      const ntImg = $('nt-attach-img');
+      if (ntT || ntB || (ntImg && !ntImg.hidden)) return true;
+    }
+    const rpImg = $('rp-attach-img');
+    if (rpImg && !rpImg.hidden) return true;
+    if (!skipReplyBox) {
+      const rp = $('rp-body');
+      if (rp && rp.value.trim()) return true;
+    }
+    return false;
+  }
+
+  function scheduleStageRefresh() {
+    if (st.stageRefreshTimer) clearTimeout(st.stageRefreshTimer);
+    st.stageRefreshTimer = setTimeout(() => {
+      st.stageRefreshTimer = null;
+      flushStageRefresh().catch(() => {});
+    }, 350);
+  }
+
+  async function flushStageRefresh() {
+    if (!st.stageNeedRefresh) return;
+    st.stageNeedRefresh = false;
+    const circles = Array.from(st.stageCircles);
+    st.stageCircles.clear();
+    const targetEpoch = st.stageRefreshEpoch;
+    st.stageRefreshEpoch = 0;
+    const needAcct = st.stageNeedAcctRefresh;
+    st.stageNeedAcctRefresh = false;
+    const skipScroll = st.stageSkipScroll;
+    st.stageSkipScroll = false;
+
+    const prevFp = metaFingerprint(st.active?.meta);
+    for (let attempt = 0; attempt < 4; attempt++) {
+      for (const c of circles) evictCircleViews(c);
+      await walkShards(true).catch(() => {});
+      const cur = st.shards.find((s) => s.circle === st.active?.circle) || st.shards[st.shards.length - 1];
+      if (cur && ((targetEpoch > 0 && cur.meta.epoch >= targetEpoch) || metaFingerprint(cur.meta) !== prevFp)) break;
+      if (targetEpoch === 0 && attempt === 0) break;
+      await wait(300);
+    }
+    if (st.account.signedIn) {
+      st.balCache.delete(st.account.address);
+      const acctTask = needAcct ? refreshAccountContext() : updateHeaderButton();
+      acctTask.catch(() => {});
+    }
+
+    if (hasBlockingDraft(true)) {
+      st.stageRefreshPendingUi = true;
+      st.liveFp = metaFingerprint(st.active?.meta);
+      renderStageBar();
+      return;
+    }
+
+    let replySnap = null;
+    const rpEl = $('rp-body');
+    if (rpEl && rpEl.value) {
+      replySnap = {
+        val: rpEl.value,
+        selStart: rpEl.selectionStart,
+        selEnd: rpEl.selectionEnd,
+        focused: document.activeElement === rpEl,
+        parent: st.replyParent || 0
+      };
+    }
+
+    const scrollY = window.scrollY;
+    await render();
+    st.liveFp = metaFingerprint(st.active?.meta);
+    if (replySnap) {
+      const nextRp = $('rp-body');
+      if (nextRp) {
+        nextRp.value = replySnap.val;
+        if (replySnap.parent > 0) {
+          st.replyParent = replySnap.parent;
+          const tag = $('reply-parent-tag');
+          const clr = $('reply-parent-clear');
+          if (tag) { tag.textContent = `replying to #${replySnap.parent}`; tag.hidden = false; }
+          if (clr) clr.hidden = false;
+        }
+        if (replySnap.focused) {
+          nextRp.focus();
+          try { nextRp.setSelectionRange(replySnap.selStart, replySnap.selEnd); } catch (_) {}
+        }
+      }
+    }
+    if (!skipScroll) window.scrollTo(0, scrollY);
+  }
+
+  async function watchStagedItem(item) {
+    try {
+      const waitBehind = () => st.stageItems.some((x) => x.addr === item.addr && x.status === 'staged' && x.nonce > 0 && x.nonce < item.nonce);
+      const res = await waitTxConfirmed(item.txHash, 'circle_call', waitBehind);
+      item.status = 'confirmed';
+      item.targetEpoch = num(res?.receipt?.epoch);
+      evictCircleViews(item.circle);
+      st.balCache.delete(item.addr);
+      if (item.evictAddr) st.balCache.delete(item.evictAddr);
+      if (item.method === 'register_account') st.acctCache.clear();
+      st.stageNeedRefresh = true;
+      st.stageCircles.add(item.circle);
+      st.stageRefreshEpoch = Math.max(st.stageRefreshEpoch, item.targetEpoch);
+      if (item.method === 'register_account' || item.method === 'mod_action' || item.method === 'set_profile' || item.method === 'set_role' || item.method === 'set_ban') {
+        st.stageNeedAcctRefresh = true;
+      }
+      if (item.method === 'create_thread') st.stageSkipScroll = true;
+      item.resolve(res);
+      renderStageBar();
+      applyStagedMarkers($('app'));
+      scheduleStageRefresh();
+    } catch (err) {
+      item.status = 'failed';
+      item.error = err?.message || String(err);
+      item.reject(err);
+      renderStageBar();
+      applyStagedMarkers($('app'));
+    }
+  }
+
+  async function pumpStageSubmit() {
+    if (st.stagePumping) return;
+    st.stagePumping = true;
+    try {
+      while (true) {
+        const queued = st.stageItems.filter((x) => x.status === 'queued');
+        if (!queued.length) break;
+        const signer = st.account;
+        if (!signer.signedIn) {
+          for (const q of queued) {
+            q.status = 'failed';
+            q.error = 'signed out';
+            q.stagedReject(new Error('signed out'));
+            q.reject(new Error('signed out'));
+          }
+          renderStageBar();
+          applyStagedMarkers($('app'));
+          break;
+        }
+        const batch = queued.slice(0, 16);
+        for (const x of batch) x.status = 'submitting';
+        renderStageBar();
+        const outcomes = await submitSignedBatch(signer, batch);
+        for (const out of outcomes) {
+          const item = out.item;
+          if (out.requeue) {
+            item.status = 'queued';
+            continue;
+          }
+          if (out.ok) {
+            item.status = 'staged';
+            item.txHash = out.txHash;
+            item.nonce = out.nonce;
+            item.spendRaw = out.spendRaw;
+            item.stagedResolve(item);
+            watchStagedItem(item);
+          } else {
+            item.status = 'failed';
+            item.error = out.error || 'transaction rejected';
+            const err = new Error(item.error);
+            item.stagedReject(err);
+            item.reject(err);
+          }
+        }
+        renderStageBar();
+        applyStagedMarkers($('app'));
+      }
+    } finally {
+      st.stagePumping = false;
+      if (st.stageItems.some((x) => x.status === 'queued')) pumpStageSubmit();
+    }
+  }
+
+  function stageCircleCall(method, params, opts = {}) {
+    const cid = opts.targetCircle || st.active?.circle;
+    if (!cid) {
+      const err = new Error('no active circle');
+      flashBanner('tx-banner', err.message, 'err');
+      return null;
+    }
     if (!st.account.signedIn) {
       openAccountModal('signin');
-      throw new Error('sign in or register first');
+      return null;
     }
-    st.txBusy = true;
-    const prevFp = metaFingerprint(st.active?.meta);
-    try {
-      flashBanner('tx-banner', `Submitting ${method}...`);
-      const txHash = await submitSignedTx(st.account, cid, amountRaw, ou, 'circle_call', method, JSON.stringify(params));
-      flashBanner('tx-banner', `${method} submitted (${txHash.slice(0, 12)}...), confirming onchain...`);
-      const res = await waitTxConfirmed(txHash, 'circle_call');
-      const targetEpoch = num(res?.receipt?.epoch);
-      for (let attempt = 0; attempt < 4; attempt++) {
-        evictCircleViews(cid);
-        await walkShards(true);
-        const cur = st.shards.find((s) => s.circle === cid) || st.shards[st.shards.length - 1];
-        if (cur && ((targetEpoch > 0 && cur.meta.epoch >= targetEpoch) || metaFingerprint(cur.meta) !== prevFp)) break;
-        if (targetEpoch === 0 && attempt === 0) break;
-        await wait(300);
-      }
-      st.balCache.delete(st.account.address);
-      if (evictAddr) st.balCache.delete(evictAddr);
-      if (method === 'register_account') {
-        st.acctCache.clear();
-      }
-      const scrollY = window.scrollY;
-      flashBanner('tx-banner', `${method} confirmed onchain.`, 'ok');
-      setTimeout(() => flashBanner('tx-banner', ''), 4000);
-      const acctTask = (method === 'register_account' || method === 'mod_action' || method === 'set_profile')
-        ? refreshAccountContext()
-        : updateHeaderButton();
-      await render();
-      st.liveFp = metaFingerprint(st.active?.meta);
-      if (method !== 'create_thread') window.scrollTo(0, scrollY);
-      acctTask.catch(() => {});
-      return res;
-    } finally {
-      st.txBusy = false;
+    const actionKey = str(opts.actionKey);
+    if (actionKey) {
+      const dup = st.stageItems.find((x) => x.actionKey === actionKey && x.circle === cid && (x.status === 'queued' || x.status === 'submitting' || x.status === 'staged'));
+      if (dup) return dup;
     }
+    if (!hasActiveStage() && st.stageItems.length) {
+      st.stageItems = [];
+    }
+    let resolve;
+    let reject;
+    const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+    promise.catch(() => {});
+    let stagedResolve;
+    let stagedReject;
+    const stagedPromise = new Promise((res, rej) => { stagedResolve = res; stagedReject = rej; });
+    stagedPromise.catch(() => {});
+    const item = {
+      id: st.stageNextId++,
+      addr: st.account.address,
+      circle: cid,
+      method,
+      params,
+      amountRaw: String(opts.amountRaw || '0'),
+      ou: String(opts.ou || '10000'),
+      spendRaw: String(opts.amountRaw || '0'),
+      evictAddr: str(opts.evictAddr),
+      label: str(opts.label) || method.replace(/_/g, ' '),
+      actionKey,
+      markerSel: str(opts.markerSel),
+      markerText: str(opts.markerText),
+      status: 'queued',
+      txHash: '',
+      nonce: 0,
+      targetEpoch: 0,
+      error: '',
+      promise,
+      resolve,
+      reject,
+      stagedPromise,
+      stagedResolve,
+      stagedReject
+    };
+    st.stageItems.push(item);
+    if (st.stageItems.length > 32) {
+      const trimIdx = st.stageItems.findIndex((x) => x.status === 'confirmed' || x.status === 'failed');
+      if (trimIdx >= 0) st.stageItems.splice(trimIdx, 1);
+    }
+    renderStageBar();
+    applyStagedMarkers($('app'));
+    pumpStageSubmit();
+    return item;
+  }
+
+  async function executeCircleCall(method, params, amountRaw = '0', ou = '10000', targetCircle = null, evictAddr = '', extraOpts = {}) {
+    const item = stageCircleCall(method, params, { ...extraOpts, amountRaw, ou, targetCircle, evictAddr });
+    if (!item) throw new Error('sign in or register first');
+    return item.promise;
   }
 
   async function compressImageFile(file, maxMediaKb = 60, isE2e = false) {
@@ -1864,17 +2439,25 @@
       b64 = bytesToB64(merged);
     }
     flashBanner('tx-banner', `Uploading image onchain (${Math.round(item.bytes.length / 1024)} KB)...`);
-    const txHash = await submitSignedTx(st.account, circle, '0', 10000, 'circle_call', 'put_media', JSON.stringify([ct, b64]));
-    flashBanner('tx-banner', `Confirming onchain image (${txHash.slice(0, 12)}...)...`);
-    const { receipt } = await waitTxConfirmed(txHash, 'circle_call');
-    const evPath = Array.isArray(receipt?.events)
-      ? receipt.events.find((e) => e?.event === 'MediaAdded')?.values?.[0]
-      : '';
-    const mediaPath = typeof evPath === 'string' && /^\/kv\/\d+$/.test(evPath)
-      ? evPath
-      : (typeof receipt?.return_value === 'string' && /^\/kv\/\d+$/.test(receipt.return_value) ? receipt.return_value : '');
-    if (mediaPath) return mediaPath;
-    throw new Error('Image uploaded but receipt did not include a MediaAdded /kv/<id> event.');
+    st.directTxBusy++;
+    try {
+      const txHash = await submitSignedTx(st.account, circle, '0', 10000, 'circle_call', 'put_media', JSON.stringify([ct, b64]));
+      flashBanner('tx-banner', `Confirming onchain image (${txHash.slice(0, 12)}...)...`);
+      const { receipt } = await waitTxConfirmed(txHash, 'circle_call');
+      const evPath = Array.isArray(receipt?.events)
+        ? receipt.events.find((e) => e?.event === 'MediaAdded')?.values?.[0]
+        : '';
+      const mediaPath = typeof evPath === 'string' && /^\/kv\/\d+$/.test(evPath)
+        ? evPath
+        : (typeof receipt?.return_value === 'string' && /^\/kv\/\d+$/.test(receipt.return_value) ? receipt.return_value : '');
+      if (mediaPath) {
+        flashBanner('tx-banner', '');
+        return mediaPath;
+      }
+      throw new Error('Image uploaded but receipt did not include a MediaAdded /kv/<id> event.');
+    } finally {
+      st.directTxBusy = Math.max(0, st.directTxBusy - 1);
+    }
   }
 
   function wireImagePicker(ids, textareaId, maxMediaKb = 60, isE2e = false) {
@@ -2430,7 +3013,16 @@
           if (att) media = await uploadNativeMedia(att, route.active.circle, m.privacy_mode);
           const title = m.privacy_mode === 1 ? await e2eEncrypt(rawTitle, route.active.circle, st.account.address, 'title') : rawTitle;
           const body = m.privacy_mode === 1 ? await e2eEncrypt(rawBody, route.active.circle, st.account.address, 'body') : rawBody;
-          await executeCircleCall('create_thread', [num($('nt-cat').value), title, body, media]);
+          const item = stageCircleCall('create_thread', [num($('nt-cat').value), title, body, media], {
+            label: `new topic: ${rawTitle.slice(0, 28)}`
+          });
+          if (!item) { sBtn.disabled = false; return; }
+          await item.stagedPromise;
+          $('nt-title').value = '';
+          $('nt-body').value = '';
+          ntPicker.clear();
+          $('compose-panel').hidden = true;
+          sBtn.disabled = false;
         } catch (err) {
           flashBanner('tx-banner', err.message || String(err), 'err');
           sBtn.disabled = false;
@@ -2438,18 +3030,17 @@
       };
     }
     const app = $('app');
-    app.onclick = async (e) => {
+    app.onclick = (e) => {
       const b = e.target.closest('[data-quick-pin]');
       if (!b) return;
       const tid = num(b.getAttribute('data-quick-pin'));
       const act = b.getAttribute('data-pinned') === '1' ? 'unpin' : 'pin';
-      try {
-        b.disabled = true;
-        await executeCircleCall('mod_action', [act, tid, 0, '']);
-      } catch (err) {
-        b.disabled = false;
-        flashBanner('tx-banner', err.message || String(err), 'err');
-      }
+      stageCircleCall('mod_action', [act, tid, 0, ''], {
+        label: `${act} topic #${tid}`,
+        actionKey: `mod:${act}:${tid}:0`,
+        markerSel: `[data-quick-pin="${tid}"]`,
+        markerText: 'staged'
+      });
     };
   }
 
@@ -2748,12 +3339,16 @@
       const editSave = btn.getAttribute('data-edit-save');
       try {
         if (act === 'vote') {
-          await executeCircleCall('vote', [
-            num(btn.getAttribute('data-tt')),
-            num(btn.getAttribute('data-tid')),
-            num(btn.getAttribute('data-seq')),
-            num(btn.getAttribute('data-delta'))
-          ]);
+          const tt = num(btn.getAttribute('data-tt'));
+          const vTid = num(btn.getAttribute('data-tid'));
+          const seq = num(btn.getAttribute('data-seq'));
+          const delta = num(btn.getAttribute('data-delta'));
+          stageCircleCall('vote', [tt, vTid, seq, delta], {
+            label: `${delta > 0 ? 'upvote' : 'downvote'} ${tt === 0 ? `topic #${vTid}` : `reply #${seq}`}`,
+            actionKey: `vote:${tt}:${vTid}:${seq}:${delta}`,
+            markerSel: `button[data-act="vote"][data-tt="${tt}"][data-tid="${vTid}"][data-seq="${seq}"][data-delta="${delta}"]`,
+            markerText: delta > 0 ? 'staged ▲' : 'staged ▼'
+          });
         } else if (act === 'tip-toggle') {
           const k = `${btn.getAttribute('data-tt')}:${btn.getAttribute('data-tid')}:${btn.getAttribute('data-seq')}`;
           const box = app.querySelector(`[data-tip-box="${k}"]`);
@@ -2774,40 +3369,31 @@
             fetchBalance(st.account.address, true),
             resolveFee('circle_call', 10000, 0, false, { method: 'tip', meta: route.active.meta, payloadBytes: 16 })
           ]);
-          if (!bal || bal.raw < BigInt(micro) + BigInt(tipFee)) {
-            const errTxt = `Insufficient forum account balance (${fmtUnit(bal?.raw || 0n)}). Open your Account menu to Add ${unit}.`;
+          const availRaw = bal ? (bal.raw - pendingStageSpendRaw(st.account.address)) : 0n;
+          if (!bal || availRaw < BigInt(micro) + BigInt(tipFee)) {
+            const errTxt = `Insufficient forum account balance (${fmtUnit(availRaw > 0n ? availRaw : 0n)} available). Open your Account menu to Add ${unit}.`;
             if (msgEl) msgEl.textContent = errTxt;
             return flashBanner('tx-banner', errTxt, 'err');
           }
+          const tTt = num(btn.getAttribute('data-tt'));
+          const tTid = num(btn.getAttribute('data-tid'));
+          const tSeq = num(btn.getAttribute('data-seq'));
           const okConfirm = await openConfirmModal(`Confirm ${unit} Tip`, [
             `Amount: ${fmtUnit(micro)}`,
             `Recipient: ${postMeta?.name || shortAddr(postMeta?.author || '')} (${postMeta?.author || 'unknown'})`,
-            `Target: ${num(btn.getAttribute('data-tt')) === 0 ? `Topic #${num(btn.getAttribute('data-tid'))}` : `Reply #${num(btn.getAttribute('data-seq'))} in Topic #${num(btn.getAttribute('data-tid'))}`}`,
+            `Target: ${tTt === 0 ? `Topic #${tTid}` : `Reply #${tSeq} in Topic #${tTid}`}`,
             `Circle: ${route.active.circle}`,
             `Network fee: ${fmtUnit(tipFee)} (${tipFee} ou)`
           ], `Send ${fmtUnit(micro)}`);
           if (!okConfirm) return;
-          if (boxEl) boxEl.querySelectorAll('button').forEach((b) => { b.disabled = true; });
-          if (msgEl) msgEl.textContent = `Sending ${fmtUnit(micro)} tip onchain (waiting for epoch)...`;
-          const preNonce = bal.nonce;
-          try {
-            await executeCircleCall('tip', [
-              num(btn.getAttribute('data-tt')),
-              num(btn.getAttribute('data-tid')),
-              num(btn.getAttribute('data-seq'))
-            ], micro, tipFee, null, postMeta?.author || '');
-          } catch (err) {
-            let warn = err.message || String(err);
-            if (!err?.permanent) {
-              const afterBal = await fetchBalance(st.account.address, true).catch(() => null);
-              if (afterBal && afterBal.nonce > preNonce) {
-                warn = 'Network response was lost, but your account nonce advanced, so the tip may already have been submitted onchain. Refresh and check your balance before retrying.';
-              }
-            }
-            if (boxEl) boxEl.querySelectorAll('button').forEach((b) => { b.disabled = false; });
-            if (msgEl) msgEl.textContent = warn;
-            throw new Error(warn);
-          }
+          if (msgEl) msgEl.textContent = '';
+          if (boxEl) boxEl.hidden = true;
+          stageCircleCall('tip', [tTt, tTid, tSeq], {
+            amountRaw: micro,
+            ou: tipFee,
+            evictAddr: postMeta?.author || '',
+            label: `tip ${fmtUnit(micro, true)} to ${tTt === 0 ? `topic #${tTid}` : `reply #${tSeq}`}`
+          });
         } else if (act === 'reply-to') {
           setReplyParent(num(btn.getAttribute('data-seq')));
           $('rp-body')?.focus();
@@ -2821,6 +3407,8 @@
           const rawBody = box.querySelector('[data-edit-body]')?.value.trim() || '';
           const media = box.querySelector('[data-edit-media]')?.value.trim() || '';
           const tt = num(btn.getAttribute('data-tt'));
+          const eTid = num(btn.getAttribute('data-tid'));
+          const eSeq = num(btn.getAttribute('data-seq'));
           if (!rawBody) return flashBanner('tx-banner', 'Body cannot be empty.', 'err');
           if (m.privacy_mode !== 1) {
             const maxB = tt === 0 ? 4096 : 2048;
@@ -2835,28 +3423,42 @@
           const aadAuthor = postMeta?.author || st.account.address;
           const title = rawTitle && m.privacy_mode === 1 ? await e2eEncrypt(rawTitle, route.active.circle, aadAuthor, 'title') : rawTitle;
           const body = m.privacy_mode === 1 ? await e2eEncrypt(rawBody, route.active.circle, aadAuthor, 'body') : rawBody;
-          await executeCircleCall('edit_post', [
-            tt,
-            num(btn.getAttribute('data-tid')),
-            num(btn.getAttribute('data-seq')),
-            title, body, media
-          ]);
+          btn.disabled = true;
+          try {
+            const item = stageCircleCall('edit_post', [tt, eTid, eSeq, title, body, media], {
+              label: `edit ${tt === 0 ? `topic #${eTid}` : `reply #${eSeq}`}`,
+              actionKey: `edit:${tt}:${eTid}:${eSeq}`
+            });
+            if (!item) { btn.disabled = false; return; }
+            await item.stagedPromise;
+            if (box) box.hidden = true;
+            btn.disabled = false;
+          } catch (err) {
+            btn.disabled = false;
+            throw err;
+          }
         } else if (act === 'flag') {
           const reason = prompt('Reason for flagging this post:');
           if (!reason || !reason.trim()) return;
-          await executeCircleCall('flag', [
-            num(btn.getAttribute('data-tt')),
-            num(btn.getAttribute('data-tid')),
-            num(btn.getAttribute('data-seq')),
-            reason.trim()
-          ]);
+          const fTt = num(btn.getAttribute('data-tt'));
+          const fTid = num(btn.getAttribute('data-tid'));
+          const fSeq = num(btn.getAttribute('data-seq'));
+          stageCircleCall('flag', [fTt, fTid, fSeq, reason.trim()], {
+            label: `flag ${fTt === 0 ? `topic #${fTid}` : `reply #${fSeq}`}`,
+            actionKey: `flag:${fTt}:${fTid}:${fSeq}`,
+            markerSel: `button[data-act="flag"][data-tt="${fTt}"][data-tid="${fTid}"][data-seq="${fSeq}"]`,
+            markerText: 'staged'
+          });
         } else if (act === 'mod') {
-          await executeCircleCall('mod_action', [
-            btn.getAttribute('data-mact'),
-            num(btn.getAttribute('data-a1')),
-            num(btn.getAttribute('data-a2')),
-            ''
-          ]);
+          const mact = btn.getAttribute('data-mact');
+          const a1 = num(btn.getAttribute('data-a1'));
+          const a2 = num(btn.getAttribute('data-a2'));
+          stageCircleCall('mod_action', [mact, a1, a2, ''], {
+            label: `${mact} ${a2 ? `reply #${a2}` : `topic #${a1}`}`,
+            actionKey: `mod:${mact}:${a1}:${a2}`,
+            markerSel: `button[data-act="mod"][data-mact="${mact}"][data-a1="${a1}"][data-a2="${a2}"]`,
+            markerText: 'staged'
+          });
         }
       } catch (err) {
         flashBanner('tx-banner', err.message || String(err), 'err');
@@ -2886,8 +3488,15 @@
           if (att) media = await uploadNativeMedia(att, route.active.circle, m.privacy_mode);
           const body = m.privacy_mode === 1 ? await e2eEncrypt(rawBody, route.active.circle, st.account.address, 'body') : rawBody;
           const parent = st.replyParent || 0;
-          st.replyParent = 0;
-          await executeCircleCall('create_reply', [th.tid, parent, body, media]);
+          const item = stageCircleCall('create_reply', [th.tid, parent, body, media], {
+            label: parent > 0 ? `reply to #${parent}` : `reply in topic #${th.tid}`
+          });
+          if (!item) { rpSubmit.disabled = false; return; }
+          await item.stagedPromise;
+          $('rp-body').value = '';
+          rpPicker.clear();
+          setReplyParent(0);
+          rpSubmit.disabled = false;
         } catch (err) {
           flashBanner('tx-banner', err.message || String(err), 'err');
           rpSubmit.disabled = false;
@@ -3031,17 +3640,21 @@
       <div class="cat-bar"><span>Moderation Log</span><span>${num(ml?.total)} total</span></div>
       <div class="table-wrap"><table class="board mod-table"><thead><tr><th class="col-hide-sm">ID</th><th>Action</th><th class="col-hide-sm">Target</th><th class="col-hide-sm">Note</th><th class="col-hide-sm">Actor</th><th class="num col-ep">Epoch</th></tr></thead><tbody>${logRows}</tbody></table></div>`;
 
-    app.onclick = async (e) => {
+    app.onclick = (e) => {
       const b = e.target.closest('[data-res-flag]');
       if (!b) return;
-      try {
-        await executeCircleCall('mod_action', ['resolve', num(b.getAttribute('data-res-flag')), 0, 'resolved']);
-      } catch (err) { flashBanner('tx-banner', err.message || String(err), 'err'); }
+      const fid = num(b.getAttribute('data-res-flag'));
+      stageCircleCall('mod_action', ['resolve', fid, 0, 'resolved'], {
+        label: `resolve flag #${fid}`,
+        actionKey: `mod:resolve:${fid}:0`,
+        markerSel: `[data-res-flag="${fid}"]`,
+        markerText: 'staged'
+      });
     };
     const addM = $('mod-mem-add');
     const delM = $('mod-mem-del');
-    if (addM) addM.onclick = () => executeCircleCall('set_member', [$('mod-mem-addr').value.trim(), 1]).catch((e) => flashBanner('tx-banner', e.message, 'err'));
-    if (delM) delM.onclick = () => executeCircleCall('set_member', [$('mod-mem-addr').value.trim(), 0]).catch((e) => flashBanner('tx-banner', e.message, 'err'));
+    if (addM) addM.onclick = () => stageCircleCall('set_member', [$('mod-mem-addr').value.trim(), 1], { label: 'allow member' });
+    if (delM) delM.onclick = () => stageCircleCall('set_member', [$('mod-mem-addr').value.trim(), 0], { label: 'revoke member' });
   }
 
   function renderCircles() {
@@ -3193,19 +3806,19 @@
     $('usr-q').oninput = () => drawTable($('usr-q').value, $('usr-rf').value);
     $('usr-rf').onchange = () => drawTable($('usr-q').value, $('usr-rf').value);
 
-    app.onclick = async (e) => {
+    app.onclick = (e) => {
       const rBtn = e.target.closest('[data-role-save]');
       if (rBtn) {
         const addr = rBtn.getAttribute('data-role-save');
         const sel = app.querySelector(`[data-role-sel="${addr}"]`);
         if (!sel) return;
-        try {
-          rBtn.disabled = true;
-          await executeCircleCall('set_role', [addr, num(sel.value)]);
-        } catch (err) {
-          rBtn.disabled = false;
-          flashBanner('tx-banner', err.message || String(err), 'err');
-        }
+        const nextRole = num(sel.value);
+        stageCircleCall('set_role', [addr, nextRole], {
+          label: `set role ${shortAddr(addr)}`,
+          actionKey: `role:${addr}`,
+          markerSel: `[data-role-save="${addr}"]`,
+          markerText: 'staged'
+        });
         return;
       }
       const bBtn = e.target.closest('[data-ban-addr]');
@@ -3214,13 +3827,12 @@
         const banVal = num(bBtn.getAttribute('data-ban-val'));
         const note = prompt(banVal ? 'Optional reason for banning this user:' : 'Optional reason for unbanning this user:');
         if (note === null) return;
-        try {
-          bBtn.disabled = true;
-          await executeCircleCall('set_ban', [addr, banVal, note.trim()]);
-        } catch (err) {
-          bBtn.disabled = false;
-          flashBanner('tx-banner', err.message || String(err), 'err');
-        }
+        stageCircleCall('set_ban', [addr, banVal, note.trim()], {
+          label: `${banVal ? 'ban' : 'unban'} ${shortAddr(addr)}`,
+          actionKey: `ban:${addr}:${banVal}`,
+          markerSel: `[data-ban-addr="${addr}"]`,
+          markerText: 'staged'
+        });
       }
     };
   }
@@ -3361,13 +3973,17 @@
     $('pol-reg').oninput = syncEst;
     $('pol-post').oninput = syncEst;
 
-    app.onclick = async (e) => {
+    app.onclick = (e) => {
       const pBtn = e.target.closest('[data-adm-pin]');
       if (pBtn) {
-        try {
-          pBtn.disabled = true;
-          await executeCircleCall('mod_action', [pBtn.getAttribute('data-act'), num(pBtn.getAttribute('data-adm-pin')), 0, '']);
-        } catch (err) { pBtn.disabled = false; flashBanner('tx-banner', err.message || String(err), 'err'); }
+        const tid = num(pBtn.getAttribute('data-adm-pin'));
+        const act = pBtn.getAttribute('data-act');
+        stageCircleCall('mod_action', [act, tid, 0, ''], {
+          label: `${act} topic #${tid}`,
+          actionKey: `mod:${act}:${tid}:0`,
+          markerSel: `[data-adm-pin="${tid}"]`,
+          markerText: 'staged'
+        });
       }
     };
 
@@ -3377,7 +3993,7 @@
         const flags = ($('pol-media-on').checked ? 0 : 1) | ($('pol-reg-paused').checked ? 2 : 0) | ($('pol-ro').checked ? 4 : 0);
         try {
           polSave.disabled = true;
-          await executeCircleCall('set_policy', [
+          const item = stageCircleCall('set_policy', [
             Math.max(0, num($('pol-reg').value)),
             Math.max(0, num($('pol-post').value)),
             num($('pol-rep-topic').value),
@@ -3385,7 +4001,9 @@
             num($('pol-rep-vote').value),
             flags,
             Math.min(60, Math.max(8, num($('pol-media-kb').value, 60)))
-          ]);
+          ], { label: 'save policy', actionKey: 'set_policy' });
+          if (item) await item.stagedPromise;
+          polSave.disabled = false;
         } catch (err) {
           polSave.disabled = false;
           flashBanner('tx-banner', err.message || String(err), 'err');
@@ -3450,7 +4068,9 @@
         if (!title || !names.length) return flashBanner('tx-banner', 'Title and at least one board are required.', 'err');
         try {
           cfgSave.disabled = true;
-          await executeCircleCall('set_config', [title, desc, names.join('\n')]);
+          const item = stageCircleCall('set_config', [title, desc, names.join('\n')], { label: 'save boards', actionKey: 'set_config' });
+          if (item) await item.stagedPromise;
+          cfgSave.disabled = false;
         } catch (err) {
           cfgSave.disabled = false;
           flashBanner('tx-banner', err.message || String(err), 'err');
@@ -3460,16 +4080,13 @@
 
     const pinGo = $('adm-pin-go');
     if (pinGo) {
-      pinGo.onclick = async () => {
+      pinGo.onclick = () => {
         const tid = num($('adm-pin-sel').value);
         if (!tid) return;
-        try {
-          pinGo.disabled = true;
-          await executeCircleCall('mod_action', ['pin', tid, 0, '']);
-        } catch (err) {
-          pinGo.disabled = false;
-          flashBanner('tx-banner', err.message || String(err), 'err');
-        }
+        stageCircleCall('mod_action', ['pin', tid, 0, ''], {
+          label: `pin topic #${tid}`,
+          actionKey: `mod:pin:${tid}:0`
+        });
       };
     }
   }
@@ -4081,6 +4698,8 @@ weight: <strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.hasFunders ? '
         };
         $('ac-logout').onclick = async () => {
           st.account = { signedIn: false, handle: '', address: '', mainAddr: '', proofTx: '', verifiedMain: false, privB64: '', pubB64: '', cryptoKey: null, persist: false };
+          st.localNonce.clear();
+          clearStageBar(false);
           saveSession();
           await refreshAccountContext();
           closeAccountModal();
@@ -4490,6 +5109,7 @@ weight: <strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.hasFunders ? '
       else if (mUsr) await renderUser(mUsr[1]);
       else await renderFeed(route, -1);
       normalizeCase($('app'));
+      applyStagedMarkers($('app'));
     } catch (err) {
       $('app').innerHTML = `<div class="box">${esc(lowerText(`error loading state: ${err.message || err}`))}</div>`;
     }
@@ -4536,7 +5156,7 @@ weight: <strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.hasFunders ? '
   }
 
   async function checkLiveUpdates() {
-    if (st.liveBusy || st.txBusy || document.visibilityState !== 'visible' || !st.active?.circle) return;
+    if (st.liveBusy || isTxBusy() || document.visibilityState !== 'visible' || !st.active?.circle) return;
     const route = parseRoute();
     if (route.p === '/launch' || route.p === '/docs' || route.p === '/admin') return;
     st.liveBusy = true;

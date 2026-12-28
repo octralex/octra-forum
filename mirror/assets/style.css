@@ -118,6 +118,7 @@ td.post-body-cell { padding: 12px 14px; vertical-align: top; min-width: 0; overf
 .btn-accent.connected { background: #dcfce7; border-color: #16a34a; color: #14532d; }
 .btn-sm { padding: 2px 8px; font-size: 11px; }
 .btn-danger { background: #fee2e2; border-color: #f87171; color: #991b1b; }
+.btn-staged, .btn-staged:disabled { opacity: 1; background: #dbeafe; border-color: #60a5fa; color: #1e40af; font-weight: 600; cursor: default; }
 .box { background: var(--panel-bg); border: 1px solid var(--border); border-radius: 3px; padding: 12px 14px; margin-bottom: 12px; }
 .form-grid { display: grid; gap: 10px; }
 .form-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
@@ -131,6 +132,17 @@ td.post-body-cell { padding: 12px 14px; vertical-align: top; min-width: 0; overf
 .banner.err { background: #fee2e2; border-color: #ef4444; color: #991b1b; }
 .banner.hidden { display: none; }
 .sticky-banner { position: sticky; top: 8px; z-index: 500; box-shadow: 0 4px 14px rgba(15,23,42,0.16); }
+.stage-bar { background: #eff6ff; border: 1px solid #93c5fd; border-radius: 3px; color: #1e3a8a; padding: 8px 12px; margin-bottom: 10px; font-size: 12px; display: grid; gap: 6px; }
+.stage-bar.ok { background: #dcfce7; border-color: #22c55e; color: #14532d; }
+.stage-bar.err { background: #fee2e2; border-color: #ef4444; color: #991b1b; }
+.stage-bar.hidden { display: none; }
+.stage-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; font-weight: 600; }
+.stage-head-actions { display: flex; gap: 6px; align-items: center; }
+.stage-chips { display: flex; flex-wrap: wrap; gap: 5px; }
+.stage-chip { display: inline-flex; align-items: center; gap: 4px; background: #fff; border: 1px solid #bfdbfe; border-radius: 3px; padding: 2px 7px; font-size: 11px; color: #1e3a8a; max-width: 100%; overflow-wrap: anywhere; }
+.stage-chip.staged { background: #fef9c3; border-color: #facc15; color: #713f12; }
+.stage-chip.confirmed { background: #f0fdf4; border-color: #86efac; color: #166534; }
+.stage-chip.failed { background: #fef2f2; border-color: #fca5a5; color: #991b1b; }
 .tip-msg { font-size: 11px; margin-top: 6px; }
 .th-label { width: 190px; }
 .pager { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin: 8px 0 14px; font-size: 12px; }

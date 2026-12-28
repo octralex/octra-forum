@@ -39,12 +39,13 @@ const RPC_ALLOWED_METHODS = new Set([
   'octra_transaction',
   'contract_receipt',
   'octra_submit',
+  'octra_submitBatch',
   'octra_runtimeVersion',
   'octra_recommendedFee',
   'node_status',
   'epoch_summaries'
 ]);
-const RPC_PASS_THROUGH = new Set(['octra_submit', 'contract_receipt', 'octra_account', 'circle_asset']);
+const RPC_PASS_THROUGH = new Set(['octra_submit', 'octra_submitBatch', 'contract_receipt', 'octra_account', 'circle_asset']);
 
 function putLru(map, key, val, ttlMs, maxEntries = 64) {
   if (map.size >= maxEntries) {
@@ -316,7 +317,7 @@ async function handleRpcProxy(context, url) {
     return rpcJsonResponse({ jsonrpc: '2.0', id: reqId, error: { code: -32000, message: 'no upstream RPC configured' } }, 'BYPASS', 503);
   }
 
-  const isSubmit = method === 'octra_submit';
+  const isSubmit = method === 'octra_submit' || method === 'octra_submitBatch';
   const fresh = request.headers.get('x-fresh') === '1';
   const cacheableReq = !RPC_PASS_THROUGH.has(method) && !(fresh && method !== 'octra_transaction' && !(method === 'circle_view' && params[1] === 'get_media'));
   const cache = typeof caches !== 'undefined' ? caches.default : null;

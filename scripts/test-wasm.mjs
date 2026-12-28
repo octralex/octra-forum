@@ -864,6 +864,19 @@ test('edge /rpc proxy enforces allowlist, caches reads, uses private upstream wi
     if (body.method === 'octra_submit') {
       return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { tx_hash: 'deadbeef' } }), { status: 200 });
     }
+    if (body.method === 'octra_submitBatch') {
+      const list = Array.isArray(body.params?.[0]) ? body.params[0] : [];
+      return new Response(JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        result: {
+          total: list.length,
+          accepted: list.length,
+          rejected: 0,
+          results: list.map((tx, i) => ({ status: 'accepted', tx_hash: `batchhash${i}`, nonce: tx.nonce || i + 1 }))
+        }
+      }), { status: 200 });
+    }
     return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: {} }), { status: 200 });
   };
 
@@ -938,6 +951,20 @@ test('edge /rpc proxy enforces allowlist, caches reads, uses private upstream wi
     assert.equal(sub.status, 200);
     assert.equal(sub.headers.get('X-RPC-Cache'), 'MISS');
     assert.equal((await sub.json()).result.tx_hash, 'deadbeef');
+
+    const batch = await onRequest({
+      request: new Request('https://octra.forum/rpc', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 11, method: 'octra_submitBatch', params: [[{ nonce: 1 }, { nonce: 2 }, { nonce: 3 }]] })
+      }),
+      env
+    });
+    assert.equal(batch.status, 200);
+    assert.equal(batch.headers.get('X-RPC-Cache'), 'MISS');
+    const batchBody = await batch.json();
+    assert.equal(batchBody.result.accepted, 3);
+    assert.equal(batchBody.result.results[2].tx_hash, 'batchhash2');
   } finally {
     globalThis.fetch = origFetch;
   }
