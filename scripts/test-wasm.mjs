@@ -1013,7 +1013,6 @@ test('edge /rpc proxy enforces allowlist, caches reads, uses private upstream wi
     assert.equal(batchBody.result.results[2].tx_hash, 'batchhash2');
 
     failPrimary = false;
-    const b1Ts = Date.now();
     const b1 = await onRequest({
       request: new Request('https://octra.forum/rpc', {
         method: 'POST',
@@ -1038,25 +1037,37 @@ test('edge /rpc proxy enforces allowlist, caches reads, uses private upstream wi
     assert.equal(bFreshFail.headers.get('X-RPC-Cache'), 'ERR');
 
     failAll = false;
+    const cvTs = Date.now();
+    const cv1 = await onRequest({
+      request: new Request('https://octra.forum/rpc', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 14, method: 'circle_view', params: [CHILD, 'get_meta', []] })
+      }),
+      env
+    });
+    assert.equal(cv1.status, 200);
+    assert.equal(cv1.headers.get('X-RPC-Cache'), 'MISS');
+
     busyAll = true;
     const bFreshBusy = await onRequest({
       request: new Request('https://octra.forum/rpc', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-Fresh': '1' },
-        body: JSON.stringify({ jsonrpc: '2.0', id: 14, method: 'octra_balance', params: [ALICE] })
+        body: JSON.stringify({ jsonrpc: '2.0', id: 15, method: 'circle_view', params: [CHILD, 'get_meta', []] })
       }),
       env
     });
     assert.equal(bFreshBusy.headers.get('X-RPC-Cache'), 'MISS-ERR');
     assert.equal((await bFreshBusy.json()).error.code, -32005);
 
-    const waitStale = Math.max(0, 4100 - (Date.now() - b1Ts));
+    const waitStale = Math.max(0, 4100 - (Date.now() - cvTs));
     if (waitStale > 0) await new Promise((r) => setTimeout(r, waitStale));
     const bStale = await onRequest({
       request: new Request('https://octra.forum/rpc', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ jsonrpc: '2.0', id: 15, method: 'octra_balance', params: [ALICE] })
+        body: JSON.stringify({ jsonrpc: '2.0', id: 16, method: 'circle_view', params: [CHILD, 'get_meta', []] })
       }),
       env
     });

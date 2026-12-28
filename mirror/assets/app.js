@@ -93,6 +93,7 @@
     balCache: new Map(),
     holderCache: new Map(),
     bioCache: new Map(),
+    handleCache: new Map(),
     acctCache: new Map(),
     txProofCache: new Map(),
     txDetailCache: new Map(),
@@ -1086,6 +1087,13 @@
             }
           }
         }
+        if (snap.handles && typeof snap.handles === 'object') {
+          for (const [addr, h] of Object.entries(snap.handles)) {
+            if (CIRCLE_RE.test(addr) && typeof h === 'string' && h) {
+              st.handleCache.set(addr, h);
+            }
+          }
+        }
       }
     } catch (_) {}
   }
@@ -1141,7 +1149,11 @@
         for (const [addr, bio] of Array.from(st.bioCache.entries()).slice(-300)) {
           bios[addr] = bio;
         }
-        localStorage.setItem(snapStoreKey(), JSON.stringify({ ts: Date.now(), shards: st.shards, views, holders, lastReplies, bios }));
+        const handles = {};
+        for (const [addr, h] of Array.from(st.handleCache.entries()).slice(-300)) {
+          handles[addr] = h;
+        }
+        localStorage.setItem(snapStoreKey(), JSON.stringify({ ts: Date.now(), shards: st.shards, views, holders, lastReplies, bios, handles }));
       } catch (_) {}
     }, 500);
   }
@@ -1376,7 +1388,7 @@
     if (!key) return null;
     const now = Date.now();
     const hit = st.acctCache.get(key);
-    if (!fresh && hit && now - hit.ts < 30000) return hit.val;
+    if (!fresh && hit && now - hit.ts < 300000) return hit.val;
 
     let canonical = null;
     let hadErr = false;
@@ -1519,7 +1531,7 @@
     if (!CIRCLE_RE.test(addr || '')) return null;
     const now = Date.now();
     const hit = st.balCache.get(addr);
-    if (!fresh && hit && now - hit.ts < 30000) return hit.val;
+    if (!fresh && hit && now - hit.ts < 60000) return hit.val;
     try {
       const r = await rpcCall('octra_balance', [addr], { fresh });
       if (!r || typeof r !== 'object') return !fresh && hit ? hit.val : null;
@@ -1862,8 +1874,11 @@
   }
 
   function renderAuthorLabelSync(addr, rawName, withShort = false) {
-    const cached = CIRCLE_RE.test(addr || '') ? st.holderCache.get(addr) : null;
-    const label = cached?.safeName || (cached?.handle ? `@${cached.handle}` : str(rawName));
+    const valid = CIRCLE_RE.test(addr || '');
+    const cached = valid ? st.holderCache.get(addr) : null;
+    const dirHandle = valid ? str(st.handleCache.get(addr)) : '';
+    const handle = cached?.handle || dirHandle;
+    const label = cached?.safeName || (handle ? `@${handle}` : str(rawName));
     if (withShort) {
       return label
         ? `${esc(label)}<span class="addr-parens"> <span class="mono nowrap">(${esc(shortAddr(addr))})</span></span>`
@@ -3417,7 +3432,10 @@
           seen.add(u.addr);
           const bio = str(u.bio).trim();
           list.push({ addr: u.addr, handle: u.handle, name: u.name, bio });
-          if (u.handle) byHandle.set(u.handle.toLowerCase(), u.addr);
+          if (u.handle) {
+            byHandle.set(u.handle.toLowerCase(), u.addr);
+            st.handleCache.set(u.addr, u.handle);
+          }
           st.bioCache.set(u.addr, bio);
         }
         if (batch.length < 50 || list.length >= num(res?.total)) break;
@@ -3814,13 +3832,14 @@
           const excerpt = cleanExcerpt.length > 180 ? `${cleanExcerpt.slice(0, 180)}...` : cleanExcerpt;
           const byLabel = renderAuthorLabelSync(it.author, it.author_name, false);
           return `<tr class="${it.unread ? 'feed-row-unread' : ''}">
-            <td class="num muted">#${it.tid}${it.seq > 0 ? `:${it.seq}` : ''}</td>
+            <td class="num muted col-hide-sm">#${it.tid}${it.seq > 0 ? `:${it.seq}` : ''}</td>
             <td>
               <div class="topic-title"><a href="${esc(href)}">${esc(it.title)}</a>${pills}</div>
               <div class="topic-sub"><a href="${esc(routeHref(`${route.prefix}/c/${it.cat}`))}">${esc(cats[it.cat] || 'general')}</a> | by ${renderAvatarHtml(it.author, 'xs')}<a class="author-link" href="${esc(routeHref(`/u/${it.author}`))}" data-author-id="${esc(it.author)}" data-author-raw="${esc(it.author_name)}">${byLabel}</a></div>
+              <div class="feed-mobile-meta">#${it.tid}${it.seq > 0 ? `:${it.seq}` : ''} | epoch ${it.created}</div>
               ${excerpt ? `<div class="feed-excerpt">${esc(excerpt)}</div>` : ''}
             </td>
-            <td class="num muted nowrap">epoch ${it.created}</td>
+            <td class="num muted nowrap col-hide-sm">epoch ${it.created}</td>
           </tr>`;
         }).join('')
         : `<tr><td colspan="3" class="muted">no ${tab === 'all' ? 'activity' : tab} yet in the latest 25 topics.</td></tr>`;
@@ -3838,8 +3857,8 @@
           <button type="button" class="filter-pill${tab === 'replies' ? ' active' : ''}" data-feed-tab="replies">replies (${cntReplies})</button>
           <button type="button" class="filter-pill${tab === 'mine' ? ' active' : ''}" data-feed-tab="mine">my topics (${cntMine})</button>
         </div>
-        <div class="table-wrap"><table class="board">
-          <thead><tr><th class="num">ID</th><th>Activity</th><th class="num">Epoch</th></tr></thead>
+        <div class="table-wrap"><table class="board feed-table">
+          <thead><tr><th class="num col-hide-sm">ID</th><th>Activity</th><th class="num col-hide-sm">Epoch</th></tr></thead>
           <tbody>${rows}</tbody>
         </table></div>`;
       normalizeCase(app);
@@ -4166,24 +4185,28 @@
       const pKey = `${opts.tt}:${opts.tid}:${opts.seq}`;
       postMap.set(pKey, opts);
       const unenc = m.privacy_mode === 1 && !opts.hidden && opts.plaintext ? ' <span class="badge err">UNENCRYPTED</span>' : '';
+      const postAnchor = opts.tt === 0 ? `op-${opts.tid}` : `r-${opts.seq}`;
+      const permLabel = opts.tt === 0 ? '#op' : `#${opts.seq}`;
       return `
-      <table id="${opts.tt === 0 ? `op-${opts.tid}` : `r-${opts.seq}`}" class="post-table${opts.nested ? ' nested-reply' : ''}" data-post-key="${pKey}">
+      <table id="${postAnchor}" class="post-table${opts.nested ? ' nested-reply' : ''}" data-post-key="${pKey}">
         <colgroup><col class="col-author"><col></colgroup>
-        <tr class="post-head"><td colspan="2"><div class="post-head-flex"><span>${esc(opts.headLeft)}${unenc}</span><span>${esc(opts.headRight)}</span></div></td></tr>
+        <tr class="post-head"><td colspan="2"><div class="post-head-flex"><span>${esc(opts.headLeft)}${unenc}</span><span class="post-head-right">${opts.headRight ? `<span>${esc(opts.headRight)}</span>` : ''}<a class="post-num" href="#${postAnchor}">${permLabel}</a></span></div></td></tr>
         <tr>
           <td class="post-author">
-            <div class="post-author-id">
-              <a href="${esc(routeHref(`/u/${opts.author}`))}" aria-label="${esc(opts.name || shortAddr(opts.author))}">${renderAvatarHtml(opts.author, 'md')}</a>
-              <div class="post-author-meta">
-                <a class="uname" href="${esc(routeHref(`/u/${opts.author}`))}" data-author-id="${esc(opts.author)}" data-author-raw="${esc(opts.name)}">${renderAuthorLabelSync(opts.author, opts.name, false)}</a>
-                <div class="rank">${esc(ROLE[opts.role] || 'member')}</div>
+            <div class="post-author-wrap">
+              <div class="post-author-id">
+                <a href="${esc(routeHref(`/u/${opts.author}`))}" aria-label="${esc(opts.name || shortAddr(opts.author))}">${renderAvatarHtml(opts.author, 'md')}</a>
+                <div class="post-author-meta">
+                  <a class="uname" href="${esc(routeHref(`/u/${opts.author}`))}" data-author-id="${esc(opts.author)}" data-author-raw="${esc(opts.name)}">${renderAuthorLabelSync(opts.author, opts.name, false)}</a>
+                  <div class="rank">${esc(ROLE[opts.role] || 'member')}</div>
+                </div>
+              </div>
+              ${renderAuthorBioHtml(opts.author)}
+              <div class="post-author-side">
+                <div class="stat weight-stat">${renderWeightBadgeHtml(opts.author, 'weight: ')}</div>
+                <div class="addr" title="${esc(opts.author)}"><span class="full-only">${esc(opts.author)}</span><span class="short-only">${esc(shortAddr(opts.author))}</span></div>
               </div>
             </div>
-            ${renderAuthorBioHtml(opts.author)}
-            <div class="stat weight-stat">${renderWeightBadgeHtml(opts.author, 'weight: ')}</div>
-            <div class="stat">score: ${opts.score}</div>
-            <div class="stat"${BigInt(opts.tips) > 0n ? ` data-usd-raw="${esc(opts.tips)}" data-usd-mode="title" data-title-base="total tips received"` : ''}>tips: ${esc(fmtUnit(opts.tips))}</div>
-            <div class="addr">${esc(opts.author)}</div>
           </td>
           <td class="post-body-cell">
             <div class="post-text">${opts.hidden ? esc(opts.body) : renderPostBody(opts.body)}</div>
@@ -4251,7 +4274,7 @@
       html += buildPost({
         tt: 1, tid: th.tid, seq: r.seq, nested: r.parent > 0,
         headLeft: `Reply #${r.seq}${r.parent ? ` -> #${r.parent}` : ''} | epoch ${r.created}${r.edited ? ` (edited ${r.edited})` : ''}`,
-        headRight: `Score ${r.score}`,
+        headRight: '',
         author: r.author, name: r.author_name, role: r.author_role,
         score: r.score, tips: r.tips, body: decBody.text, rawBody: decBody.text,
         decryptOk: decBody.ok, plaintext: decBody.plaintext,
@@ -4760,7 +4783,10 @@
     const totalPages = Math.max(1, Math.ceil(total / 50));
     const users = Array.isArray(data?.users) ? data.users.map(normUser).filter(Boolean) : [];
     for (const u of users) {
-      if (CIRCLE_RE.test(u.addr)) st.bioCache.set(u.addr, str(u.bio).trim());
+      if (CIRCLE_RE.test(u.addr)) {
+        st.bioCache.set(u.addr, str(u.bio).trim());
+        if (u.handle) st.handleCache.set(u.addr, u.handle);
+      }
     }
     if (users.length) scheduleSnapSave();
 
@@ -4809,14 +4835,14 @@
             <div class="user-row-id">
               <a href="${esc(routeHref(`/u/${u.addr}`))}" aria-label="${esc(label)}">${renderAvatarHtml(u.addr, 'sm')}</a>
               <div class="user-row-meta">
-                <div class="topic-title"><a class="author-link" href="${esc(routeHref(`/u/${u.addr}`))}">${esc(label)}</a></div>
+                <div class="topic-title"><a class="author-link" href="${esc(routeHref(`/u/${u.addr}`))}">${esc(label)}</a><span class="user-mobile-role"><span class="badge ${roleCls}">${esc(roleLabel)}</span>${u.banned ? '<span class="badge err">banned</span>' : ''}</span></div>
                 ${u.bio ? `<div class="user-bio">${esc(u.bio)}</div>` : ''}
                 <div class="topic-sub">${esc(sub)}<span class="mono nowrap">${esc(shortAddr(u.addr))}</span></div>
                 <div class="user-mobile-meta">rep ${u.rep} | ${u.posts} ${u.posts === 1 ? 'post' : 'posts'} | epoch ${u.joined}</div>
               </div>
             </div>
           </td>
-          <td><span class="badge ${roleCls}">${esc(roleLabel)}</span>${u.banned ? '<span class="badge err">banned</span>' : ''}</td>
+          <td class="col-hide-sm"><span class="badge ${roleCls}">${esc(roleLabel)}</span>${u.banned ? '<span class="badge err">banned</span>' : ''}</td>
           <td>${renderWeightBadgeHtml(u.addr, '')}</td>
           <td class="num col-hide-sm">${u.rep}</td>
           <td class="num col-hide-sm">${u.posts}</td>
@@ -4840,7 +4866,7 @@
         </select>
       </div>
       <div class="table-wrap"><table class="board users-table">
-        <thead><tr><th>User</th><th>Role</th><th>Weight</th><th class="num col-hide-sm">Rep</th><th class="num col-hide-sm">Posts</th><th class="num col-hide-sm">Joined</th>${isMod ? '<th>Actions</th>' : ''}</tr></thead>
+        <thead><tr><th>User</th><th class="col-hide-sm">Role</th><th>Weight</th><th class="num col-hide-sm">Rep</th><th class="num col-hide-sm">Posts</th><th class="num col-hide-sm">Joined</th>${isMod ? '<th>Actions</th>' : ''}</tr></thead>
         <tbody id="users-tbody"></tbody>
       </table></div>
       ${totalPages > 1 ? `<div class="pager"><span>Page ${route.page} of ${totalPages}</span><div>
@@ -4912,9 +4938,9 @@
 
     const pinRowsHtml = pinned.length
       ? pinned.map((t) => `<tr>
-          <td class="num">#${t.tid}</td>
+          <td class="num col-hide-sm">#${t.tid}</td>
           <td><a href="${esc(routeHref(`${route.prefix}/t/${t.tid}`))}">${esc(t.title)}</a></td>
-          <td>${esc(cats[t.cat] || 'General')}</td>
+          <td class="col-hide-sm">${esc(cats[t.cat] || 'General')}</td>
           <td>${isAdmin ? `<button type="button" class="btn btn-sm" data-adm-pin="${t.tid}" data-act="unpin">Unpin</button>` : ''}</td>
         </tr>`).join('')
       : '<tr><td colspan="4" class="muted">No pinned topics.</td></tr>';
@@ -5000,7 +5026,7 @@
 
       <div class="cat-bar"><span>Pinned Topics</span><span>${pinned.length} / 16 pinned</span></div>
       <div class="table-wrap"><table class="board">
-        <thead><tr><th class="num">ID</th><th>Topic</th><th>Board</th><th>Action</th></tr></thead>
+        <thead><tr><th class="num col-hide-sm">ID</th><th>Topic</th><th class="col-hide-sm">Board</th><th>Action</th></tr></thead>
         <tbody>${pinRowsHtml}</tbody>
       </table></div>
       ${isAdmin && unpinned.length ? `
@@ -5581,7 +5607,7 @@
             <strong>withdraw ${esc(unit)}</strong>
             <div class="muted">send ${esc(unit)} from your forum balance to another wallet.</div>
             <div class="form-row">
-              <input id="wd-to" class="input flex-1" type="text" placeholder="destination wallet address (oct...)" value="">
+              <input id="wd-to" class="input flex-1 wd-addr-in" type="text" placeholder="destination wallet address (oct...)" value="">
               <input id="wd-amt" class="input input-inline" type="text" placeholder="amount in ${esc(unit)} (e.g. 0.5)">
               <button type="button" id="wd-go" class="btn">withdraw</button>
             </div>
@@ -6223,7 +6249,8 @@
     if (route.p === '/launch' || route.p === '/docs' || route.p === '/admin') return;
     st.liveBusy = true;
     try {
-      const freshMeta = normMeta(await view(st.active.circle, 'get_meta', [], true));
+      st.viewCache.delete(`${st.active.circle}:get_meta:[]`);
+      const freshMeta = normMeta(await view(st.active.circle, 'get_meta', [], false));
       const fp = metaFingerprint(freshMeta);
       const wasSnap = st.usingSnapshot;
       if (wasSnap) {
@@ -6261,7 +6288,7 @@
 
   function startLivePoll() {
     if (st.liveTimer) clearInterval(st.liveTimer);
-    st.liveTimer = setInterval(checkLiveUpdates, 8000);
+    st.liveTimer = setInterval(checkLiveUpdates, 20000);
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'visible') checkLiveUpdates();
     });

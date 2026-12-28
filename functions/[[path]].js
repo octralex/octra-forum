@@ -304,6 +304,7 @@ function rpcCacheTtlSec(method, params, result) {
   if (method === 'circle_view') {
     const sub = Array.isArray(params) ? String(params[1] || '') : '';
     if (sub === 'get_media') return 3600;
+    if (sub === 'get_account') return 60;
     return 4;
   }
   if (method === 'octra_transaction') {
@@ -312,7 +313,7 @@ function rpcCacheTtlSec(method, params, result) {
   if (method === 'octra_runtimeVersion') return 300;
   if (method === 'octra_recommendedFee') return 30;
   if (method === 'node_status' || method === 'epoch_summaries') return 6;
-  if (method === 'octra_balance') return 4;
+  if (method === 'octra_balance') return 15;
   if (method === 'octra_programCall') {
     return result && typeof result === 'object' && /^\d+$/.test(String(result.result ?? '')) ? 60 : 0;
   }
