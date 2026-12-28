@@ -2956,13 +2956,20 @@
       navHtml += `<a href="${esc(routeHref(`${route.prefix}/admin`))}" class="${route.p === '/admin' ? 'active' : ''}">Admin</a>`;
     }
     navHtml += '</div>';
-    if (st.shards.length > 1) {
-      navHtml += '<select id="shard-picker" class="shard-select" aria-label="Select circle">';
-      for (const s of st.shards) {
-        const sel = s.index === route.active.index ? ' selected' : '';
-        navHtml += `<option value="${s.index}"${sel}>Circle #${s.index}${s.meta.archived ? ' (archive)' : ' (active)'}</option>`;
+    if (effNav || st.shards.length > 1) {
+      navHtml += '<div class="nav-right">';
+      if (effNav) {
+        navHtml += `<a href="${esc(routeHref(`/u/${effNav}`))}" class="${route.p === `/u/${effNav}` ? 'active' : ''}">${renderAvatarHtml(effNav, 'xs')}my profile</a>`;
       }
-      navHtml += '</select>';
+      if (st.shards.length > 1) {
+        navHtml += '<select id="shard-picker" class="shard-select" aria-label="Select circle">';
+        for (const s of st.shards) {
+          const sel = s.index === route.active.index ? ' selected' : '';
+          navHtml += `<option value="${s.index}"${sel}>Circle #${s.index}${s.meta.archived ? ' (archive)' : ' (active)'}</option>`;
+        }
+        navHtml += '</select>';
+      }
+      navHtml += '</div>';
     }
     nav.innerHTML = navHtml;
     const picker = $('shard-picker');
@@ -3874,7 +3881,6 @@
       <div class="cat-bar">
         <span>${esc(heading)} (${total})</span>
         <div class="cat-bar-right">
-          ${eff ? `<a class="btn btn-sm" href="${esc(routeHref(`/u/${eff}`))}">My Profile</a>` : ''}
           ${canPost ? `<button type="button" id="toggle-compose" class="btn btn-accent btn-sm">+ New Topic</button>` : ''}
         </div>
       </div>
@@ -5291,10 +5297,11 @@
              ${st.account.handle ? '<div class="form-row"><button type="button" class="btn" id="ac-scan-funders">link wallet</button></div>' : ''}`;
         body.innerHTML = `
           <div class="acct-summary">
-            ${renderAvatarHtml(st.account.address, 'md')}
+            <a href="${esc(routeHref(`/u/${st.account.address}`))}" id="ac-prof-avatar" aria-label="my profile">${renderAvatarHtml(st.account.address, 'md')}</a>
             <div class="acct-summary-body">
               <div class="acct-summary-row"><span class="acct-summary-label">balance</span><span class="acct-summary-val">${esc(fmtUnit(holder.posterRaw))}</span><span class="muted">for fees and tips</span></div>
               <div class="acct-summary-row"><span class="acct-summary-label">weight</span><span class="acct-summary-val">${esc(fmtUnit(holder.totalRaw))}</span><span class="muted">${holder.hasFunders ? 'balance + linked wallet' : 'forum balance'}</span></div>
+              <div class="acct-summary-row"><a href="${esc(routeHref(`/u/${st.account.address}`))}" id="ac-prof-link">view public profile</a></div>
             </div>
           </div>
           <div class="acct-section">
@@ -5353,6 +5360,11 @@
           el.className = txt ? cls : '';
           el.textContent = lowerText(txt);
         };
+        const closeOnProf = () => closeAccountModal();
+        const pa = $('ac-prof-avatar');
+        const pl = $('ac-prof-link');
+        if (pa) pa.onclick = closeOnProf;
+        if (pl) pl.onclick = closeOnProf;
         normalizeCase($('wallet-modal'));
         wirePassMeter('cp-pass1', 'cp-meter', () => st.account.handle);
         const updateLinkedWallet = async (newMain, newProof) => {
