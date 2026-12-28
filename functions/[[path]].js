@@ -294,8 +294,7 @@ function rpcCacheTtlSec(method, params, result) {
   if (method === 'circle_view') {
     const sub = Array.isArray(params) ? String(params[1] || '') : '';
     if (sub === 'get_media') return 3600;
-    if (sub === 'get_meta') return 4;
-    return 8;
+    return 4;
   }
   if (method === 'octra_transaction') {
     return result && result.status === 'confirmed' ? 3600 : 0;
@@ -307,16 +306,15 @@ function rpcCacheTtlSec(method, params, result) {
   return 0;
 }
 
-function rpcJsonResponse(bodyObj, cacheStatus = 'BYPASS', status = 200) {
-  return new Response(JSON.stringify(bodyObj), {
-    status,
-    headers: {
-      'Content-Type': 'application/json; charset=utf-8',
-      'Cache-Control': 'no-store',
-      'X-Content-Type-Options': 'nosniff',
-      'X-RPC-Cache': cacheStatus
-    }
-  });
+function rpcJsonResponse(bodyObj, cacheStatus = 'BYPASS', status = 200, fetchedAt = 0) {
+  const headers = {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+    'X-RPC-Cache': cacheStatus
+  };
+  if (fetchedAt > 0) headers['X-RPC-Fetched'] = String(fetchedAt);
+  return new Response(JSON.stringify(bodyObj), { status, headers });
 }
 
 async function handleRpcProxy(context, url) {
@@ -361,7 +359,7 @@ async function handleRpcProxy(context, url) {
     if (rawMem) {
       const now = Date.now();
       if (cacheableReq && now < rawMem.exp) {
-        return rpcJsonResponse({ jsonrpc: '2.0', id: reqId, result: rawMem.result }, 'HIT-MEM');
+        return rpcJsonResponse({ jsonrpc: '2.0', id: reqId, result: rawMem.result }, 'HIT-MEM', 200, rawMem.fetchedAt || 0);
       }
       if (now < rawMem.staleExp) staleEntry = rawMem;
     }
@@ -372,15 +370,17 @@ async function handleRpcProxy(context, url) {
           const parsed = await edgeHit.json();
           if (parsed && 'result' in parsed) {
             const ttl = rpcCacheTtlSec(method, params, parsed.result);
+            const now = Date.now();
+            const fAt = Number(parsed.fetchedAt || 0) || now;
             if (ttl > 0) {
-              const now = Date.now();
+              const remMs = Math.max(500, (ttl * 1000) - Math.max(0, now - fAt));
               if (memRpcCache.size >= 256) {
                 const first = memRpcCache.keys().next().value;
                 if (first !== undefined) memRpcCache.delete(first);
               }
-              memRpcCache.set(memKey, { exp: now + ttl * 1000, staleExp: now + Math.max(ttl, 60) * 1000, result: parsed.result });
+              memRpcCache.set(memKey, { exp: now + remMs, staleExp: now + Math.max(ttl, 60) * 1000, fetchedAt: fAt, result: parsed.result });
             }
-            return rpcJsonResponse({ jsonrpc: '2.0', id: reqId, result: parsed.result }, 'HIT-EDGE');
+            return rpcJsonResponse({ jsonrpc: '2.0', id: reqId, result: parsed.result }, 'HIT-EDGE', 200, fAt);
           }
         } catch (_) {}
       }
@@ -390,27 +390,27 @@ async function handleRpcProxy(context, url) {
   const fwdBody = JSON.stringify({ jsonrpc: '2.0', id: 1, method, params });
   const up = await rpcPostUpstream(targets, fwdBody, { isSubmit, timeoutMs: isSubmit ? 12000 : 4500 });
   if (!up.ok) {
-    if (!fresh && staleEntry) return rpcJsonResponse({ jsonrpc: '2.0', id: reqId, result: staleEntry.result }, 'STALE');
+    if (!fresh && staleEntry) return rpcJsonResponse({ jsonrpc: '2.0', id: reqId, result: staleEntry.result }, 'STALE', 200, staleEntry.fetchedAt || 0);
     return rpcJsonResponse({ jsonrpc: '2.0', id: reqId, error: up.error }, 'ERR', 502);
   }
   const data = up.data;
   if (data.error) {
     if (!fresh && staleEntry && (data.error.code === -32005 || data.error.code === -32012)) {
-      return rpcJsonResponse({ jsonrpc: '2.0', id: reqId, result: staleEntry.result }, 'STALE');
+      return rpcJsonResponse({ jsonrpc: '2.0', id: reqId, result: staleEntry.result }, 'STALE', 200, staleEntry.fetchedAt || 0);
     }
     return rpcJsonResponse({ jsonrpc: '2.0', id: reqId, error: data.error }, 'MISS-ERR');
   }
 
+  const now = Date.now();
   const ttl = rpcCacheTtlSec(method, params, data.result);
   if (ttl > 0 && memKey) {
-    const now = Date.now();
     if (memRpcCache.size >= 256) {
       const first = memRpcCache.keys().next().value;
       if (first !== undefined) memRpcCache.delete(first);
     }
-    memRpcCache.set(memKey, { exp: now + ttl * 1000, staleExp: now + Math.max(ttl, 60) * 1000, result: data.result });
+    memRpcCache.set(memKey, { exp: now + ttl * 1000, staleExp: now + Math.max(ttl, 60) * 1000, fetchedAt: now, result: data.result });
     if (cache && edgeKey) {
-      const putRes = new Response(JSON.stringify({ result: data.result }), {
+      const putRes = new Response(JSON.stringify({ result: data.result, fetchedAt: now }), {
         status: 200,
         headers: { 'Content-Type': 'application/json', 'Cache-Control': `public, max-age=${ttl}` }
       });
@@ -419,7 +419,7 @@ async function handleRpcProxy(context, url) {
       else await p.catch(() => {});
     }
   }
-  return rpcJsonResponse({ jsonrpc: '2.0', id: reqId, result: data.result }, 'MISS');
+  return rpcJsonResponse({ jsonrpc: '2.0', id: reqId, result: data.result }, 'MISS', 200, now);
 }
 
 async function rpcViewJson(rpcUrls, circle, method, params = [], timeoutMs = 3000) {

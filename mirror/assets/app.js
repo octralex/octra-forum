@@ -86,6 +86,8 @@
     viewCache: new Map(),
     mediaCache: new Map(),
     circleFp: new Map(),
+    circleFreshUntil: new Map(),
+    circleMetaFetchedAt: new Map(),
     balCache: new Map(),
     acctCache: new Map(),
     txProofCache: new Map(),
@@ -1006,7 +1008,7 @@
   const viewInflight = new Map();
   const TX_STORE_KEY = 'octra_forum_tx_v1';
   const MEDIA_STORE_KEY = 'octra_forum_media_v1';
-  const snapStoreKey = () => `octra_forum_snap_v1:${st.rootCircle}`;
+  const snapStoreKey = () => `octra_forum_snap_v2:${st.rootCircle}`;
   let snapSaveTimer = null;
 
   function loadPersistentCaches() {
@@ -1027,9 +1029,14 @@
       }
     } catch (_) {}
     try {
+      try { localStorage.removeItem(`octra_forum_snap_v1:${st.rootCircle}`); } catch (_) {}
       const snap = JSON.parse(localStorage.getItem(snapStoreKey()) || 'null');
       if (snap && Array.isArray(snap.shards) && snap.shards.length && snap.views && typeof snap.views === 'object') {
         const now = Date.now();
+        for (const s of snap.shards) {
+          const fp = metaFingerprint(s?.meta);
+          if (s?.circle && fp) st.circleFp.set(s.circle, fp);
+        }
         for (const [k, entry] of Object.entries(snap.views)) {
           if (entry && 'val' in entry) st.viewCache.set(k, { ts: num(entry.ts, now), fp: str(entry.fp), val: entry.val });
         }
@@ -1082,14 +1089,21 @@
   }
 
   function evictCircleViews(circle = '') {
+    const until = Date.now() + 10000;
     if (!circle) {
       st.viewCache.clear();
+      st.lastReplyCache.clear();
+      for (const s of st.shards) if (s?.circle) st.circleFreshUntil.set(s.circle, until);
       return;
     }
+    st.circleFreshUntil.set(circle, until);
     const pref = `${circle}:`;
     const rPref = `raw:${circle}:`;
     for (const k of Array.from(st.viewCache.keys())) {
       if (k.startsWith(pref) || k.startsWith(rPref)) st.viewCache.delete(k);
+    }
+    for (const k of Array.from(st.lastReplyCache.keys())) {
+      if (k.startsWith(pref)) st.lastReplyCache.delete(k);
     }
   }
 
@@ -1173,6 +1187,10 @@
             throw perm;
           }
           st.rpcIdx = idx;
+          if (opts?.meta) {
+            opts.meta.fetchedAt = Number(res.headers.get('x-rpc-fetched') || 0);
+            opts.meta.cache = res.headers.get('x-rpc-cache') || '';
+          }
           return data.result;
         } catch (err) {
           if (err?.permanent) throw err;
@@ -1211,11 +1229,19 @@
     const hit = st.viewCache.get(key);
     const curFp = st.circleFp.get(circle) || '';
     const ttl = num(st.cfg?.cache_ttl_ms, 30000);
-    if (!fresh && hit && ((curFp && hit.fp === curFp) || now - hit.ts < ttl)) return hit.val;
+    const fpMismatch = Boolean(curFp && hit && hit.fp && hit.fp !== curFp);
+    const isArchived = st.shards.some((s) => s.circle === circle && s.meta?.archived);
+    if (!fresh && hit && !fpMismatch && ((isArchived && curFp && hit.fp === curFp) || now - hit.ts < ttl)) return hit.val;
     if (!fresh && viewInflight.has(key)) return viewInflight.get(key);
+    const useFresh = fresh || Date.now() < (st.circleFreshUntil.get(circle) || 0);
     const p = runCircleViewQueued(circle, async () => {
       try {
-        const r = await rpcCall('circle_view', [circle, method, params], { fresh });
+        const rpcMeta = {};
+        let r = await rpcCall('circle_view', [circle, method, params], { fresh: useFresh, meta: rpcMeta });
+        const metaTs = st.circleMetaFetchedAt.get(circle) || 0;
+        if (!useFresh && metaTs > 0 && rpcMeta.fetchedAt > 0 && rpcMeta.fetchedAt < metaTs) {
+          r = await rpcCall('circle_view', [circle, method, params], { fresh: true, meta: rpcMeta });
+        }
         const raw = r && typeof r === 'object' && 'result' in r ? r.result : r;
         st.viewCache.set(key, { ts: Date.now(), fp: st.circleFp.get(circle) || curFp, val: raw });
         return raw;
@@ -1234,16 +1260,27 @@
     const hit = st.viewCache.get(key);
     const curFp = st.circleFp.get(circle) || '';
     const ttl = num(st.cfg?.cache_ttl_ms, 30000);
-    const immutableByFp = method !== 'get_meta' && Boolean(curFp && hit && hit.fp === curFp);
-    if (!fresh && hit && (immutableByFp || now - hit.ts < ttl)) return hit.val;
+    const fpMismatch = Boolean(curFp && hit && hit.fp && hit.fp !== curFp);
+    const isArchived = st.shards.some((s) => s.circle === circle && s.meta?.archived);
+    const immutableByFp = method !== 'get_meta' && isArchived && Boolean(curFp && hit && hit.fp === curFp);
+    if (!fresh && hit && !fpMismatch && (immutableByFp || now - hit.ts < ttl)) return hit.val;
     if (!fresh && viewInflight.has(key)) return viewInflight.get(key);
+    const useFresh = fresh || (method !== 'get_media' && Date.now() < (st.circleFreshUntil.get(circle) || 0));
     const p = runCircleViewQueued(circle, async () => {
       try {
-        const r = await rpcCall('circle_view', [circle, method, params], { fresh });
+        const rpcMeta = {};
+        let r = await rpcCall('circle_view', [circle, method, params], { fresh: useFresh, meta: rpcMeta });
+        if (method !== 'get_meta' && method !== 'get_media' && !useFresh) {
+          const metaTs = st.circleMetaFetchedAt.get(circle) || 0;
+          if (metaTs > 0 && rpcMeta.fetchedAt > 0 && rpcMeta.fetchedAt < metaTs) {
+            r = await rpcCall('circle_view', [circle, method, params], { fresh: true, meta: rpcMeta });
+          }
+        }
         const raw = r && typeof r === 'object' && 'result' in r ? r.result : r;
         const val = typeof raw === 'string' ? JSON.parse(raw) : raw;
         let fp = st.circleFp.get(circle) || curFp;
         if (method === 'get_meta' && val && typeof val === 'object') {
+          if (rpcMeta.fetchedAt > 0) st.circleMetaFetchedAt.set(circle, rpcMeta.fetchedAt);
           const nextFp = metaFingerprint(normMeta(val));
           if (fp && nextFp && fp !== nextFp) evictCircleViews(circle);
           if (nextFp) { st.circleFp.set(circle, nextFp); fp = nextFp; }

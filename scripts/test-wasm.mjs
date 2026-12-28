@@ -931,6 +931,8 @@ test('edge /rpc proxy enforces allowlist, caches reads, uses private upstream wi
     });
     assert.equal(r1.status, 200);
     assert.equal(r1.headers.get('X-RPC-Cache'), 'MISS');
+    const r1Fetched = Number(r1.headers.get('X-RPC-Fetched') || 0);
+    assert.ok(r1Fetched > 0, 'MISS should report X-RPC-Fetched timestamp');
     assert.equal((await r1.json()).id, 7);
     assert.equal(calls.length, 1);
     assert.equal(calls[0].url, 'https://rpc.example.internal/rpc');
@@ -946,8 +948,22 @@ test('edge /rpc proxy enforces allowlist, caches reads, uses private upstream wi
     });
     assert.equal(r2.status, 200);
     assert.equal(r2.headers.get('X-RPC-Cache'), 'HIT-MEM');
+    assert.equal(Number(r2.headers.get('X-RPC-Fetched') || 0), r1Fetched);
     assert.equal((await r2.json()).id, 8);
     assert.equal(calls.length, 1);
+
+    const r2Fresh = await onRequest({
+      request: new Request('https://octra.forum/rpc', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Fresh': '1' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 81, method: 'circle_view', params: [CHILD, 'get_boards', []] })
+      }),
+      env
+    });
+    assert.equal(r2Fresh.status, 200);
+    assert.equal(r2Fresh.headers.get('X-RPC-Cache'), 'MISS');
+    assert.ok(Number(r2Fresh.headers.get('X-RPC-Fetched') || 0) >= r1Fetched);
+    assert.equal(calls.length, 2);
 
     failPrimary = true;
     const r3 = await onRequest({
