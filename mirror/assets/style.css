@@ -380,6 +380,8 @@ tr.active-board td { background: var(--active-board-bg) !important; }
 .hidden-post-bar { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; padding: 6px 10px; margin-bottom: 8px; background: var(--stripe-bg); border: 1px dashed var(--border); border-radius: 3px; font-size: 11px; color: var(--muted); }
 table.post-table.nested-reply { margin-left: 24px; width: calc(100% - 24px); border-left: 3px solid var(--border); }
 @media (max-width: 720px) {
+  .forum-nav { justify-content: flex-start; gap: 6px 12px; }
+  .forum-nav .nav-links, .forum-nav .nav-right { display: contents; }
   table.post-table, table.post-table tbody, table.post-table tr, table.post-table td { display: block; width: 100%; }
   table.post-table colgroup { display: none; }
   td.post-author { border-right: none; border-bottom: 1px solid var(--border-soft); width: 100%; }
@@ -392,7 +394,7 @@ table.post-table.nested-reply { margin-left: 24px; width: calc(100% - 24px); bor
   .header-tools { width: 100%; }
   .search-form { flex: 1; min-width: 0; }
   .search-form input { width: 100%; min-width: 0; }
-  .forum-nav .nav-links { gap: 6px 10px; }
+  .forum-nav { gap: 6px 10px; }
   table.board th, table.board td { padding: 7px 8px; }
   table.board th.col-hide-sm, table.board td.col-hide-sm { display: none; }
   table.boards-table { table-layout: fixed; }
