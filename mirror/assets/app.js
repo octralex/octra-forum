@@ -2166,7 +2166,7 @@
         <span>|</span>
         <a href="/agent.json">agent.json</a>
       </div>
-      <div class="footer-disc">reading <span class="mono">${esc(route.active.circle)}</span> directly via JSON-RPC | ${esc(lowerText(disc))}</div>`;
+      <div class="footer-disc">reading <span class="mono nowrap" title="${esc(route.active.circle)}"><span class="full-only">${esc(route.active.circle)}</span><span class="short-only">${esc(shortAddr(route.active.circle))}</span></span> directly via JSON-RPC | ${esc(lowerText(disc))}</div>`;
     normalizeCase($('forum-nav'));
     normalizeCase($('stats-strip'));
     normalizeCase($('forum-footer'));
@@ -2504,8 +2504,8 @@
         idx: i,
         ep,
         html: `<tr class="${cat === i ? 'active-board' : ''}" data-board-row="${i}" data-board-epoch="${ep}">
-        <td class="board-name"><a href="${esc(routeHref(`${route.prefix}/c/${i}`))}">${esc(cats[i])}</a></td>
-        <td class="num">${cnt}</td>
+        <td class="board-name"><a href="${esc(routeHref(`${route.prefix}/c/${i}`))}">${esc(cats[i])}</a><div class="board-mobile-count">${cnt} ${cnt === 1 ? 'topic' : 'topics'}</div></td>
+        <td class="num col-hide-sm">${cnt}</td>
         <td data-board-latest="${i}">${lastHtml}</td>
       </tr>`
       });
@@ -2519,7 +2519,7 @@
         </div>
       </div>
       <div class="table-wrap"><table class="board boards-table">
-        <thead><tr><th>Board</th><th class="num">Topics</th><th>Latest Activity</th></tr></thead>
+        <thead><tr><th>Board</th><th class="num col-hide-sm">Topics</th><th>Latest Activity</th></tr></thead>
         <tbody id="boards-tbody">${bItems.map((x) => x.html).join('')}</tbody>
       </table></div>`;
 
@@ -2991,17 +2991,30 @@
         const ftid = num(f.tid);
         const fseq = num(f.seq);
         return `<tr>
-          <td>#${fid}</td>
-          <td>${esc(FLAG_ST[fst] || fst)}</td>
-          <td>${ftt === 0 ? 'Topic' : 'Reply'} #${ftid}${fseq ? `:${fseq}` : ''}</td>
+          <td class="col-hide-sm">#${fid}</td>
+          <td class="col-hide-sm">${esc(FLAG_ST[fst] || fst)}</td>
+          <td>${ftt === 0 ? 'Topic' : 'Reply'} #${ftid}${fseq ? `:${fseq}` : ''}<div class="mod-mobile-meta">#${fid} | ${esc(FLAG_ST[fst] || fst)} | by <span class="mono nowrap">${esc(shortAddr(str(f.reporter)))}</span></div></td>
           <td>${esc(str(f.reason))}</td>
-          <td class="mono">${esc(shortAddr(str(f.reporter)))}</td>
+          <td class="mono nowrap col-hide-sm">${esc(shortAddr(str(f.reporter)))}</td>
           ${isMod ? `<td>${fst === 0 ? `<button type="button" class="btn btn-sm" data-res-flag="${fid}">Resolve</button>` : ''}</td>` : ''}
         </tr>`;
       }).join('')
       : `<tr><td colspan="${isMod ? 6 : 5}" class="muted">No flags.</td></tr>`;
     const logRows = logs.length
-      ? logs.map((l) => `<tr><td>#${num(l.mid)}</td><td>${esc(str(l.action))}</td><td class="mono">${esc(str(l.target))}</td><td>${esc(str(l.note))}</td><td class="mono">${esc(shortAddr(str(l.actor)))}</td><td class="num">${num(l.epoch)}</td></tr>`).join('')
+      ? logs.map((l) => {
+        const tgt = str(l.target);
+        const note = str(l.note);
+        const isAddr = ADDR_RE.test(tgt);
+        const tgtMob = isAddr ? shortAddr(tgt) : tgt;
+        return `<tr>
+          <td class="col-hide-sm">#${num(l.mid)}</td>
+          <td>${esc(str(l.action))}<div class="mod-mobile-meta">#${num(l.mid)}${tgtMob ? ` | <span class="mono${isAddr ? ' nowrap' : ''}">${esc(tgtMob)}</span>` : ''}${note ? ` | ${esc(note)}` : ''} | by <span class="mono nowrap">${esc(shortAddr(str(l.actor)))}</span></div></td>
+          <td class="mono col-hide-sm">${esc(tgt)}</td>
+          <td class="col-hide-sm">${esc(note)}</td>
+          <td class="mono nowrap col-hide-sm">${esc(shortAddr(str(l.actor)))}</td>
+          <td class="num col-ep">${num(l.epoch)}</td>
+        </tr>`;
+      }).join('')
       : '<tr><td colspan="6" class="muted">No moderation actions recorded.</td></tr>';
     app.innerHTML = `
       ${isAdmin && !route.active.meta.archived ? `
@@ -3014,9 +3027,9 @@
         </div>
       </div>` : ''}
       <div class="cat-bar"><span>Flags (Circle #${route.active.index})</span><span>${num(fl?.total)} total</span></div>
-      <div class="table-wrap"><table class="board"><thead><tr><th>ID</th><th>Status</th><th>Target</th><th>Reason</th><th>Reporter</th>${isMod ? '<th>Action</th>' : ''}</tr></thead><tbody>${flagRows}</tbody></table></div>
+      <div class="table-wrap"><table class="board"><thead><tr><th class="col-hide-sm">ID</th><th class="col-hide-sm">Status</th><th>Target</th><th>Reason</th><th class="col-hide-sm">Reporter</th>${isMod ? '<th>Action</th>' : ''}</tr></thead><tbody>${flagRows}</tbody></table></div>
       <div class="cat-bar"><span>Moderation Log</span><span>${num(ml?.total)} total</span></div>
-      <div class="table-wrap"><table class="board"><thead><tr><th>ID</th><th>Action</th><th>Target</th><th>Note</th><th>Actor</th><th class="num">Epoch</th></tr></thead><tbody>${logRows}</tbody></table></div>`;
+      <div class="table-wrap"><table class="board mod-table"><thead><tr><th class="col-hide-sm">ID</th><th>Action</th><th class="col-hide-sm">Target</th><th class="col-hide-sm">Note</th><th class="col-hide-sm">Actor</th><th class="num col-ep">Epoch</th></tr></thead><tbody>${logRows}</tbody></table></div>`;
 
     app.onclick = async (e) => {
       const b = e.target.closest('[data-res-flag]');
@@ -3035,17 +3048,20 @@
     const rows = st.shards.map((s) => {
       const pct = Math.min(100, Math.round((s.meta.kv_bytes / 33554432) * 1000) / 10);
       return `<tr>
-        <td class="num">#${s.index}</td>
-        <td><a href="${esc(routeHref(s.index === st.shards[st.shards.length - 1].index ? '/' : `/s/${s.index}/`))}" class="mono nowrap"><span class="full-only">${esc(s.circle)}</span><span class="short-only">${esc(shortAddr(s.circle))}</span></a></td>
+        <td class="num col-hide-sm">#${s.index}</td>
+        <td>
+          <a href="${esc(routeHref(s.index === st.shards[st.shards.length - 1].index ? '/' : `/s/${s.index}/`))}" class="mono nowrap"><span class="full-only">${esc(s.circle)}</span><span class="short-only">${esc(shortAddr(s.circle))}</span></a>
+          <div class="circle-mobile-meta">#${s.index} | ${s.meta.thread_count} ${s.meta.thread_count === 1 ? 'topic' : 'topics'} | ${s.meta.post_count} ${s.meta.post_count === 1 ? 'reply' : 'replies'} | ${s.meta.kv_entries} (${pct}%)</div>
+        </td>
         <td>${s.meta.archived ? '<span class="badge arch">ARCHIVED</span>' : '<span class="badge ok">ACTIVE</span>'}</td>
-        <td class="num">${s.meta.thread_count}</td>
-        <td class="num">${s.meta.post_count}</td>
-        <td class="num">${s.meta.kv_entries} (${pct}%)</td>
+        <td class="num col-hide-sm">${s.meta.thread_count}</td>
+        <td class="num col-hide-sm">${s.meta.post_count}</td>
+        <td class="num col-hide-sm">${s.meta.kv_entries} (${pct}%)</td>
       </tr>`;
     }).join('');
     $('app').innerHTML = `
       <div class="cat-bar"><span>Linked Circles</span><span>${st.shards.length} ${st.shards.length === 1 ? 'circle' : 'circles'}</span></div>
-      <div class="table-wrap"><table class="board circles-table"><thead><tr><th class="num">#</th><th>Circle ID</th><th>Status</th><th class="num">Topics</th><th class="num">Replies</th><th class="num">Storage</th></tr></thead><tbody>${rows}</tbody></table></div>`;
+      <div class="table-wrap"><table class="board circles-table"><thead><tr><th class="num col-hide-sm">#</th><th>Circle ID</th><th>Status</th><th class="num col-hide-sm">Topics</th><th class="num col-hide-sm">Replies</th><th class="num col-hide-sm">Storage</th></tr></thead><tbody>${rows}</tbody></table></div>`;
   }
 
   async function renderSearch(route, q) {

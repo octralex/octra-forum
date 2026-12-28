@@ -57,7 +57,7 @@ table.kv-table td { overflow-wrap: anywhere; word-break: break-word; }
 .topic-title { font-weight: 600; font-size: 13px; display: flex; align-items: center; flex-wrap: wrap; gap: 5px; }
 .topic-title .badge { margin-left: 0; }
 .topic-sub { color: var(--muted); font-size: 12px; margin-top: 3px; word-break: break-word; line-height: 1.6; }
-.topic-mobile-meta, .user-mobile-meta, .short-only { display: none; }
+.topic-mobile-meta, .user-mobile-meta, .board-mobile-count, .circle-mobile-meta, .mod-mobile-meta, .short-only { display: none; }
 .btn-pin-quick { margin-left: auto; padding: 1px 7px; font-size: 10px; line-height: 1.35; font-weight: 600; color: var(--muted); background: #f8fafc; border-color: var(--border-soft); }
 .btn-pin-quick:hover { color: #1e3557; border-color: var(--border); background: var(--bar-bg); }
 .badge { display: inline-block; background: #e2e8f0; border: 1px solid var(--border); color: #1e3557; font-size: 10px; font-weight: 600; padding: 1px 5px; margin-left: 5px; border-radius: 3px; vertical-align: middle; white-space: nowrap; }
@@ -199,18 +199,18 @@ table.post-table.nested-reply { margin-left: 24px; width: calc(100% - 24px); bor
   .search-form input { width: 100%; min-width: 0; }
   .forum-nav .nav-links { gap: 6px 10px; }
   table.board th, table.board td { padding: 7px 8px; }
+  table.board th.col-hide-sm, table.board td.col-hide-sm { display: none; }
   table.boards-table { table-layout: fixed; }
-  table.boards-table th:nth-child(1), table.boards-table td:nth-child(1) { width: 98px; word-break: break-word; }
-  table.boards-table th:nth-child(2), table.boards-table td:nth-child(2) { width: 52px; }
+  table.boards-table th:nth-child(1), table.boards-table td:nth-child(1) { width: 128px; overflow-wrap: break-word; }
   .addr-parens { display: none; }
   table.topics-table { table-layout: fixed; }
   table.topics-table th:nth-child(1), table.topics-table td:nth-child(1),
   table.topics-table th:nth-child(3), table.topics-table td:nth-child(3),
   table.topics-table th:nth-child(4), table.topics-table td:nth-child(4) { display: none; }
   table.topics-table th:nth-child(5), table.topics-table td:nth-child(5) { width: 108px; }
-  .topic-mobile-meta { display: block; color: var(--muted); font-size: 11px; margin-top: 3px; }
-  table.users-table th.col-hide-sm, table.users-table td.col-hide-sm { display: none; }
-  .user-mobile-meta { display: block; color: var(--muted); font-size: 11px; margin-top: 2px; }
+  table.mod-table { table-layout: fixed; }
+  table.mod-table th.col-ep, table.mod-table td.col-ep { width: 84px; }
+  .topic-mobile-meta, .user-mobile-meta, .board-mobile-count, .circle-mobile-meta, .mod-mobile-meta { display: block; color: var(--muted); font-size: 11px; font-weight: 400; margin-top: 2px; }
   table.kv-table, table.kv-table tbody, table.kv-table tr, table.kv-table th, table.kv-table td { display: block; width: 100%; }
   table.kv-table th { border-bottom: none; padding: 5px 9px; font-size: 11px; }
   table.kv-table td { padding: 6px 9px 9px; }
