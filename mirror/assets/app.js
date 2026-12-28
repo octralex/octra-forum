@@ -887,7 +887,7 @@
 
   let rpcInFlight = 0;
   const rpcWaiters = [];
-  const MAX_RPC_CONC = 4;
+  const MAX_RPC_CONC = 3;
   async function acquireRpcSlot() {
     if (rpcInFlight < MAX_RPC_CONC) { rpcInFlight++; return; }
     await new Promise((r) => rpcWaiters.push(r));
@@ -1000,12 +1000,13 @@
     if (!fresh && hit && now - hit.ts < 30000) return hit.val;
 
     let canonical = null;
+    let hadErr = false;
     if (CIRCLE_RE.test(trimmed)) {
       for (let i = st.shards.length - 1; i >= 0; i--) {
         try {
           const acc = await view(st.shards[i].circle, 'get_account', [trimmed], fresh);
           if (acc && acc.exists) { canonical = acc; break; }
-        } catch (_) {}
+        } catch (_) { hadErr = true; }
       }
     } else {
       for (let i = 0; i < st.shards.length; i++) {
@@ -1024,10 +1025,10 @@
             }
             break;
           }
-        } catch (_) {}
+        } catch (_) { hadErr = true; }
       }
     }
-    st.acctCache.set(key, { ts: now, val: canonical });
+    if (canonical || !hadErr) st.acctCache.set(key, { ts: now, val: canonical });
     return canonical;
   }
 
@@ -1091,13 +1092,14 @@
     if (st.txProofCache.has(key)) return st.txProofCache.get(key);
     try {
       const tx = await fetchTxDetail(acc.proof_tx);
+      if (!tx || !tx.status) return false;
       const ok = Boolean(
-        tx && tx.status === 'confirmed' &&
+        tx.status === 'confirmed' &&
         tx.from === acc.main_addr &&
         tx.to === acc.poster &&
         BigInt(bigStr(tx.amount_raw)) > 0n
       );
-      st.txProofCache.set(key, ok);
+      if (tx.status === 'confirmed') st.txProofCache.set(key, ok);
       return ok;
     } catch (_) {
       return false;
