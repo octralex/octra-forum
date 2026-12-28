@@ -1406,12 +1406,13 @@
     const txs = [...(acctInfo?.recent_txs || [])].sort((a, b) => num(b.epoch) - num(a.epoch));
     const seen = new Set();
     const out = [];
+    const minRaw = 10n ** BigInt(Math.max(0, num(st.cfg?.unit_decimals, 6)));
     for (const t of txs) {
       const full = await fetchTxDetail(t.hash);
       if (!full || full.status !== 'confirmed' || full.op_type !== 'standard' || full.to !== addr) continue;
       if (!CIRCLE_RE.test(full.from || '') || full.from === addr || shardSet.has(full.from)) continue;
       const amt = BigInt(bigStr(full.amount_raw));
-      if (amt >= 100000n && !seen.has(full.from)) {
+      if (amt >= minRaw && !seen.has(full.from)) {
         seen.add(full.from);
         const bal = await fetchBalance(full.from).catch(() => null);
         out.push({
@@ -4694,10 +4695,6 @@
       if (st.account.signedIn) {
         $('wm-title').textContent = st.account.handle ? `account @${st.account.handle}` : 'forum account';
         const holder = await resolveHolderInfo(st.account.address, true, true);
-        const warnThreshold = 5n * (10n ** BigInt(Math.max(0, num(st.cfg?.unit_decimals, 6))));
-        const balWarnHtml = holder.posterRaw >= warnThreshold
-          ? `<div class="banner">your forum wallet holds ${esc(fmtUnit(holder.posterRaw))}. keep only small amounts here for fees and tips, and withdraw the rest to your main wallet.</div>`
-          : '';
         const funderHtml = holder.funders.length
           ? holder.funders.map((f) => `<div class="linked-card">
               <div class="linked-addr-row"><span class="mono">${esc(f.addr)}</span><strong>${esc(fmtUnit(f.raw, true))}</strong></div>
@@ -4706,17 +4703,16 @@
                 ${st.account.handle ? '<button type="button" class="btn" id="ac-scan-funders">change wallet</button><button type="button" class="btn btn-danger" id="ac-unlink-main">unlink</button>' : ''}
               </div>
             </div>`).join('')
-          : `<div class="muted">no wallet linked yet. send at least 0.1 ${esc(unit)} from your main wallet to your forum address above, then click find wallet.</div>
-             ${st.account.handle ? '<div class="form-row"><button type="button" class="btn" id="ac-scan-funders">find wallet to link</button></div>' : ''}`;
+          : `<div class="muted">no linked wallet yet. deposit 1+ ${esc(unit)} from your wallet above, then click link wallet.</div>
+             ${st.account.handle ? '<div class="form-row"><button type="button" class="btn" id="ac-scan-funders">link wallet</button></div>' : ''}`;
         body.innerHTML = `
           <div class="acct-summary">
             <div class="acct-summary-row"><span class="acct-summary-label">balance</span><span class="acct-summary-val">${esc(fmtUnit(holder.posterRaw))}</span><span class="muted">for fees and tips</span></div>
             <div class="acct-summary-row"><span class="acct-summary-label">weight</span><span class="acct-summary-val">${esc(fmtUnit(holder.totalRaw))}</span><span class="muted">${holder.hasFunders ? 'balance + linked wallet' : 'forum balance'}</span></div>
           </div>
-          ${balWarnHtml}
           <div class="acct-section">
-            <strong>forum address</strong>
-            <div class="muted">send small amounts of ${esc(unit)} here to cover fees and tips. never send from an exchange.</div>
+            <strong>deposit ${esc(unit)}</strong>
+            <div class="muted">funding this address with 1+ ${esc(unit)} links the sending wallet for forum weight and covers fees and tips.</div>
             <div class="copy-row">
               <span class="copy-val">${esc(st.account.address)}</span>
               <button type="button" id="ac-copy-addr" class="btn btn-sm">copy</button>
@@ -4726,14 +4722,14 @@
             </div>
           </div>
           <div class="acct-section">
-            <strong>linked wallet (optional)</strong>
-            <div class="muted">adds your main wallet's public balance to your forum weight without sharing its private key.</div>
+            <strong>linked wallets</strong>
+            <div class="muted">adds your linked wallet's public balance to your forum weight without sharing its private key.</div>
             ${funderHtml}
             <div id="ac-link-cands" class="form-grid" hidden></div>
           </div>
           <div class="acct-section">
             <strong>withdraw ${esc(unit)}</strong>
-            <div class="muted">send to a self-custody wallet you control (never an exchange).</div>
+            <div class="muted">send ${esc(unit)} from your forum balance to another wallet.</div>
             <div class="form-row">
               <input id="wd-to" class="input flex-1" type="text" placeholder="destination wallet address (oct...)" value="">
               <input id="wd-amt" class="input input-inline" type="text" placeholder="amount in ${esc(unit)} (e.g. 0.5)">
@@ -4821,7 +4817,7 @@
               const box = $('ac-link-cands');
               if (!cands.length) {
                 box.hidden = true;
-                setMsg(`No recent confirmed incoming transfers >= 0.1 ${unit} found. Send at least 0.1 ${unit} from your self-custody wallet first.`, 'status-wait');
+                setMsg(`no recent confirmed deposits of 1+ ${unit} found. deposit at least 1 ${unit} from your wallet first.`, 'status-wait');
               } else {
                 box.innerHTML = `<div class="field-label">recent senders (pick your wallet to link)</div><div class="form-grid">${cands.map((c) => `<div class="linked-card"><div class="linked-addr-row"><span class="mono">${esc(c.addr)}</span><strong>${esc(fmtUnit(c.balRaw, true))}</strong></div><div class="form-row">${c.addr === holder.mainAddr ? '<span class="badge ok">linked</span>' : `<button type="button" class="btn btn-primary" data-link-addr="${esc(c.addr)}" data-link-tx="${esc(c.txHash)}">link wallet</button>`}</div></div>`).join('')}</div>`;
                 box.hidden = false;
