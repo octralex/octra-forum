@@ -4,16 +4,16 @@
   "description": "Community Discussion",
   "disclaimer": "Independent open-source interface provided as is, with no warranty, endorsement, or operator liability. All transactions are signed locally in your browser.",
   "source_url": "https://github.com/octralex/octra-forum",
-  "network": "devnet",
+  "network": "mainnet",
   "unit": "OCT",
   "unit_decimals": 6,
-  "rpc_url": "https://devnet.octrascan.io/rpc",
+  "rpc_url": "https://octra.network/rpc",
   "rpc_urls": [
-    "https://devnet.octrascan.io/rpc"
+    "https://octra.network/rpc"
   ],
-  "root_circle": "octBUpLFeedpdifKt6wKsS4YxeDpvBfACUt8tqXQnK1Ra4E",
+  "root_circle": "oct9HApNZswpcf148oitmkkXFDkANw7bdPba7wvsh2s58cK",
   "max_shards_walk": 64,
-  "cache_ttl_ms": 15000,
+  "cache_ttl_ms": 30000,
   "theme": {
     "header_bg": "#243f6b",
     "header_border": "#172b4d",

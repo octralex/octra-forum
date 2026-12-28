@@ -260,6 +260,10 @@ export class Rpc {
       const wpr = q.work_per_raw ? BigInt(q.work_per_raw) : 1000n;
       const workFloor = wpr > 0n ? ((2000000n + wpr - 1n) / wpr) : 2000n;
       if (want < workFloor) want = workFloor;
+    } else if (opType === 'deploy_circle' || opType === 'circle_program_update') {
+      const fb = BigInt(fallbackOu || 0);
+      if (want < fb) want = fb;
+      return (want < min ? min : want).toString();
     }
     if (want < min) want = min;
     if (lim > 0n && want > lim) want = lim;

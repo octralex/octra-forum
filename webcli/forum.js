@@ -380,7 +380,7 @@ async function launchForum() {
     let deployOu = String(Math.max(200000, codeB64.length * 16 + 4096));
     try {
       const q = await fetch('/api/fee?op=deploy_circle').then((r) => (r.ok ? r.json() : null));
-      if (q && q.limit && q.recommended) deployOu = String(q.recommended);
+      if (q && q.recommended && BigInt(q.recommended) > BigInt(deployOu)) deployOu = String(q.recommended);
     } catch (_) {}
     const estOct = fmtOct(BigInt(deployOu) + 40000n);
     const pin = await askPin('launch forum', `deploy ${mode} wasm_v1 circle "${title}"\nestimated cost: ~${estOct}`);
