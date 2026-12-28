@@ -62,6 +62,7 @@ const memRpcCache = new Map();
 const RPC_ALLOWED_METHODS = new Set([
   'circle_view',
   'circle_asset',
+  'octra_programCall',
   'octra_balance',
   'octra_account',
   'octra_transaction',
@@ -303,6 +304,9 @@ function rpcCacheTtlSec(method, params, result) {
   if (method === 'octra_recommendedFee') return 30;
   if (method === 'node_status' || method === 'epoch_summaries') return 6;
   if (method === 'octra_balance') return 4;
+  if (method === 'octra_programCall') {
+    return result && typeof result === 'object' && /^\d+$/.test(String(result.result ?? '')) ? 60 : 0;
+  }
   return 0;
 }
 
@@ -338,6 +342,15 @@ async function handleRpcProxy(context, url) {
   }
 
   const cfg = await loadAssetJson(env, url.origin, '/forum.config.json') || {};
+  if (method === 'octra_programCall') {
+    const oracle = cfg.price_oracle && typeof cfg.price_oracle === 'object' ? cfg.price_oracle : null;
+    const oracleAddr = typeof oracle?.program === 'string' ? oracle.program : '';
+    const reqProg = typeof params[0] === 'string' ? params[0] : '';
+    const reqFn = typeof params[1] === 'string' ? params[1] : '';
+    if (!oracleAddr || !CIRCLE_RE.test(oracleAddr) || reqProg !== oracleAddr || reqFn !== 'get_price') {
+      return rpcJsonResponse({ jsonrpc: '2.0', id: reqId, error: { code: -32601, message: 'method not allowed' } }, 'BYPASS', 403);
+    }
+  }
   const targets = getRpcTargets(cfg, env);
   if (!targets.length) {
     return rpcJsonResponse({ jsonrpc: '2.0', id: reqId, error: { code: -32000, message: 'no upstream RPC configured' } }, 'BYPASS', 503);

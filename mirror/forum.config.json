@@ -18,6 +18,12 @@
     "https://octra.network/rpc"
   ],
   "root_circle": "oct9HApNZswpcf148oitmkkXFDkANw7bdPba7wvsh2s58cK",
+  "price_oracle": {
+    "program": "oct3y7BqVLAJQ1y8koGdDwEAxkpnRtknh7MZFUrm6h1SN48",
+    "pair": "oct-usd",
+    "ttl": 60,
+    "decimals": 8
+  },
   "max_shards_walk": 64,
   "cache_ttl_ms": 30000,
   "theme": {

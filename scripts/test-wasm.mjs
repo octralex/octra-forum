@@ -885,6 +885,9 @@ test('edge /rpc proxy enforces allowlist, caches reads, uses private upstream wi
     if (body.method === 'circle_view') {
       return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { result: '{"ok":true}' } }), { status: 200 });
     }
+    if (body.method === 'octra_programCall') {
+      return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { result: '1467862' } }), { status: 200 });
+    }
     if (body.method === 'octra_transaction') {
       return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { status: 'confirmed', from: ALICE, to: BOB, amount_raw: '1000000' } }), { status: 200 });
     }
@@ -1057,6 +1060,54 @@ test('edge /rpc proxy enforces allowlist, caches reads, uses private upstream wi
     assert.equal(bStale.status, 200);
     assert.equal(bStale.headers.get('X-RPC-Cache'), 'STALE');
     busyAll = false;
+
+    const cfgObj = JSON.parse(cfgRaw);
+    const oracleProg = cfgObj.price_oracle?.program;
+    assert.ok(oracleProg, 'forum.config.json should define price_oracle.program');
+
+    const badProg = await onRequest({
+      request: new Request('https://octra.forum/rpc', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 16, method: 'octra_programCall', params: [CHILD, 'get_price', ['oct-usd', 60]] })
+      }),
+      env
+    });
+    assert.equal(badProg.status, 403);
+
+    const badFn = await onRequest({
+      request: new Request('https://octra.forum/rpc', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 17, method: 'octra_programCall', params: [oracleProg, 'vote_price', ['oct-usd', 1]] })
+      }),
+      env
+    });
+    assert.equal(badFn.status, 403);
+
+    const p1 = await onRequest({
+      request: new Request('https://octra.forum/rpc', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 18, method: 'octra_programCall', params: [oracleProg, 'get_price', ['oct-usd', 60]] })
+      }),
+      env
+    });
+    assert.equal(p1.status, 200);
+    assert.equal(p1.headers.get('X-RPC-Cache'), 'MISS');
+    assert.equal((await p1.json()).result.result, '1467862');
+
+    const p2 = await onRequest({
+      request: new Request('https://octra.forum/rpc', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 19, method: 'octra_programCall', params: [oracleProg, 'get_price', ['oct-usd', 60]] })
+      }),
+      env
+    });
+    assert.equal(p2.status, 200);
+    assert.equal(p2.headers.get('X-RPC-Cache'), 'HIT-MEM');
+    assert.equal((await p2.json()).result.result, '1467862');
   } finally {
     globalThis.fetch = origFetch;
   }

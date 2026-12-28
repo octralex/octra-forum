@@ -97,6 +97,7 @@
     txProofCache: new Map(),
     txDetailCache: new Map(),
     lastReplyCache: new Map(),
+    priceOracle: null,
     userDir: null,
     feedCache: null,
     usingSnapshot: false,
@@ -1191,7 +1192,8 @@
 
   async function rpcCall(method, params = [], opts = null) {
     const urls = st.cfg.rpc_urls?.length ? st.cfg.rpc_urls : [st.cfg.rpc_url];
-    const maxAttempts = (method === 'octra_submit' || method === 'octra_submitBatch') ? 1 : Math.max(urls.length * 2, 8);
+    const defaultMax = (method === 'octra_submit' || method === 'octra_submitBatch') ? 1 : Math.max(urls.length * 2, 8);
+    const maxAttempts = opts?.maxAttempts ? Math.max(1, num(opts.maxAttempts, 1)) : defaultMax;
     const headers = { 'Content-Type': 'application/json' };
     if (opts?.fresh) headers['X-Fresh'] = '1';
     let lastErr;
@@ -1659,15 +1661,131 @@
     return `<svg class="${cls}" viewBox="0 0 7 7" shape-rendering="crispEdges" aria-hidden="true"><rect width="7" height="7" fill="#ffffff"/><path d="${d}" fill="#0000db"/></svg>`;
   }
 
+  function oracleConfig() {
+    const o = st.cfg?.price_oracle;
+    if (!o || typeof o !== 'object' || !CIRCLE_RE.test(o.program || '')) return null;
+    return {
+      program: o.program,
+      pair: str(o.pair || 'oct-usd'),
+      ttl: Math.max(1, Math.min(60, num(o.ttl, 60))),
+      decimals: Math.max(0, Math.min(18, num(o.decimals, 8)))
+    };
+  }
+
+  function currentUsdPrice() {
+    const o = st.priceOracle;
+    if (!o || !Number.isFinite(o.price) || o.price <= 0) return null;
+    if (Date.now() - o.ts > 300000) return null;
+    return o.price;
+  }
+
+  function fmtUsdAmount(usd) {
+    if (!Number.isFinite(usd) || usd < 0) return '';
+    if (usd === 0) return '$0.00';
+    if (usd >= 1000) return `$${Math.round(usd).toLocaleString('en-US')}`;
+    if (usd >= 0.01) return `$${usd.toFixed(2)}`;
+    if (usd >= 0.001) return `$${usd.toFixed(3)}`;
+    return '<$0.001';
+  }
+
+  function fmtRawUsd(raw, prefix = '≈ ') {
+    const p = currentUsdPrice();
+    if (!p) return '';
+    const v = BigInt(raw || 0);
+    const d = Math.max(0, num(st.cfg?.unit_decimals, 6));
+    const units = Number(v) / (10 ** d);
+    if (!Number.isFinite(units)) return '';
+    return `${prefix}${fmtUsdAmount(units * p)}`;
+  }
+
+  function fmtUnitPrice() {
+    const p = currentUsdPrice();
+    if (!p) return '';
+    return p >= 1 ? `$${p.toFixed(2)}` : `$${p.toFixed(4)}`;
+  }
+
+  function updateOracleDom() {
+    const o = oracleConfig();
+    const el = $('oracle-price');
+    if (el) {
+      const p = fmtUnitPrice();
+      if (p && o) {
+        el.textContent = ` | ${unitLabel()} ${p}`;
+        el.title = `live onchain ${o.pair} oracle (${shortAddr(o.program)})`;
+      } else {
+        el.textContent = '';
+        el.removeAttribute('title');
+      }
+    }
+    for (const node of document.querySelectorAll('[data-usd-raw]')) {
+      const raw = node.getAttribute('data-usd-raw') || '0';
+      const txt = fmtRawUsd(raw);
+      const mode = node.getAttribute('data-usd-mode') || '';
+      if (mode === 'parens') {
+        node.textContent = txt ? (node.hasAttribute('data-usd-nospace') ? `(${txt})` : ` (${txt})`) : '';
+        node.classList.toggle('hidden', !txt);
+      } else if (mode === 'title') {
+        const base = node.getAttribute('data-title-base') || '';
+        node.title = txt ? `${base}${base ? ' | ' : ''}${txt} (onchain oracle)` : base;
+      } else {
+        node.textContent = txt;
+        node.classList.toggle('hidden', !txt);
+      }
+    }
+    for (const node of document.querySelectorAll('[data-tip-usd-hint]')) {
+      const box = node.closest('[data-tip-box]');
+      const inp = box?.querySelector('[data-tip-custom]');
+      const cur = inp ? inp.value.trim() : '';
+      const micro = cur ? parseUnitRaw(cur) : null;
+      let nextTxt = '';
+      if (micro && BigInt(micro) > 0n) {
+        const txt = fmtRawUsd(micro);
+        nextTxt = txt ? `${fmtUnit(micro, true)} ${txt}` : '';
+      } else {
+        const up = fmtUnitPrice();
+        nextTxt = up ? `1 ${unitLabel()} ≈ ${up} (onchain oracle)` : '';
+      }
+      node.textContent = nextTxt;
+      node.classList.toggle('hidden', !nextTxt);
+    }
+  }
+
+  async function refreshOraclePrice(force = false) {
+    const o = oracleConfig();
+    if (!o) return null;
+    const now = Date.now();
+    if (!force && st.priceOracle && now - st.priceOracle.ts < 55000) return st.priceOracle;
+    try {
+      const res = await rpcCall('octra_programCall', [o.program, 'get_price', [o.pair, o.ttl]], { maxAttempts: 2 });
+      const rawStr = typeof res?.result === 'string' || typeof res?.result === 'number' ? String(res.result).trim() : '';
+      if (/^\d+$/.test(rawStr)) {
+        const raw = BigInt(rawStr);
+        const price = Number(raw) / (10 ** o.decimals);
+        if (Number.isFinite(price) && price > 0) {
+          st.priceOracle = { raw: rawStr, price, ts: now, program: o.program, pair: o.pair };
+          updateOracleDom();
+          return st.priceOracle;
+        }
+      }
+    } catch (_) {}
+    if (st.priceOracle && now - st.priceOracle.ts > 300000) {
+      st.priceOracle = null;
+      updateOracleDom();
+    }
+    return st.priceOracle;
+  }
+
   function renderWeightBadgeHtml(addr, prefix = 'weight: ') {
     const cached = CIRCLE_RE.test(addr || '') ? st.holderCache.get(addr) : null;
     const prefAttr = prefix ? ` data-bal-prefix="${esc(prefix)}"` : '';
     if (cached && typeof cached.totalRaw === 'string' && /^\d+$/.test(cached.totalRaw)) {
       const txt = `${lowerText(prefix)}${fmtUnit(BigInt(cached.totalRaw), true)}`;
-      const title = cached.hasFunders && cached.mainAddr
+      const baseTitle = cached.hasFunders && cached.mainAddr
         ? `holder weight (forum wallet + linked wallet ${shortAddr(cached.mainAddr)})`
         : 'holder weight';
-      return `<span class="badge bal" data-bal="${esc(addr)}"${prefAttr} title="${esc(title)}">${esc(txt)}</span>`;
+      const usd = fmtRawUsd(cached.totalRaw);
+      const title = usd ? `${baseTitle} | ${usd} (onchain oracle)` : baseTitle;
+      return `<span class="badge bal" data-bal="${esc(addr)}"${prefAttr} data-usd-raw="${esc(cached.totalRaw)}" data-usd-mode="title" data-title-base="${esc(baseTitle)}" title="${esc(title)}">${esc(txt)}</span>`;
     }
     return `<span class="badge bal hidden" data-bal="${esc(addr)}"${prefAttr}></span>`;
   }
@@ -1811,9 +1929,15 @@
       if (!info.complete && !st.holderCache.has(addr)) continue;
       const pref = el.getAttribute('data-bal-prefix') || '';
       const nextText = `${lowerText(pref)}${fmtUnit(info.totalRaw, true)}`;
-      const nextTitle = info.hasFunders && info.mainAddr
+      const baseTitle = info.hasFunders && info.mainAddr
         ? `holder weight (forum wallet + linked wallet ${shortAddr(info.mainAddr)})`
         : 'holder weight';
+      const rawStr = info.totalRaw.toString();
+      const usd = fmtRawUsd(rawStr);
+      const nextTitle = usd ? `${baseTitle} | ${usd} (onchain oracle)` : baseTitle;
+      el.setAttribute('data-usd-raw', rawStr);
+      el.setAttribute('data-usd-mode', 'title');
+      el.setAttribute('data-title-base', baseTitle);
       if (el.textContent !== nextText) el.textContent = nextText;
       if (el.title !== nextTitle) el.title = nextTitle;
       el.classList.remove('hidden');
@@ -3064,9 +3188,10 @@
     const totalPosts = st.shards.reduce((a, s) => a + s.meta.post_count, 0);
     const modeBadge = m.privacy_mode === 1 ? ' | Private E2E' : (m.privacy_mode === 2 ? ' | Sealed' : '');
     $('stats-strip').innerHTML =
-      `<span>Circle #${route.active.index}/${st.shards.length} | ${totalThreads} topics | ${totalPosts} replies | ${m.user_count} users | <span class="nowrap">epoch ${m.epoch}</span>${modeBadge}</span>` +
+      `<span>Circle #${route.active.index}/${st.shards.length} | ${totalThreads} topics | ${totalPosts} replies | ${m.user_count} users | <span class="nowrap">epoch ${m.epoch}</span><span id="oracle-price" class="nowrap"></span>${modeBadge}</span>` +
       `<span class="mono nowrap">${esc(st.cfg.network || 'network')} | ${esc(shortAddr(route.active.circle))}</span>`;
 
+    updateOracleDom();
     renderE2eBanner(route);
 
     if (st.chainTruncated) {
@@ -3747,7 +3872,7 @@
         t.hidden ? '<span class="badge err">HIDDEN</span>' : '',
         unencBadge,
         t.media ? '<span class="badge img">IMG</span>' : '',
-        BigInt(t.tips) > 0n ? `<span class="badge tip">${esc(fmtUnit(t.tips, true))}</span>` : ''
+        BigInt(t.tips) > 0n ? `<span class="badge tip" data-usd-raw="${esc(t.tips)}" data-usd-mode="title" data-title-base="total tips received">${esc(fmtUnit(t.tips, true))}</span>` : ''
       ].join('');
       const authorLabel = renderAuthorLabelSync(t.author, t.author_name, true);
       const pinBtn = showModPin ? `<button type="button" class="btn btn-pin-quick" data-quick-pin="${t.tid}" data-pinned="${t.pinned ? '1' : '0'}">${t.pinned ? 'unpin' : 'pin'}</button>` : '';
@@ -4052,7 +4177,7 @@
             ${renderAuthorBioHtml(opts.author)}
             <div class="stat weight-stat">${renderWeightBadgeHtml(opts.author, 'weight: ')}</div>
             <div class="stat">score: ${opts.score}</div>
-            <div class="stat">tips: ${esc(fmtUnit(opts.tips))}</div>
+            <div class="stat"${BigInt(opts.tips) > 0n ? ` data-usd-raw="${esc(opts.tips)}" data-usd-mode="title" data-title-base="total tips received"` : ''}>tips: ${esc(fmtUnit(opts.tips))}</div>
             <div class="addr">${esc(opts.author)}</div>
           </td>
           <td class="post-body-cell">
@@ -4062,7 +4187,7 @@
               <span class="vote-pill${opts.score > 0 ? ' pos' : opts.score < 0 ? ' neg' : ''}" title="net upvotes">${opts.score >= 0 ? '▲' : '▼'} ${opts.score}</span>
               ${writable && !isOwn ? `<button type="button" class="btn btn-sm" data-act="vote" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}" data-delta="1">upvote</button>` : ''}
               ${writable && !isOwn ? `<button type="button" class="btn btn-sm" data-act="vote" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}" data-delta="-1">downvote</button>` : ''}
-              ${BigInt(opts.tips) > 0n ? `<span class="tip-pill" title="total tips received">tips: ${esc(fmtUnit(opts.tips, true))}</span>` : ''}
+              ${BigInt(opts.tips) > 0n ? `<span class="tip-pill" data-usd-raw="${esc(opts.tips)}" data-usd-mode="title" data-title-base="total tips received" title="total tips received">tips: ${esc(fmtUnit(opts.tips, true))}</span>` : ''}
               ${writable && !isOwn ? `<button type="button" class="btn btn-sm" data-act="tip-toggle" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}">tip ${esc(unit)}</button>` : ''}
               ${writable && opts.tt === 1 && !th.locked ? `<button type="button" class="btn btn-sm" data-act="reply-to" data-seq="${opts.seq}">reply</button>` : ''}
               ${canEdit ? `<button type="button" class="btn btn-sm" data-act="edit-toggle" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}">edit</button>` : ''}
@@ -4074,12 +4199,13 @@
             ${writable && !isOwn ? `
             <div class="inline-edit" data-tip-box="${pKey}" hidden>
               <div class="form-row">
-                <button type="button" class="btn btn-sm" data-tip-send="0.05" data-tip-key="${pKey}" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}">0.05 ${esc(unit)}</button>
-                <button type="button" class="btn btn-sm" data-tip-send="0.1" data-tip-key="${pKey}" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}">0.1 ${esc(unit)}</button>
-                <button type="button" class="btn btn-sm" data-tip-send="0.5" data-tip-key="${pKey}" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}">0.5 ${esc(unit)}</button>
+                <button type="button" class="btn btn-sm" data-tip-send="0.05" data-tip-key="${pKey}" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}" data-usd-raw="${esc(parseUnitRaw('0.05') || '0')}" data-usd-mode="title" data-title-base="send 0.05 ${esc(unit)}">0.05 ${esc(unit)}</button>
+                <button type="button" class="btn btn-sm" data-tip-send="0.1" data-tip-key="${pKey}" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}" data-usd-raw="${esc(parseUnitRaw('0.1') || '0')}" data-usd-mode="title" data-title-base="send 0.1 ${esc(unit)}">0.1 ${esc(unit)}</button>
+                <button type="button" class="btn btn-sm" data-tip-send="0.5" data-tip-key="${pKey}" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}" data-usd-raw="${esc(parseUnitRaw('0.5') || '0')}" data-usd-mode="title" data-title-base="send 0.5 ${esc(unit)}">0.5 ${esc(unit)}</button>
                 <input type="text" class="input input-inline input-sm" placeholder="custom ${esc(unit)}" data-tip-custom="${pKey}">
                 <button type="button" class="btn btn-primary btn-sm" data-tip-custom-go="${pKey}" data-tip-key="${pKey}" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}">send tip</button>
               </div>
+              <div class="tip-msg muted hidden" data-tip-usd-hint></div>
               <div class="tip-msg muted" data-tip-msg="${pKey}"></div>
             </div>` : ''}
             ${canEdit ? `
@@ -4177,6 +4303,25 @@
     const clrBtn = $('reply-parent-clear');
     if (clrBtn) clrBtn.onclick = () => setReplyParent(0);
 
+    app.oninput = (e) => {
+      const inp = e.target.closest('[data-tip-custom]');
+      if (!inp) return;
+      const hint = inp.closest('[data-tip-box]')?.querySelector('[data-tip-usd-hint]');
+      if (!hint) return;
+      const cur = inp.value.trim();
+      const micro = cur ? parseUnitRaw(cur) : null;
+      let nextTxt = '';
+      if (micro && BigInt(micro) > 0n) {
+        const txt = fmtRawUsd(micro);
+        nextTxt = txt ? `${fmtUnit(micro, true)} ${txt}` : '';
+      } else {
+        const up = fmtUnitPrice();
+        nextTxt = up ? `1 ${unit} ≈ ${up} (onchain oracle)` : '';
+      }
+      hint.textContent = nextTxt;
+      hint.classList.toggle('hidden', !nextTxt);
+    };
+
     app.onclick = async (e) => {
       const btn = e.target.closest('button');
       if (!btn) return;
@@ -4232,8 +4377,9 @@
           const tTt = num(btn.getAttribute('data-tt'));
           const tTid = num(btn.getAttribute('data-tid'));
           const tSeq = num(btn.getAttribute('data-seq'));
+          const tipUsd = fmtRawUsd(micro);
           const okConfirm = await openConfirmModal(`Confirm ${unit} Tip`, [
-            `Amount: ${fmtUnit(micro)}`,
+            `Amount: ${fmtUnit(micro)}${tipUsd ? ` (${tipUsd})` : ''}`,
             `Recipient: ${postMeta?.name || shortAddr(postMeta?.author || '')} (${postMeta?.author || 'unknown'})`,
             `Target: ${tTt === 0 ? `Topic #${tTid}` : `Reply #${tSeq} in Topic #${tTid}`}`,
             `Circle: ${route.active.circle}`,
@@ -4422,13 +4568,13 @@
         <tr><th class="th-label">Username</th><td><div class="profile-id-row">${renderAvatarHtml(addr, 'md')}<div>${holder.handle ? `<strong class="uname">@${esc(holder.handle)}</strong>` : '<span class="muted">(unregistered address)</span>'}</div></div></td></tr>
         <tr><th>Display Name</th><td>${esc(shownName)}</td></tr>
         <tr><th>Forum Account Address</th><td class="mono">${esc(addr)}</td></tr>
-        <tr><th>Weight</th><td id="u-weight-cell"><strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.hasFunders ? ' <span class="badge">linked wallet (informational)</span>' : ''}</td></tr>
+        <tr><th>Weight</th><td id="u-weight-cell"><strong>${esc(fmtUnit(holder.totalRaw))}</strong><span class="muted hidden" data-usd-raw="${esc(holder.totalRaw.toString())}" data-usd-mode="parens"></span>${holder.hasFunders ? ' <span class="badge">linked wallet (informational)</span>' : ''}</td></tr>
         <tr id="u-funders-row"${holder.funders.length ? '' : ' hidden'}><th>Linked Wallet</th><td><div id="u-funders-list" class="funder-list">${holder.funders.map((f) => `<div>${esc(f.addr)}</div>`).join('')}</div></td></tr>
         <tr><th>Bio</th><td>${esc(bio || '(none)')}</td></tr>
         <tr><th>Lifetime Posts</th><td>${posts}</td></tr>
         <tr><th>Lifetime Reputation</th><td>${rep}</td></tr>
-        <tr><th>Tips Received</th><td>${esc(fmtUnit(tipsIn))}</td></tr>
-        <tr><th>Tips Sent</th><td>${esc(fmtUnit(tipsOut))}</td></tr>
+        <tr><th>Tips Received</th><td>${esc(fmtUnit(tipsIn))}<span class="muted hidden" data-usd-raw="${esc(tipsIn.toString())}" data-usd-mode="parens"></span></td></tr>
+        <tr><th>Tips Sent</th><td>${esc(fmtUnit(tipsOut))}<span class="muted hidden" data-usd-raw="${esc(tipsOut.toString())}" data-usd-mode="parens"></span></td></tr>
       </table></div>
       ${isSelf ? `
       <div class="box form-grid">
@@ -5404,8 +5550,8 @@
           <div class="acct-summary">
             <a href="${esc(routeHref(`/u/${st.account.address}`))}" id="ac-prof-avatar" aria-label="my profile">${renderAvatarHtml(st.account.address, 'md')}</a>
             <div class="acct-summary-body">
-              <div class="acct-summary-row"><span class="acct-summary-label">balance</span><span class="acct-summary-val">${esc(fmtUnit(holder.posterRaw))}</span><span class="muted">for fees and tips</span></div>
-              <div class="acct-summary-row"><span class="acct-summary-label">weight</span><span class="acct-summary-val">${esc(fmtUnit(holder.totalRaw))}</span><span class="muted">${holder.hasFunders ? 'balance + linked wallet' : 'forum balance'}</span></div>
+              <div class="acct-summary-row"><span class="acct-summary-label">balance</span><span class="acct-summary-val">${esc(fmtUnit(holder.posterRaw))}</span><span class="muted hidden" data-usd-raw="${esc(holder.posterRaw.toString())}" data-usd-mode="parens" data-usd-nospace></span><span class="muted">for fees and tips</span></div>
+              <div class="acct-summary-row"><span class="acct-summary-label">weight</span><span class="acct-summary-val">${esc(fmtUnit(holder.totalRaw))}</span><span class="muted hidden" data-usd-raw="${esc(holder.totalRaw.toString())}" data-usd-mode="parens" data-usd-nospace></span><span class="muted">${holder.hasFunders ? 'balance + linked wallet' : 'forum balance'}</span></div>
               <div class="acct-summary-row"><a href="${esc(routeHref(`/u/${st.account.address}`))}" id="ac-prof-link">view public profile</a></div>
             </div>
           </div>
@@ -5471,6 +5617,8 @@
         if (pa) pa.onclick = closeOnProf;
         if (pl) pl.onclick = closeOnProf;
         normalizeCase($('wallet-modal'));
+        updateOracleDom();
+        if (!currentUsdPrice()) refreshOraclePrice().catch(() => {});
         wirePassMeter('cp-pass1', 'cp-meter', () => st.account.handle);
         const updateLinkedWallet = async (newMain, newProof) => {
           const acc = await findAccount(st.account.address, true);
@@ -6012,6 +6160,7 @@
       else if (mUsr) await renderUser(mUsr[1]);
       else await renderFeed(route, -1);
       normalizeCase($('app'));
+      updateOracleDom();
       applyStagedMarkers($('app'));
       if (st.account.signedIn && route.p !== '/feed') {
         scanPersonalFeed(route.active.circle, route.active.meta, false)
@@ -6080,7 +6229,10 @@
         st.liveFp = fp;
         return;
       }
-      if (fp === st.liveFp && !wasSnap) return;
+      if (fp === st.liveFp && !wasSnap) {
+        refreshOraclePrice().catch(() => {});
+        return;
+      }
       if (isUserBusy()) return;
       st.liveFp = fp;
       evictCircleViews(st.active.circle);
@@ -6148,6 +6300,7 @@
       st.active = st.shards[st.shards.length - 1];
       st.liveFp = metaFingerprint(st.active?.meta);
       await refreshAccountContext();
+      refreshOraclePrice().catch(() => {});
       await render();
       startLivePoll();
       if (st.account.signedIn) {
