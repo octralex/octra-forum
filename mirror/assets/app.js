@@ -2643,7 +2643,7 @@
     el.innerHTML = st.e2eKey
       ? `<span>${esc(st.e2eWarn || 'Passphrase-encrypted private forum unlocked in memory.')}</span><button type="button" id="e2e-lock-btn" class="btn btn-sm">Lock</button>`
       : `<span>This is a passphrase-encrypted private forum. Enter the shared passphrase to read and post (stays in memory only).</span>
-         <span class="form-row"><input id="e2e-pass-in" class="input input-inline" type="password" placeholder="shared passphrase"><button type="button" id="e2e-unlock-btn" class="btn btn-primary btn-sm">Unlock</button></span>`;
+         <span class="form-row"><input id="e2e-pass-in" class="input input-inline input-sm" type="password" placeholder="shared passphrase"><button type="button" id="e2e-unlock-btn" class="btn btn-primary btn-sm">Unlock</button></span>`;
     const uBtn = $('e2e-unlock-btn');
     if (uBtn) {
       const unlock = async () => {
@@ -3229,7 +3229,7 @@
                 <button type="button" class="btn btn-sm" data-tip-send="0.05" data-tip-key="${pKey}" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}">0.05 ${esc(unit)}</button>
                 <button type="button" class="btn btn-sm" data-tip-send="0.1" data-tip-key="${pKey}" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}">0.1 ${esc(unit)}</button>
                 <button type="button" class="btn btn-sm" data-tip-send="0.5" data-tip-key="${pKey}" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}">0.5 ${esc(unit)}</button>
-                <input type="text" class="input input-inline" placeholder="Custom ${esc(unit)}" data-tip-custom="${pKey}">
+                <input type="text" class="input input-inline input-sm" placeholder="Custom ${esc(unit)}" data-tip-custom="${pKey}">
                 <button type="button" class="btn btn-primary btn-sm" data-tip-custom-go="${pKey}" data-tip-key="${pKey}" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}">Send Tip</button>
               </div>
               <div class="tip-msg muted" data-tip-msg="${pKey}"></div>
@@ -3240,7 +3240,7 @@
               <textarea class="input" rows="4" data-edit-body>${esc(opts.rawBody || '')}</textarea>
               <input type="text" class="input" data-edit-media value="${esc(opts.media || '')}" placeholder="optional /kv/... or /media/... path">
               <div class="form-row">
-                <button type="button" class="btn btn-primary btn-sm" data-edit-save="${pKey}" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}">Save Edit</button>
+                <button type="button" class="btn btn-primary" data-edit-save="${pKey}" data-tt="${opts.tt}" data-tid="${opts.tid}" data-seq="${opts.seq}">Save Edit</button>
               </div>
             </div>` : ''}
           </td>
@@ -4023,7 +4023,7 @@
         const row = document.createElement('div');
         row.className = 'board-edit-row';
         row.setAttribute('data-board-draft', '1');
-        row.innerHTML = `<span class="board-idx">#${idx}</span><input class="input flex-1" type="text" maxlength="32" data-board-in="${idx}" value="${esc(name)}"><button type="button" class="btn btn-sm btn-danger" data-board-rm>remove</button>`;
+        row.innerHTML = `<span class="board-idx">#${idx}</span><input class="input flex-1" type="text" maxlength="32" data-board-in="${idx}" value="${esc(name)}"><button type="button" class="btn btn-danger" data-board-rm>remove</button>`;
         list.appendChild(row);
         row.querySelector('[data-board-rm]').onclick = () => {
           row.remove();
@@ -4454,7 +4454,7 @@
         $('ln-cfg-wrap').hidden = false;
         $('ln-cfg-copy').onclick = async () => {
           try { await navigator.clipboard.writeText(cfgText); } catch (_) {}
-          $('ln-cfg-copy').textContent = 'Copied';
+          $('ln-cfg-copy').textContent = 'copied';
         };
         $('ln-cfg-dl').onclick = () => {
           const blob = new Blob([cfgText], { type: 'application/json' });
@@ -4519,8 +4519,8 @@ weight: <strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.hasFunders ? '
               <button type="button" id="ac-copy-addr" class="btn btn-sm">Copy</button>
             </div>
             <div class="form-row">
-              <button type="button" id="ac-check-topup" class="btn btn-primary btn-sm">Refresh Balance</button>
-              ${st.account.handle ? '<button type="button" id="ac-scan-funders" class="btn btn-sm">Scan Transfers to Link Wallet</button>' : ''}
+              <button type="button" id="ac-check-topup" class="btn btn-primary">Refresh Balance</button>
+              ${st.account.handle ? '<button type="button" id="ac-scan-funders" class="btn">Scan Transfers to Link Wallet</button>' : ''}
             </div>
             <div>
               <div class="field-label">Linked Primary Wallet for Weight</div>
@@ -4544,7 +4544,7 @@ weight: <strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.hasFunders ? '
               <div class="muted">Note: older vault ciphertexts stay in immutable chain history. If your old passphrase was leaked, withdraw funds to a brand-new account instead.</div>
               <div class="form-row">
                 <input id="cp-pass1" class="input flex-1" type="password" placeholder="new passphrase or generate" autocomplete="new-password">
-                <button type="button" id="cp-gen" class="btn btn-sm">Generate</button>
+                <button type="button" id="cp-gen" class="btn">Generate</button>
               </div>
               <div id="cp-meter" class="pw-meter"></div>
               <input id="cp-pass2" class="input" type="password" placeholder="Confirm new passphrase" autocomplete="new-password">
@@ -4826,7 +4826,7 @@ weight: <strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.hasFunders ? '
                 <label class="field-label" for="rg-p1">Forum Passphrase (strong &amp; unique, save in a password manager)</label>
                 <div class="form-row">
                   <input id="rg-p1" class="input flex-1" type="password" placeholder="strong passphrase or generate" autocomplete="new-password">
-                  <button type="button" id="rg-gen" class="btn btn-sm">Generate</button>
+                  <button type="button" id="rg-gen" class="btn">Generate</button>
                 </div>
                 <div id="rg-meter" class="pw-meter"></div>
               </div>
@@ -4912,7 +4912,7 @@ weight: <strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.hasFunders ? '
               <div class="muted">Once confirmed onchain (usually 10-20s), registration completes automatically and records your funding wallet permanently onchain for your Weight. You can change or unlink it anytime from your Account menu.</div>` : ''}
               <div class="form-row">
                 <input id="rg-new-handle" class="input flex-1" type="text" maxlength="32" value="${esc(pending.handle)}" placeholder="Change username (keeps same funded key)">
-                <button type="button" id="rg-chg-handle" class="btn btn-sm">Change Username</button>
+                <button type="button" id="rg-chg-handle" class="btn">Change Username</button>
               </div>
               <div id="rg-status" class="status-wait">${canRevealFunding ? `Waiting for 1 ${esc(unit)} transfer to confirm onchain...` : 'Download your Key Backup first to reveal your funding address.'}</div>
               <div class="form-row">
@@ -4923,7 +4923,7 @@ weight: <strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.hasFunders ? '
             </div>`;
 
           const cpBtn = $('rg-cp-addr');
-          if (cpBtn) cpBtn.onclick = async () => { try { await navigator.clipboard.writeText(pending.address); } catch (_) {} cpBtn.textContent = 'Copied'; };
+          if (cpBtn) cpBtn.onclick = async () => { try { await navigator.clipboard.writeText(pending.address); } catch (_) {} cpBtn.textContent = 'copied'; };
           $('rg-export').onclick = () => {
             const blob = new Blob([JSON.stringify({
               handle: pending.handle,
@@ -4997,7 +4997,7 @@ weight: <strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.hasFunders ? '
                   ? String(acctInfo.balance_raw).trim() : '';
                 if (!acctInfo || typeof acctInfo !== 'object' || !/^\d+$/.test(rawBalStr)) {
                   const sEl = $('rg-status');
-                  if (sEl) sEl.textContent = 'Checking balance (RPC temporarily unavailable, retrying)...';
+                  if (sEl) sEl.textContent = lowerText('Checking balance (RPC temporarily unavailable, retrying)...');
                   busy = false;
                   return;
                 }
@@ -5009,16 +5009,16 @@ weight: <strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.hasFunders ? '
               if (balRaw < reqRaw) {
                 const sEl = $('rg-status');
                 if (sEl) {
-                  sEl.textContent = balRaw > 0n
+                  sEl.textContent = lowerText(balRaw > 0n
                     ? `Received ${fmtUnit(balRaw)}, send ${fmtUnit(reqRaw - balRaw)} more to reach 1 ${unit}.`
-                    : `Waiting for 1 ${unit} transfer to ${shortAddr(pending.address)}...`;
+                    : `Waiting for 1 ${unit} transfer to ${shortAddr(pending.address)}...`);
                 }
                 busy = false;
                 return;
               }
               stopRegPoll();
               const sEl = $('rg-status');
-              if (sEl) sEl.textContent = `Received ${fmtUnit(balRaw)}! Registering @${pending.handle} onchain...`;
+              if (sEl) sEl.textContent = lowerText(`Received ${fmtUnit(balRaw)}! Registering @${pending.handle} onchain...`);
 
               let mainAddr = '';
               let proofTx = '';
