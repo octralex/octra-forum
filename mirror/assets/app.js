@@ -1568,6 +1568,72 @@
     };
   }
 
+  const avatarPathCache = new Map();
+
+  function hashAvatarSeed(addr) {
+    const s = String(addr || '').trim();
+    let h1 = 0x811c9dc5 >>> 0;
+    let h2 = 0x9e3779b9 >>> 0;
+    for (let i = 0; i < s.length; i++) {
+      const c = s.charCodeAt(i);
+      h1 ^= c;
+      h1 = Math.imul(h1, 0x01000193) >>> 0;
+      h2 ^= (c + i) & 0xff;
+      h2 = Math.imul(h2, 0x85ebca6b) >>> 0;
+    }
+    h1 ^= h1 >>> 16; h1 = Math.imul(h1, 0x85ebca6b) >>> 0; h1 ^= h1 >>> 13;
+    h2 ^= h2 >>> 16; h2 = Math.imul(h2, 0xc2b2ae35) >>> 0; h2 ^= h2 >>> 13;
+    return [h1 >>> 0, h2 >>> 0];
+  }
+
+  function avatarPathFor(addr) {
+    const key = String(addr || '').trim();
+    if (!key) return '';
+    if (avatarPathCache.has(key)) return avatarPathCache.get(key);
+    let [h1, h2] = hashAvatarSeed(key);
+    let bits = h1 & 0x7fff;
+    const scoreBits = (b) => {
+      let pop = 0;
+      let rows = 0;
+      for (let y = 0; y < 5; y++) {
+        const row = (b >> (y * 3)) & 7;
+        if (row) rows++;
+        if (row & 1) pop++;
+        if (row & 2) pop++;
+        if (row & 4) pop++;
+      }
+      return { pop, rows };
+    };
+    for (let step = 0; step < 6; step++) {
+      const sc = scoreBits(bits);
+      if (sc.pop >= 5 && sc.pop <= 10 && sc.rows >= 4) break;
+      h1 = Math.imul(h1 ^ (h2 + step * 0x9e3779b9), 0x85ebca6b) >>> 0;
+      h2 = Math.imul(h2 ^ (h1 >>> 13), 0xc2b2ae35) >>> 0;
+      bits = h1 & 0x7fff;
+    }
+    const sc = scoreBits(bits);
+    if (sc.pop < 4) bits |= 0x2a54;
+    if (sc.pop > 11) bits &= 0x55ab;
+    let d = '';
+    for (let y = 0; y < 5; y++) {
+      for (let x = 0; x < 5; x++) {
+        const mx = x < 3 ? x : 4 - x;
+        if ((bits >> (y * 3 + mx)) & 1) {
+          d += `M${x + 1} ${y + 1}h1v1h-1z`;
+        }
+      }
+    }
+    avatarPathCache.set(key, d);
+    return d;
+  }
+
+  function renderAvatarHtml(addr, size = 'md') {
+    if (!CIRCLE_RE.test(addr || '')) return '';
+    const d = avatarPathFor(addr);
+    const cls = size === 'xs' ? 'avatar avatar-xs' : (size === 'sm' ? 'avatar avatar-sm' : 'avatar avatar-md');
+    return `<svg class="${cls}" viewBox="0 0 7 7" shape-rendering="crispEdges" aria-hidden="true"><rect width="7" height="7" fill="#ffffff"/><path d="${d}" fill="#0000db"/></svg>`;
+  }
+
   function renderWeightBadgeHtml(addr, prefix = 'weight: ') {
     const cached = CIRCLE_RE.test(addr || '') ? st.holderCache.get(addr) : null;
     const prefAttr = prefix ? ` data-bal-prefix="${esc(prefix)}"` : '';
@@ -3115,7 +3181,7 @@
         <td class="num muted">#${t.tid}</td>
         <td>
           <div class="topic-title"><a href="${esc(routeHref(`${prefix}/t/${t.tid}`))}">${esc(dec.text)}</a>${badges}${pinBtn}</div>
-          <div class="topic-sub"><a href="${esc(routeHref(`${prefix}/c/${t.cat}`))}">${esc(cats[t.cat] || 'general')}</a> | by <a class="author-link" href="${esc(routeHref(`/u/${t.author}`))}" data-author-id="${esc(t.author)}" data-author-raw="${esc(t.author_name)}" data-author-short="1">${authorLabel}</a> ${renderWeightBadgeHtml(t.author, 'weight: ')}</div>
+          <div class="topic-sub"><a href="${esc(routeHref(`${prefix}/c/${t.cat}`))}">${esc(cats[t.cat] || 'general')}</a> | by ${renderAvatarHtml(t.author, 'xs')}<a class="author-link" href="${esc(routeHref(`/u/${t.author}`))}" data-author-id="${esc(t.author)}" data-author-raw="${esc(t.author_name)}" data-author-short="1">${authorLabel}</a> ${renderWeightBadgeHtml(t.author, 'weight: ')}</div>
           <div class="topic-mobile-meta">#${t.tid} | ${t.replies} ${t.replies === 1 ? 'reply' : 'replies'} | score ${t.score}</div>
         </td>
         <td class="num">${t.replies}</td>
@@ -3391,8 +3457,13 @@
         <tr class="post-head"><td colspan="2"><div class="post-head-flex"><span>${esc(opts.headLeft)}${unenc}</span><span>${esc(opts.headRight)}</span></div></td></tr>
         <tr>
           <td class="post-author">
-            <a class="uname" href="${esc(routeHref(`/u/${opts.author}`))}" data-author-id="${esc(opts.author)}" data-author-raw="${esc(opts.name)}">${renderAuthorLabelSync(opts.author, opts.name, false)}</a>
-            <div class="rank">${esc(ROLE[opts.role] || 'member')}</div>
+            <div class="post-author-id">
+              <a href="${esc(routeHref(`/u/${opts.author}`))}" aria-label="${esc(opts.name || shortAddr(opts.author))}">${renderAvatarHtml(opts.author, 'md')}</a>
+              <div class="post-author-meta">
+                <a class="uname" href="${esc(routeHref(`/u/${opts.author}`))}" data-author-id="${esc(opts.author)}" data-author-raw="${esc(opts.name)}">${renderAuthorLabelSync(opts.author, opts.name, false)}</a>
+                <div class="rank">${esc(ROLE[opts.role] || 'member')}</div>
+              </div>
+            </div>
             <div class="stat weight-stat">${renderWeightBadgeHtml(opts.author, 'weight: ')}</div>
             <div class="stat">score: ${opts.score}</div>
             <div class="stat">tips: ${esc(fmtUnit(opts.tips))}</div>
@@ -3741,7 +3812,7 @@
       ${!newestOk ? '<div class="banner err">Unable to read profile from the active circle (RPC error), so profile editing is disabled to prevent overwriting newer data.</div>' : ''}
       <div class="cat-bar"><span>Profile${holder.handle ? ` (@${esc(holder.handle)})` : ''}</span><span>${esc(ROLE[role] || 'Member')}${banned ? ' [BANNED]' : ''}</span></div>
       <div class="table-wrap"><table class="board kv-table">
-        <tr><th class="th-label">Username</th><td>${holder.handle ? `<strong class="uname">@${esc(holder.handle)}</strong>` : '<span class="muted">(unregistered address)</span>'}</td></tr>
+        <tr><th class="th-label">Username</th><td><div class="profile-id-row">${renderAvatarHtml(addr, 'md')}<div>${holder.handle ? `<strong class="uname">@${esc(holder.handle)}</strong>` : '<span class="muted">(unregistered address)</span>'}</div></div></td></tr>
         <tr><th>Display Name</th><td>${esc(shownName)}</td></tr>
         <tr><th>Forum Account Address</th><td class="mono">${esc(addr)}</td></tr>
         <tr><th>Weight</th><td id="u-weight-cell"><strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.hasFunders ? ' <span class="badge">linked wallet (informational)</span>' : ''}</td></tr>
@@ -3966,9 +4037,14 @@
         }
         return `<tr>
           <td>
-            <div class="topic-title"><a class="author-link" href="${esc(routeHref(`/u/${u.addr}`))}">${esc(label)}</a></div>
-            <div class="topic-sub">${esc(sub)}<span class="mono nowrap">${esc(shortAddr(u.addr))}</span></div>
-            <div class="user-mobile-meta">rep ${u.rep} | ${u.posts} ${u.posts === 1 ? 'post' : 'posts'} | epoch ${u.joined}</div>
+            <div class="user-row-id">
+              <a href="${esc(routeHref(`/u/${u.addr}`))}" aria-label="${esc(label)}">${renderAvatarHtml(u.addr, 'sm')}</a>
+              <div class="user-row-meta">
+                <div class="topic-title"><a class="author-link" href="${esc(routeHref(`/u/${u.addr}`))}">${esc(label)}</a></div>
+                <div class="topic-sub">${esc(sub)}<span class="mono nowrap">${esc(shortAddr(u.addr))}</span></div>
+                <div class="user-mobile-meta">rep ${u.rep} | ${u.posts} ${u.posts === 1 ? 'post' : 'posts'} | epoch ${u.joined}</div>
+              </div>
+            </div>
           </td>
           <td><span class="badge ${roleCls}">${esc(roleLabel)}</span>${u.banned ? '<span class="badge err">banned</span>' : ''}</td>
           <td>${renderWeightBadgeHtml(u.addr, '')}</td>
@@ -4707,8 +4783,11 @@
              ${st.account.handle ? '<div class="form-row"><button type="button" class="btn" id="ac-scan-funders">link wallet</button></div>' : ''}`;
         body.innerHTML = `
           <div class="acct-summary">
-            <div class="acct-summary-row"><span class="acct-summary-label">balance</span><span class="acct-summary-val">${esc(fmtUnit(holder.posterRaw))}</span><span class="muted">for fees and tips</span></div>
-            <div class="acct-summary-row"><span class="acct-summary-label">weight</span><span class="acct-summary-val">${esc(fmtUnit(holder.totalRaw))}</span><span class="muted">${holder.hasFunders ? 'balance + linked wallet' : 'forum balance'}</span></div>
+            ${renderAvatarHtml(st.account.address, 'md')}
+            <div class="acct-summary-body">
+              <div class="acct-summary-row"><span class="acct-summary-label">balance</span><span class="acct-summary-val">${esc(fmtUnit(holder.posterRaw))}</span><span class="muted">for fees and tips</span></div>
+              <div class="acct-summary-row"><span class="acct-summary-label">weight</span><span class="acct-summary-val">${esc(fmtUnit(holder.totalRaw))}</span><span class="muted">${holder.hasFunders ? 'balance + linked wallet' : 'forum balance'}</span></div>
+            </div>
           </div>
           <div class="acct-section">
             <strong>deposit ${esc(unit)}</strong>
