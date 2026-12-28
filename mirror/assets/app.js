@@ -887,7 +887,7 @@
 
   let rpcInFlight = 0;
   const rpcWaiters = [];
-  const MAX_RPC_CONC = 2;
+  const MAX_RPC_CONC = 4;
   async function acquireRpcSlot() {
     if (rpcInFlight < MAX_RPC_CONC) { rpcInFlight++; return; }
     await new Promise((r) => rpcWaiters.push(r));
@@ -942,7 +942,7 @@
             const code = data.error.code;
             if ((code === -32012 || code === -32005) && i + 1 < maxAttempts) {
               lastErr = new Error(formatRpcError(data.error, 'rpc busy'));
-              await wait(350 * (2 ** i) + Math.floor(Math.random() * 150));
+              await wait(250 * (2 ** i) + Math.floor(Math.random() * 120));
               continue;
             }
             const perm = new Error(formatRpcError(data.error, 'rpc error'));
@@ -1316,19 +1316,24 @@
   }
 
   let runtimeCache = { ts: 0, val: null };
+  const feeCache = new Map();
   async function getRuntimeVersion(fresh = false) {
     const now = Date.now();
-    if (!fresh && runtimeCache.val && now - runtimeCache.ts < 60000) return runtimeCache.val;
+    if (!fresh && runtimeCache.val && now - runtimeCache.ts < 300000) return runtimeCache.val;
     const rt = await rpcCall('octra_runtimeVersion', []);
     if (!rt || typeof rt !== 'object') throw new Error('Unable to read RPC runtimeVersion.');
     runtimeCache = { ts: now, val: rt };
     return rt;
   }
 
-  async function resolveFee(opType, fallbackOu, wireLen = 0) {
+  async function resolveFee(opType, fallbackOu, wireLen = 0, fresh = false) {
     const rt = await getRuntimeVersion();
     if (rt?.tx_signing?.mode !== 'opening') return String(fallbackOu);
     const sized = opType === 'circle_asset_put' || opType === 'circle_asset_put_encrypted';
+    const key = sized ? `${opType}:${Math.max(0, num(wireLen))}` : `${opType}:${fallbackOu}`;
+    const now = Date.now();
+    const hit = feeCache.get(key);
+    if (!fresh && hit && now - hit.ts < 60000) return hit.val;
     const params = sized ? [opType, Math.max(0, num(wireLen))] : [opType];
     const q = await rpcCall('octra_recommendedFee', params);
     if (!q || typeof q !== 'object') throw new Error(`Unable to fetch fee quote for ${opType}.`);
@@ -1343,27 +1348,33 @@
     } else if (opType === 'deploy_circle' || opType === 'circle_program_update') {
       const fb = BigInt(bigStr(fallbackOu));
       if (want < fb) want = fb;
-      return (want < min ? min : want).toString();
+      const out = (want < min ? min : want).toString();
+      feeCache.set(key, { ts: now, val: out });
+      return out;
     }
     if (want < min) want = min;
     if (lim > 0n && want > lim) want = lim;
-    return want.toString();
+    const out = want.toString();
+    feeCache.set(key, { ts: now, val: out });
+    return out;
   }
 
   async function waitTxConfirmed(txHash, opType = 'circle_call') {
     let lastTx = null;
-    for (let i = 0; i < 60; i++) {
-      await wait(1200);
+    for (let i = 0; i < 120; i++) {
+      await wait(i === 0 ? 500 : 400);
       if (opType === 'circle_call') {
         const rcpt = await rpcCall('contract_receipt', [txHash]).catch(() => null);
         if (rcpt && typeof rcpt === 'object' && typeof rcpt.success === 'boolean') {
           if (rcpt.success === false) throw new Error(formatRpcError(rcpt.error, 'program execution failed'));
           return { tx: lastTx || { status: 'confirmed', epoch: rcpt.epoch }, receipt: rcpt };
         }
-        const tx = await rpcCall('octra_transaction', [txHash]).catch(() => null);
-        if (tx && tx.status) lastTx = tx;
-        if (tx && tx.status && tx.status !== 'pending' && tx.status !== 'confirmed') {
-          throw new Error(formatRpcError(tx.error, `tx ${tx.status}`));
+        if (i === 4 || (i > 4 && i % 6 === 0)) {
+          const tx = await rpcCall('octra_transaction', [txHash]).catch(() => null);
+          if (tx && tx.status) lastTx = tx;
+          if (tx && tx.status && tx.status !== 'pending' && tx.status !== 'confirmed') {
+            throw new Error(formatRpcError(tx.error, `tx ${tx.status}`));
+          }
         }
       } else {
         const tx = await rpcCall('octra_transaction', [txHash]).catch(() => null);
@@ -1381,11 +1392,14 @@
   }
 
   async function submitSignedTx(signer, to, amountRaw, ou, opType, encryptedData = null, message = null, nonceOverride = null) {
-    const rt = await getRuntimeVersion();
-    const useOu = await resolveFee(opType, ou, encryptedData ? encryptedData.length : 0);
+    const needNonce = nonceOverride === null || nonceOverride === undefined;
+    const [rt, useOu, bal] = await Promise.all([
+      getRuntimeVersion(),
+      resolveFee(opType, ou, encryptedData ? encryptedData.length : 0),
+      needNonce ? fetchBalance(signer.address, true) : Promise.resolve(null)
+    ]);
     let nonce = nonceOverride;
-    if (nonce === null || nonce === undefined) {
-      const bal = await fetchBalance(signer.address, true);
+    if (needNonce) {
       if (!bal) throw new Error('Unable to fetch current account nonce from RPC. Please retry.');
       nonce = bal.nonce + 1;
     }
@@ -1414,7 +1428,7 @@
     return `${m.thread_count}:${m.post_count}:${m.flag_count}:${m.mod_count}:${m.user_count}:${m.kv_entries}:${m.kv_bytes}:${m.next_circle}:${m.read_only ? 1 : 0}:${m.reg_paused ? 1 : 0}:${(m.categories || []).join(',')}`;
   }
 
-  async function executeCircleCall(method, params, amountRaw = '0', ou = '10000', targetCircle = null) {
+  async function executeCircleCall(method, params, amountRaw = '0', ou = '10000', targetCircle = null, evictAddr = '') {
     const cid = targetCircle || st.active?.circle;
     if (!cid) throw new Error('no active circle');
     if (!st.account.signedIn) {
@@ -1429,24 +1443,30 @@
       flashBanner('tx-banner', `${method} submitted (${txHash.slice(0, 12)}...), confirming onchain...`);
       const res = await waitTxConfirmed(txHash, 'circle_call');
       const targetEpoch = num(res?.receipt?.epoch);
-      for (let attempt = 0; attempt < 6; attempt++) {
+      for (let attempt = 0; attempt < 4; attempt++) {
         st.viewCache.clear();
         await walkShards(true);
         const cur = st.shards.find((s) => s.circle === cid) || st.shards[st.shards.length - 1];
-        if (cur && (metaFingerprint(cur.meta) !== prevFp || (targetEpoch > 0 && cur.meta.epoch >= targetEpoch))) break;
-        await wait(600);
+        if (cur && ((targetEpoch > 0 && cur.meta.epoch >= targetEpoch) || metaFingerprint(cur.meta) !== prevFp)) break;
+        if (targetEpoch === 0 && attempt === 0) break;
+        await wait(300);
       }
-      st.viewCache.clear();
-      st.balCache.clear();
-      st.acctCache.clear();
-      st.funderCache.clear();
-      await refreshAccountContext();
+      st.balCache.delete(st.account.address);
+      if (evictAddr) st.balCache.delete(evictAddr);
+      if (method === 'register_account') {
+        st.acctCache.clear();
+        st.funderCache.clear();
+      }
       const scrollY = window.scrollY;
       flashBanner('tx-banner', `${method} confirmed onchain.`, 'ok');
       setTimeout(() => flashBanner('tx-banner', ''), 4000);
+      const acctTask = (method === 'register_account' || method === 'mod_action' || method === 'set_profile')
+        ? refreshAccountContext()
+        : updateHeaderButton();
       await render();
       st.liveFp = metaFingerprint(st.active?.meta);
       if (method !== 'create_thread') window.scrollTo(0, scrollY);
+      acctTask.catch(() => {});
       return res;
     } finally {
       st.txBusy = false;
@@ -2029,7 +2049,7 @@
       </div>`;
 
     wireFeedComposer(route);
-    await hydrateBalances(app, true);
+    hydrateBalances(app, true).catch(() => {});
   }
 
   async function renderThread(route, tid) {
@@ -2250,7 +2270,7 @@
               num(btn.getAttribute('data-tt')),
               num(btn.getAttribute('data-tid')),
               num(btn.getAttribute('data-seq'))
-            ], micro, tipFee);
+            ], micro, tipFee, null, postMeta?.author || '');
           } catch (err) {
             let warn = err.message || String(err);
             if (!err?.permanent) {
@@ -2350,7 +2370,8 @@
       };
     }
 
-    await Promise.all([hydrateMedia(app, route.active.circle), hydrateBalances(app, true)]);
+    hydrateMedia(app, route.active.circle).catch(() => {});
+    hydrateBalances(app, true).catch(() => {});
   }
 
   async function renderUser(addr) {
@@ -3864,16 +3885,16 @@ Weight: <strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.hasFunders ? `
       if (isUserBusy()) return;
       st.liveFp = fp;
       st.viewCache.clear();
-      st.balCache.clear();
+      if (st.account.signedIn) st.balCache.delete(st.account.address);
       if (freshMeta.next_circle && freshMeta.next_circle !== st.active.meta.next_circle) {
         await walkShards(true);
       } else {
         st.active.meta = freshMeta;
       }
-      await refreshAccountContext();
       const y = window.scrollY;
       await render();
       window.scrollTo(0, y);
+      if (st.account.signedIn) updateHeaderButton().catch(() => {});
     } catch (_) {
     } finally {
       st.liveBusy = false;
@@ -3882,7 +3903,7 @@ Weight: <strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.hasFunders ? `
 
   function startLivePoll() {
     if (st.liveTimer) clearInterval(st.liveTimer);
-    st.liveTimer = setInterval(checkLiveUpdates, 12000);
+    st.liveTimer = setInterval(checkLiveUpdates, 8000);
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'visible') checkLiveUpdates();
     });
@@ -3911,6 +3932,9 @@ Weight: <strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.hasFunders ? `
       await refreshAccountContext();
       await render();
       startLivePoll();
+      if (st.account.signedIn) {
+        getRuntimeVersion().then(() => resolveFee('circle_call', 10000)).catch(() => {});
+      }
     } catch (err) {
       $('app').innerHTML = `<div class="box">Failed to boot client: ${esc(err.message || err)}</div>`;
     }
