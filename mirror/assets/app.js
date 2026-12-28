@@ -888,25 +888,21 @@
   }
 
   function formatInlineMd(text) {
-    const parts = text.split(/(`[^`\n]+`)/g);
-    let out = '';
-    for (const part of parts) {
-      if (part.length >= 2 && part[0] === '`' && part[part.length - 1] === '`') {
-        out += `<code class="inline-code">${esc(part.slice(1, -1))}</code>`;
-        continue;
-      }
-      let s = esc(part);
-      s = s.replace(/\[([^\]]+)\]\((https?:\/\/(?:(?!&quot;|&#39;|&lt;|&gt;)[^\s)])+)\)/g, (_, label, url) => `<a href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>`);
-      s = s.replace(/(^|[\s(])(https?:\/\/(?:(?!&quot;|&#39;|&lt;|&gt;)[^\s<)])+)/g, (_, pre, url) => {
-        const clean = url.replace(/[.,;:!?]+$/, '');
-        const trail = url.slice(clean.length);
-        return `${pre}<a href="${clean}" target="_blank" rel="noopener noreferrer">${clean}</a>${trail}`;
-      });
-      s = s.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
-      s = s.replace(/(^|[^*])\*([^*\s\n](?:[^*\n]*[^*\s\n])?)\*(?!\*)/g, '$1<em>$2</em>');
-      out += s;
-    }
-    return out;
+    const codes = [];
+    const masked = String(text || '').replace(/\u0000/g, '').replace(/`([^`\n]+)`/g, (_, inner) => {
+      const idx = codes.push(`<code class="inline-code">${esc(inner)}</code>`) - 1;
+      return `\u0000CODE${idx}\u0000`;
+    });
+    let s = esc(masked);
+    s = s.replace(/\[([^\]]+)\]\((https?:\/\/(?:(?!&quot;|&#39;|&lt;|&gt;)[^\s)])+)\)/g, (_, label, url) => `<a href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>`);
+    s = s.replace(/(^|[\s(])(https?:\/\/(?:(?!&quot;|&#39;|&lt;|&gt;)[^\s<)])+)/g, (_, pre, url) => {
+      const clean = url.replace(/[.,;:!?]+$/, '');
+      const trail = url.slice(clean.length);
+      return `${pre}<a href="${clean}" target="_blank" rel="noopener noreferrer">${clean}</a>${trail}`;
+    });
+    s = s.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
+    s = s.replace(/(^|[^*])\*([^*\s\n](?:[^*\n]*[^*\s\n])?)\*(?!\*)/g, '$1<em>$2</em>');
+    return s.replace(/\u0000CODE(\d+)\u0000/g, (_, i) => codes[Number(i)] || '');
   }
 
   function renderProseBlock(chunk) {
