@@ -2019,6 +2019,7 @@
       const unenc = m.privacy_mode === 1 && !opts.hidden && opts.plaintext ? ' <span class="badge err">UNENCRYPTED</span>' : '';
       return `
       <table class="post-table${opts.nested ? ' nested-reply' : ''}" data-post-key="${pKey}">
+        <colgroup><col class="col-author"><col></colgroup>
         <tr class="post-head"><td colspan="2"><div class="post-head-flex"><span>${esc(opts.headLeft)}${unenc}</span><span>${esc(opts.headRight)}</span></div></td></tr>
         <tr>
           <td class="post-author">
