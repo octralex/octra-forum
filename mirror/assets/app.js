@@ -1175,7 +1175,7 @@
         const pref = el.getAttribute('data-bal-prefix') || '';
         el.textContent = `${pref}${txt}`;
         if (info.hasFunders) {
-          el.title = `Holder weight (forum + ${info.funders.length} funding sender${info.funders.length > 1 ? 's' : ''}: ${info.funders.map((f) => shortAddr(f.addr)).join(', ')}, informational, self-custody wallets only)`;
+          el.title = `Holder weight (forum wallet + ${info.funders.length} linked wallet${info.funders.length > 1 ? 's' : ''}: ${info.funders.map((f) => shortAddr(f.addr)).join(', ')}, informational, self-custody wallets only)`;
         } else {
           el.title = 'Holder weight';
         }
@@ -2386,8 +2386,8 @@
       <table class="board">
         <tr><th class="th-label">Display Name</th><td>${esc(name || '(unset)')}</td></tr>
         <tr><th>Forum Account Address</th><td class="mono">${esc(addr)}</td></tr>
-        <tr><th>Weight</th><td id="u-weight-cell"><strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.hasFunders ? ` <span class="badge">${holder.funders.length} funding sender${holder.funders.length > 1 ? 's' : ''} (informational)</span>` : ''}</td></tr>
-        <tr id="u-funders-row"${holder.funders.length ? '' : ' hidden'}><th>Funding Sender Wallets</th><td><div id="u-funders-list" class="funder-list">${holder.funders.map((f) => `<div>${esc(f.addr)}</div>`).join('')}</div></td></tr>
+        <tr><th>Weight</th><td id="u-weight-cell"><strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.hasFunders ? ` <span class="badge">${holder.funders.length} linked wallet${holder.funders.length > 1 ? 's' : ''} (informational)</span>` : ''}</td></tr>
+        <tr id="u-funders-row"${holder.funders.length ? '' : ' hidden'}><th>Linked Wallets</th><td><div id="u-funders-list" class="funder-list">${holder.funders.map((f) => `<div>${esc(f.addr)}</div>`).join('')}</div></td></tr>
         <tr><th>Bio</th><td>${esc(bio || '(none)')}</td></tr>
         <tr><th>Lifetime Posts</th><td>${posts}</td></tr>
         <tr><th>Lifetime Reputation</th><td>${rep}</td></tr>
@@ -2406,7 +2406,7 @@
       resolveHolderInfo(addr, false, true, true).then((full) => {
         const wCell = $('u-weight-cell');
         if (!wCell || !wCell.isConnected) return;
-        wCell.innerHTML = `<strong>${esc(fmtUnit(full.totalRaw))}</strong>${full.hasFunders ? ` <span class="badge">${full.funders.length} funding sender${full.funders.length > 1 ? 's' : ''} (informational)</span>` : ''}`;
+        wCell.innerHTML = `<strong>${esc(fmtUnit(full.totalRaw))}</strong>${full.hasFunders ? ` <span class="badge">${full.funders.length} linked wallet${full.funders.length > 1 ? 's' : ''} (informational)</span>` : ''}`;
         const fRow = $('u-funders-row');
         const fList = $('u-funders-list');
         if (fRow && fList && full.funders.length) {
@@ -2883,16 +2883,20 @@
         a: `${title} is a community discussion board running directly onchain. Every topic, reply, vote, tip, uploaded image, moderation log entry, and encrypted account vault is stored inside linked WASM Circles with no central backend or database.`
       },
       {
-        q: `How do I create an account, and why does registration ask for 1 ${unit}?`,
-        a: `Click Sign In / Register, pick a username and strong passphrase (12+ characters), and send 1 ${unit} from your wallet to the generated forum address. The 1 ${unit} funding threshold is enforced by the web client to deter spam while funding your own transaction fees and tips. Your balance remains 100% yours and can be withdrawn back anytime.`
+        q: `How do I register an account, and why does it ask for 1 ${unit}?`,
+        a: `1) Click Sign In / Register and open Register New Account. 2) Pick a username (3-32 characters) and a strong passphrase (12+ characters, save it in a password manager). Your browser generates a dedicated forum wallet and encrypts it locally before storing it onchain. 3) Send at least 1 ${unit} from a self-custody wallet you control (never an exchange) to the generated forum address. Once confirmed onchain, registration finishes automatically. The 1 ${unit} is not a fee paid to anyone: it stays 100% yours inside your forum wallet for tiny network fees and tips, and can be withdrawn anytime.`
       },
       {
-        q: 'Can I sign in from another device, and what if my password is ever exposed?',
-        a: 'Yes. Your account key is encrypted locally in your browser (PBKDF2-SHA256 600k iterations + AES-256-GCM) and stored onchain inside the forum Circle. Because historical onchain transactions are immutable, changing your password does not erase older vault ciphertexts from chain history. If a password is ever leaked, withdraw your funds to a brand-new account.'
+        q: `How does Weight work, and how do I link wallets?`,
+        a: `Weight signals public ${unit} holdings across the forum without ever connecting or sharing your main wallet's private key. Your Weight equals your forum wallet balance plus the live public balance of each linked self-custody wallet. The wallet you send your initial 1 ${unit} registration transfer from is linked automatically and recorded onchain. To link extra wallets (or top up), open your top-right Account menu, copy your forum address, send at least 0.1 ${unit} from each self-custody wallet you want linked, and click Refresh Balance & Linked Wallets once confirmed. Never send from or withdraw to an exchange hot wallet.`
       },
       {
-        q: 'What is the difference between Wallet Balance in the header and Weight in the forum?',
-        a: `The top-right profile button displays your own forum account spendable balance used for posting fees and tips. Everywhere in the forum (topic lists, posts, users directory, and author profiles), holder Weight is shown, summing the forum wallet plus self-custody wallets that have sent at least 0.1 ${unit} to that forum address (informational only, never fund or withdraw via an exchange hot wallet).`
+        q: 'What is the difference between Balance in the top right and Weight in the forum?',
+        a: `The top-right account button shows only your spendable forum wallet balance (used for posting fees and tips). Everywhere inside the forum (topic lists, posts, users directory, and author profiles), your combined Weight is shown instead.`
+      },
+      {
+        q: 'Can I sign in from another device, and what if my passphrase is ever exposed?',
+        a: 'Yes. Your account key is encrypted locally in your browser (PBKDF2-SHA256 600k iterations + AES-256-GCM) and stored onchain inside the forum Circle, so you can sign in from any browser with your username and passphrase. Because historical onchain transactions are immutable, changing your passphrase does not erase older vault ciphertexts from chain history. If a passphrase is ever leaked, withdraw your funds to a brand-new account.'
       },
       {
         q: `How do upvotes, reputation, and ${unit} tips work?`,
@@ -3263,23 +3267,27 @@
         const holder = await resolveHolderInfo(st.account.address, true, true);
         const funderHtml = holder.funders.length
           ? holder.funders.map((f) => `<div class="form-row"><span class="mono">${esc(f.addr)}</span> <strong>${esc(fmtUnit(f.raw, true))}</strong> <button type="button" class="btn btn-sm" data-use-wd="${esc(f.addr)}">Use for Withdraw</button></div>`).join('')
-          : `<div class="muted">None detected yet (send &ge; 0.1 ${esc(unit)} from any self-custody wallet below).</div>`;
+          : `<div class="muted">None linked yet. Send at least 0.1 ${esc(unit)} from any self-custody wallet to your forum address above, then click Refresh.</div>`;
         body.innerHTML = `
           <div class="code-box">Username: <strong>${esc(st.account.handle ? '@' + st.account.handle : '(imported key)')}</strong>
-Forum Wallet Balance: <strong>${esc(fmtUnit(holder.posterRaw))}</strong> (for fees and tipping)
-Weight: <strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.hasFunders ? ` (${holder.funders.length} funding sender${holder.funders.length > 1 ? 's' : ''})` : ''}</div>
+Forum Wallet Balance: <strong>${esc(fmtUnit(holder.posterRaw))}</strong> (spendable, shown only in top right)
+Weight: <strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.hasFunders ? ` (forum wallet + ${holder.funders.length} linked wallet${holder.funders.length > 1 ? 's' : ''}, shown in forum)` : ' (shown in forum)'}</div>
           <div class="form-grid">
-            <strong>Add ${esc(unit)} (Top Up)</strong>
-            <div class="muted">Send ${esc(unit)} from any self-custody wallet you control to your forum address below.</div>
+            <strong>Top Up Balance or Link Wallets for Weight</strong>
+            <ul class="help-list">
+              <li>Send any amount of ${esc(unit)} to your forum address below to top up fees and tips.</li>
+              <li>To add a wallet's public balance to your forum <strong>Weight</strong>, send at least <strong>0.1 ${esc(unit)}</strong> from that self-custody wallet to this address (your main private key is never shared).</li>
+              <li>Your registration wallet is saved onchain automatically. Additional linked wallets appear from recent incoming transfers. Never send from an exchange hot wallet.</li>
+            </ul>
             <div class="copy-row">
               <span class="copy-val">${esc(st.account.address)}</span>
               <button type="button" id="ac-copy-addr" class="btn btn-sm">Copy</button>
             </div>
             <div class="form-row">
-              <button type="button" id="ac-check-topup" class="btn btn-primary btn-sm">Refresh Balance &amp; Funding Senders</button>
+              <button type="button" id="ac-check-topup" class="btn btn-primary btn-sm">Refresh Balance &amp; Linked Wallets</button>
             </div>
             <div>
-              <div class="field-label">Funding Sender Wallets (${holder.funders.length})</div>
+              <div class="field-label">Linked Wallets for Weight (${holder.funders.length})</div>
               <div class="code-box funder-list">${funderHtml}</div>
             </div>
           </div>
@@ -3505,7 +3513,12 @@ Weight: <strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.hasFunders ? `
         if (!pending) {
           pane.innerHTML = `
             <div class="form-grid">
-              <div class="muted">Creates a persistent onchain forum wallet encrypted locally (V2: 600k PBKDF2-SHA256 + AES-256-GCM). Fund it once from a self-custody wallet and use it on every device.</div>
+              <div class="muted"><strong>How registration works:</strong></div>
+              <ul class="help-list">
+                <li><strong>Step 1:</strong> Pick a username and strong passphrase (12+ chars). Your browser generates a dedicated forum wallet and encrypts it locally before storing it onchain.</li>
+                <li><strong>Step 2:</strong> Send <strong>1 ${esc(unit)}</strong> from your self-custody wallet (never an exchange) to the generated address. That funding wallet is linked automatically so its public balance counts toward your forum <strong>Weight</strong> without exposing your main key.</li>
+                <li><strong>Step 3:</strong> Your 1 ${esc(unit)} stays 100% yours inside your forum wallet for posting fees and tips, and can be withdrawn anytime.</li>
+              </ul>
               <div>
                 <label class="field-label" for="rg-handle">Username (3-32 chars: letters, numbers, _ or -)</label>
                 <input id="rg-handle" class="input" type="text" maxlength="32" placeholder="Choose a username" autocomplete="username">
@@ -3576,10 +3589,10 @@ Weight: <strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.hasFunders ? `
           pane.innerHTML = `
             <div class="form-grid">
               ${!pending.persisted ? `<div class="banner err">Browser localStorage is blocked or unavailable. Download your Key Backup JSON first before sending any ${esc(unit)} so you cannot lose your funds if this tab closes.</div>` : ''}
-              <div class="muted">${pending.persisted ? `From a self-custody wallet you control, send <strong>1 ${esc(unit)}</strong> to your new forum account below. Your key is saved in this browser until registration confirms onchain.` : `Click <strong>Export Key Backup</strong> below to unlock the funding address safely.`}</div>
+              <div class="muted">${pending.persisted ? `Send <strong>1 ${esc(unit)}</strong> from the self-custody wallet you want linked to your forum <strong>Weight</strong> (never an exchange). Your 1 ${esc(unit)} stays yours for fees and tips, and can be withdrawn anytime. Your pending key is saved in this browser until registration confirms onchain.` : `Click <strong>Export Key Backup</strong> below to unlock the funding address safely.`}</div>
               ${canRevealFunding ? `
               <div>
-                <div class="field-label">1. Recipient Address</div>
+                <div class="field-label">1. Send to Your New Forum Address</div>
                 <div class="copy-row">
                   <span class="copy-val">${esc(pending.address)}</span>
                   <button type="button" id="rg-cp-addr" class="btn btn-sm">Copy</button>
@@ -3588,9 +3601,10 @@ Weight: <strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.hasFunders ? `
               <div>
                 <div class="field-label">2. Amount &amp; Username (@${esc(pending.handle)})</div>
                 <div class="copy-row">
-                  <span class="copy-val">1 ${esc(unit)}</span>
+                  <span class="copy-val">1 ${esc(unit)} (minimum, from a self-custody wallet)</span>
                 </div>
-              </div>` : ''}
+              </div>
+              <div class="muted">Once confirmed onchain (usually 10-20s), registration completes automatically and links your sender wallet's public balance to your Weight. You can link more wallets later from your Account menu by sending &ge; 0.1 ${esc(unit)} from each wallet.</div>` : ''}
               <div class="form-row">
                 <input id="rg-new-handle" class="input flex-1" type="text" maxlength="32" value="${esc(pending.handle)}" placeholder="Change username (keeps same funded key)">
                 <button type="button" id="rg-chg-handle" class="btn btn-sm">Change Username</button>

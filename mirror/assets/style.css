@@ -125,6 +125,7 @@ td.post-body-cell { padding: 12px 14px; vertical-align: top; min-width: 0; overf
 .docs-box p { margin: 0 0 8px; line-height: 1.6; }
 .docs-box ul { margin: 0 0 10px; padding-left: 20px; line-height: 1.6; }
 .funder-list { display: grid; gap: 4px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; }
+.help-list { margin: 0; padding-left: 18px; color: var(--muted); font-size: 12px; line-height: 1.55; display: grid; gap: 3px; }
 .crumbs { font-size: 12px; color: var(--muted); margin-bottom: 8px; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 .board-name { font-weight: 700; font-size: 13px; }
 .board-desc { color: var(--muted); font-size: 12px; margin-top: 2px; }

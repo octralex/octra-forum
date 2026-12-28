@@ -28,16 +28,20 @@
       "a": "Octra Forum is a community discussion board running directly on the Octra network. Every topic, reply, vote, tip, uploaded image, moderation log entry, and encrypted account vault lives onchain inside linked Octra Circles with no central backend or database."
     },
     {
-      "q": "How do I create an account, and why does registration ask for 1 OCT?",
-      "a": "Click Sign In / Register, pick a username and strong passphrase (12+ characters), and send 1 OCT from a self-custody wallet to the generated forum address. The 1 OCT threshold is enforced in the web client to deter spam while funding your own transaction fees and tips. Your balance remains 100% yours and can be withdrawn back anytime."
+      "q": "How do I register an account, and why does it ask for 1 OCT?",
+      "a": "1) Click Sign In / Register and open Register New Account. 2) Pick a username (3-32 characters) and a strong passphrase (12+ characters, save it in a password manager). Your browser generates a dedicated forum wallet and encrypts it locally before storing it onchain. 3) Send at least 1 OCT from a self-custody wallet you control (never an exchange) to the generated forum address. Once confirmed onchain, registration finishes automatically. The 1 OCT is not a fee paid to anyone: it stays 100% yours inside your forum wallet for tiny network fees and tips, and can be withdrawn back anytime."
+    },
+    {
+      "q": "How does Weight work, and how do I link wallets?",
+      "a": "Weight signals public OCT holdings across the forum without ever connecting or sharing your main wallet's private key. Your Weight equals your forum wallet balance plus the live public OCT balance of every linked self-custody wallet. The wallet you send your initial 1 OCT registration transfer from is linked automatically and stored onchain. To link extra wallets (or top up), open your top-right Account menu, copy your forum address, send at least 0.1 OCT from each self-custody wallet you want linked, and click Refresh Balance & Linked Wallets once confirmed. Additional linked wallets are detected from recent incoming transfers. Never send from or withdraw to an exchange hot wallet."
+    },
+    {
+      "q": "What is the difference between Balance in the top right and Weight in the forum?",
+      "a": "The top-right account button shows only your spendable forum wallet balance (used for posting fees and tips). Everywhere inside the forum (topic lists, posts, users directory, and author profiles), your combined Weight is shown instead."
     },
     {
       "q": "Can I sign in from another device, and what if my passphrase is ever leaked?",
-      "a": "Yes. Your account key is encrypted locally in your browser (V2: PBKDF2-SHA256 600k iterations + AES-256-GCM) and stored onchain inside the forum Circle. Because historical onchain transactions are immutable, changing your passphrase does not delete older vault ciphertexts from chain history. If a passphrase is ever exposed, withdraw funds to a brand-new account."
-    },
-    {
-      "q": "What is the difference between Wallet Balance in the header and Weight in the forum?",
-      "a": "The top-right profile button displays your own forum account spendable balance used for posting fees and tips. Everywhere in the forum (topic lists, posts, users directory, and author profiles), holder Weight is shown, summing the forum wallet plus self-custody wallets that sent at least 0.1 OCT to that forum address (informational only, never fund from or withdraw directly to an exchange hot wallet)."
+      "a": "Yes. Your account key is encrypted locally in your browser (V2: PBKDF2-SHA256 600k iterations + AES-256-GCM) and stored onchain inside the forum Circle, so you can sign in from any browser with your username and passphrase. Because historical onchain transactions are immutable, changing your passphrase does not delete older vault ciphertexts from chain history. If a passphrase is ever exposed, withdraw funds to a brand-new account."
     },
     {
       "q": "How do upvotes, reputation, and tips work?",
