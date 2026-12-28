@@ -98,6 +98,7 @@
     txDetailCache: new Map(),
     lastReplyCache: new Map(),
     priceOracle: null,
+    priceOracleAttemptTs: 0,
     userDir: null,
     feedCache: null,
     usingSnapshot: false,
@@ -1754,7 +1755,8 @@
     const o = oracleConfig();
     if (!o) return null;
     const now = Date.now();
-    if (!force && st.priceOracle && now - st.priceOracle.ts < 55000) return st.priceOracle;
+    if (!force && now - st.priceOracleAttemptTs < 55000) return st.priceOracle;
+    st.priceOracleAttemptTs = now;
     try {
       const res = await rpcCall('octra_programCall', [o.program, 'get_price', [o.pair, o.ttl]], { maxAttempts: 2 });
       const rawStr = typeof res?.result === 'string' || typeof res?.result === 'number' ? String(res.result).trim() : '';

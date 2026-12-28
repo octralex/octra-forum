@@ -372,9 +372,12 @@ async function handleRpcProxy(context, url) {
     if (rawMem) {
       const now = Date.now();
       if (cacheableReq && now < rawMem.exp) {
+        if (rawMem.error) {
+          return rpcJsonResponse({ jsonrpc: '2.0', id: reqId, error: rawMem.error }, 'HIT-MEM-ERR', 200, rawMem.fetchedAt || 0);
+        }
         return rpcJsonResponse({ jsonrpc: '2.0', id: reqId, result: rawMem.result }, 'HIT-MEM', 200, rawMem.fetchedAt || 0);
       }
-      if (now < rawMem.staleExp) staleEntry = rawMem;
+      if (!rawMem.error && now < rawMem.staleExp) staleEntry = rawMem;
     }
     if (cacheableReq && cache && edgeKey) {
       const edgeHit = await cache.match(edgeKey);
@@ -410,6 +413,14 @@ async function handleRpcProxy(context, url) {
   if (data.error) {
     if (!fresh && staleEntry && (data.error.code === -32005 || data.error.code === -32012)) {
       return rpcJsonResponse({ jsonrpc: '2.0', id: reqId, result: staleEntry.result }, 'STALE', 200, staleEntry.fetchedAt || 0);
+    }
+    if (method === 'octra_programCall' && data.error.code === -32000 && memKey) {
+      const now = Date.now();
+      if (memRpcCache.size >= 256) {
+        const first = memRpcCache.keys().next().value;
+        if (first !== undefined) memRpcCache.delete(first);
+      }
+      memRpcCache.set(memKey, { exp: now + 15000, staleExp: 0, fetchedAt: now, error: data.error });
     }
     return rpcJsonResponse({ jsonrpc: '2.0', id: reqId, error: data.error }, 'MISS-ERR');
   }
