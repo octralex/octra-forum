@@ -5257,8 +5257,8 @@ weight: <strong>${esc(fmtUnit(holder.totalRaw))}</strong>${holder.hasFunders ? '
   (async () => {
     try {
       const [res, vRes] = await Promise.all([
-        fetch('/forum.config.json', { cache: 'no-store' }),
-        fetch('/version.json', { cache: 'no-store' }).catch(() => null)
+        fetch('/forum.config.json'),
+        fetch('/version.json').catch(() => null)
       ]);
       st.cfg = await res.json();
       if (vRes && vRes.ok) st.ver = await vRes.json().catch(() => null);

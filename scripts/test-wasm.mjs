@@ -663,6 +663,9 @@ test('CSP origins in mirror/_headers and mirror/index.html match mirror/forum.co
   assert.ok(html.includes('property="og:image"'), 'index.html missing og:image');
   assert.ok(html.includes('name="twitter:card" content="summary_large_image"'), 'index.html missing twitter:card');
   assert.ok(hdr.includes('/assets/og-card.png') && hdr.includes('Cross-Origin-Resource-Policy: cross-origin'), '_headers missing cross-origin CORP for og-card.png');
+  assert.ok(hdr.includes('/assets/style.css') && hdr.includes('max-age=31536000, immutable'), '_headers missing immutable cache for style.css');
+  const css = fs.readFileSync(path.join(ROOT, 'mirror', 'assets', 'style.css'), 'utf8');
+  assert.ok(!/\bfont\s*:[^;{}]*\binherit\b/.test(css), 'style.css must not use invalid font shorthand with inherit');
 });
 
 test('social preview edge function renders dynamic metadata, protects E2E privacy, and scopes media proxy', async () => {

@@ -940,22 +940,25 @@ export async function onRequest(context) {
   const cm = url.pathname.match(CARD_ROUTE_RE);
   if (cm) return handleDynamicCard(context, url, cm);
 
-  const [cfg, indexRes] = await Promise.all([
+  const [cfg, ver, indexRes] = await Promise.all([
     loadAssetJson(env, url.origin, '/forum.config.json'),
+    loadAssetJson(env, url.origin, '/version.json'),
     env.ASSETS.fetch(new Request(`${url.origin}/index.html`, { method: 'GET' }))
   ]);
 
   if (!indexRes.ok) return new Response('Not found', { status: indexRes.status });
 
+  const preloadLinks = [];
+  if (ver?.assets?.style_css) preloadLinks.push(`</assets/style.css?v=${ver.assets.style_css}>; rel=preload; as=style`);
+  if (ver?.assets?.app_js) preloadLinks.push(`</assets/app.js?v=${ver.assets.app_js}>; rel=preload; as=script`);
+  const extraHeaders = preloadLinks.length ? { Link: preloadLinks.join(', ') } : {};
+
   if (!isPreviewClient(request, url)) {
-    const headers = buildSecurityHeaders(cfg, { 'Cache-Control': 'no-cache' });
+    const headers = buildSecurityHeaders(cfg, { 'Cache-Control': 'no-cache', ...extraHeaders });
     return new Response(request.method === 'HEAD' ? null : indexRes.body, { status: 200, headers });
   }
 
-  const [ver, baseHtml] = await Promise.all([
-    loadAssetJson(env, url.origin, '/version.json'),
-    indexRes.text()
-  ]);
+  const baseHtml = await indexRes.text();
 
   const cache = typeof caches !== 'undefined' ? caches.default : null;
   const bypassCache = url.searchParams.has('og');

@@ -110,6 +110,7 @@ const metaCsp = `default-src 'none'; script-src 'self'; style-src 'self'; img-sr
 const headerCsp = `${metaCsp}; frame-ancestors 'none'; upgrade-insecure-requests`;
 
 const siteTitle = lowerText(String(cfg.title || 'forum').trim());
+const siteSub = lowerText(String(cfg.subtitle || '').trim());
 const siteDesc = lowerText(String(cfg.description || cfg.subtitle || siteTitle).trim());
 const themeColor = String(cfg.theme?.header_bg || '#243f6b').trim();
 const siteOrigin = String(cfg.site_url || '').replace(/\/+$/, '');
@@ -129,6 +130,8 @@ if (fs.existsSync(idxPath)) {
     (_, a, b) => `${a}${metaCsp}${b}`
   );
   html = html.replace(/<title>[^<]*<\/title>/i, () => `<title>${escAttr(siteTitle)}</title>`);
+  html = html.replace(/(<a\s+id="site-title"\s+href="\/">)[^<]*(<\/a>)/i, (_, a, b) => `${a}${escAttr(siteTitle)}${b}`);
+  html = html.replace(/(<span\s+id="site-subtitle"\s+class="sub">)[^<]*(<\/span>)/i, (_, a, b) => `${a}${escAttr(siteSub)}${b}`);
   html = setMetaTag(html, 'name', 'description', siteDesc);
   html = setMetaTag(html, 'name', 'theme-color', themeColor);
   html = setMetaTag(html, 'property', 'og:site_name', siteTitle);

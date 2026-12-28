@@ -11,6 +11,14 @@
 /assets/*
   Cache-Control: public, max-age=60, must-revalidate
 
+/assets/style.css
+  ! Cache-Control
+  Cache-Control: public, max-age=31536000, immutable
+
+/assets/app.js
+  ! Cache-Control
+  Cache-Control: public, max-age=31536000, immutable
+
 /assets/og-card.png
   ! Cross-Origin-Resource-Policy
   Cross-Origin-Resource-Policy: cross-origin
@@ -30,4 +38,7 @@
   Cache-Control: public, max-age=3600
 
 /forum.config.json
+  Cache-Control: public, max-age=60
+
+/version.json
   Cache-Control: public, max-age=60
