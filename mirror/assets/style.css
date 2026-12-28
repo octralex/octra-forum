@@ -63,7 +63,26 @@ td.post-author { width: 215px; background: #f1f5fa; border-right: 1px solid var(
 .post-author .stat { color: #334155; margin: 2px 0; font-size: 12px; }
 .post-author .addr { color: #64748b; font-family: ui-monospace, monospace; font-size: 10px; margin-top: 6px; word-break: break-all; }
 td.post-body-cell { padding: 12px 14px; vertical-align: top; }
-.post-text { white-space: pre-wrap; word-break: break-word; min-height: 44px; font-size: 13px; line-height: 1.6; }
+.post-text { word-break: break-word; min-height: 44px; font-size: 13px; line-height: 1.6; }
+.md-prose { white-space: pre-wrap; margin: 0 0 6px; }
+.md-prose:last-child { margin-bottom: 0; }
+.md-h { font-weight: 700; color: #1e3557; margin: 8px 0 4px; font-size: 14px; }
+.md-quote { border-left: 3px solid var(--accent); padding: 2px 10px; margin: 6px 0; color: var(--muted); white-space: pre-wrap; }
+.inline-code { background: #eef2f7; border: 1px solid var(--border-soft); border-radius: 3px; padding: 1px 5px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; color: #1e3557; }
+.code-wrap { background: #0d1522; border: 1px solid #1e2d45; border-radius: 4px; margin: 8px 0; overflow: hidden; }
+.code-head { background: #152236; border-bottom: 1px solid #1e2d45; padding: 4px 10px; display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.code-lang { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; font-weight: 600; color: #94a3b8; text-transform: lowercase; }
+.code-copy { background: #1e293b; border: 1px solid #334155; border-radius: 3px; color: #cbd5e1; font: 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; padding: 1px 8px; cursor: pointer; }
+.code-copy:hover { background: #334155; color: #fff; }
+.code-pre { margin: 0; padding: 10px 12px; overflow-x: auto; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; line-height: 1.55; color: #e2e8f0; white-space: pre; tab-size: 4; }
+.tok-kw { color: #c084fc; font-weight: 600; }
+.tok-ty { color: #38bdf8; }
+.tok-fn { color: #60a5fa; }
+.tok-str { color: #86efac; }
+.tok-num { color: #fbbf24; }
+.tok-cm { color: #64748b; font-style: italic; }
+.tok-attr { color: #f472b6; }
+.tok-key { color: #93c5fd; }
 .post-media { display: block; max-width: 100%; max-height: 420px; margin-top: 10px; border: 1px solid var(--border-soft); border-radius: 3px; background: #fff; }
 .attach-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .attach-preview { max-height: 120px; max-width: 240px; border: 1px solid var(--border); border-radius: 3px; display: block; }

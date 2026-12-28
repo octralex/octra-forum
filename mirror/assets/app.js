@@ -576,13 +576,270 @@
     if (typeof e === 'string') msg = e;
     else if (typeof e === 'object') {
       if (typeof e.reason === 'string' && e.reason) msg = e.reason;
-      else if (typeof e.message === 'string' && e.message) msg = e.message;
+      else if (typeof e.message === 'string' && e.message) msg = typeof e.data === 'string' && e.data ? `${e.message}: ${e.data}` : e.message;
       else if (e.error) msg = formatRpcError(e.error, fallback);
       else { try { msg = JSON.stringify(e); } catch (_) { msg = String(e); } }
     } else msg = String(e);
     const m = msg.match(/wasm export returned (\d+)/);
     if (m && WASM_ERR[Number(m[1])]) return WASM_ERR[Number(m[1])];
+    if (/malformed transaction/i.test(msg)) return `${msg} (raw HTML tags are rejected onchain, use markdown \`\`\`lang code blocks instead)`;
     return msg || fallback;
+  }
+
+  const LANG_ALIAS = {
+    py: 'python', python: 'python', python3: 'python',
+    rs: 'rust', rust: 'rust',
+    aml: 'aml', octra: 'aml', octb: 'aml',
+    ml: 'ocaml', mli: 'ocaml', ocaml: 'ocaml',
+    js: 'javascript', javascript: 'javascript', mjs: 'javascript', cjs: 'javascript', jsx: 'javascript',
+    ts: 'typescript', typescript: 'typescript', tsx: 'typescript',
+    c: 'c', h: 'c', cpp: 'cpp', cc: 'cpp', cxx: 'cpp', hpp: 'cpp', 'c++': 'cpp',
+    sol: 'solidity', solidity: 'solidity',
+    go: 'go', golang: 'go',
+    sh: 'bash', bash: 'bash', zsh: 'bash', shell: 'bash',
+    json: 'json', jsonc: 'json',
+    sql: 'sql', toml: 'toml', yaml: 'yaml', yml: 'yaml',
+    html: 'html', xml: 'html', svg: 'html', css: 'css'
+  };
+
+  const LANG_KW = {
+    python: new Set(['def','class','return','if','elif','else','for','while','in','not','and','or','is','import','from','as','pass','break','continue','try','except','finally','raise','with','yield','lambda','async','await','global','nonlocal','assert','del','match','case','True','False','None','self','cls']),
+    rust: new Set(['fn','let','mut','const','static','pub','struct','enum','impl','trait','for','in','while','loop','if','else','match','return','break','continue','use','mod','crate','super','self','Self','where','as','ref','move','async','await','unsafe','extern','type','dyn','true','false']),
+    aml: new Set(['public','private','view','fn','let','mut','const','return','if','else','for','while','in','match','struct','enum','contract','program','circle','state','storage','event','emit','require','assert','true','false','self','caller','import','export','as','type','impl','mod','use']),
+    ocaml: new Set(['let','rec','in','fun','function','match','with','if','then','else','type','module','struct','sig','end','open','val','and','or','not','of','as','when','try','begin','for','to','downto','do','done','while','exception','raise','true','false','mutable','private','include','functor']),
+    javascript: new Set(['function','const','let','var','return','if','else','for','while','do','switch','case','default','break','continue','try','catch','finally','throw','new','class','extends','super','this','import','export','from','as','async','await','yield','typeof','instanceof','in','of','void','delete','true','false','null','undefined']),
+    typescript: new Set(['function','const','let','var','return','if','else','for','while','do','switch','case','default','break','continue','try','catch','finally','throw','new','class','extends','super','this','import','export','from','as','async','await','yield','typeof','instanceof','in','of','void','delete','true','false','null','undefined','interface','type','enum','implements','private','public','protected','readonly']),
+    c: new Set(['if','else','for','while','do','switch','case','default','break','continue','return','struct','union','enum','typedef','const','static','extern','inline','sizeof','goto','volatile','true','false','NULL']),
+    cpp: new Set(['if','else','for','while','do','switch','case','default','break','continue','return','struct','class','union','enum','typedef','using','namespace','template','typename','public','private','protected','virtual','override','const','constexpr','static','extern','inline','auto','new','delete','try','catch','throw','nullptr','true','false','this']),
+    solidity: new Set(['pragma','solidity','contract','interface','library','function','modifier','event','error','struct','enum','mapping','public','private','internal','external','view','pure','payable','memory','storage','calldata','returns','return','if','else','for','while','emit','revert','require','assert','import','is','constant','immutable','true','false']),
+    go: new Set(['package','import','func','return','var','const','type','struct','interface','map','chan','if','else','for','range','switch','case','default','break','continue','go','defer','select','fallthrough','true','false','nil']),
+    bash: new Set(['if','then','else','elif','fi','for','in','do','done','while','until','case','esac','function','return','local','export','readonly','set','unset','true','false','echo','exit','cd','curl','grep','awk','sed']),
+    sql: new Set(['SELECT','FROM','WHERE','INSERT','INTO','VALUES','UPDATE','SET','DELETE','CREATE','TABLE','INDEX','DROP','ALTER','JOIN','LEFT','RIGHT','INNER','ON','GROUP','BY','ORDER','LIMIT','AS','AND','OR','NOT','NULL','PRIMARY','KEY','UNIQUE','DEFAULT','select','from','where','insert','into','values','update','set','delete','create','table','join','left','on','group','by','order','limit','as','and','or','not','null']),
+    json: new Set(['true','false','null']),
+    yaml: new Set(['true','false','null','yes','no']),
+    toml: new Set(['true','false'])
+  };
+
+  const LANG_TY = {
+    python: new Set(['str','int','float','bool','bytes','list','dict','set','tuple','object','type','len','range','print','enumerate','zip','map','filter','any','all','sum','min','max','open','isinstance','super']),
+    rust: new Set(['u8','u16','u32','u64','u128','usize','i8','i16','i32','i64','i128','isize','f32','f64','bool','char','str','String','Vec','Option','Result','Some','None','Ok','Err','Box','Arc','Rc']),
+    aml: new Set(['address','int','uint','u8','u16','u32','u64','i32','i64','bool','string','bytes','map','vec','option','result','fhe','fhe_add','fhe_sub','fhe_mul','fhe_enc','fhe_dec','fhe_eq','fhe_lt','fhe_gt','fhe_select']),
+    ocaml: new Set(['int','int32','int64','float','bool','char','string','bytes','unit','list','array','option','result','Some','None','Ok','Error','Buffer','List','String','Option','Result','Lwt','Z']),
+    javascript: new Set(['Promise','Array','Map','Set','Uint8Array','Buffer','Error','JSON','Math','BigInt','Date','URL','console','Object','Number','String','Boolean']),
+    typescript: new Set(['string','number','boolean','bigint','symbol','any','unknown','never','object','Promise','Array','Map','Set','Uint8Array','Buffer','Error','JSON','Math','BigInt','Date','URL','console']),
+    c: new Set(['void','char','short','int','long','float','double','signed','unsigned','size_t','uint8_t','uint16_t','uint32_t','uint64_t','int32_t','int64_t','bool']),
+    cpp: new Set(['void','char','short','int','long','float','double','signed','unsigned','size_t','uint8_t','uint16_t','uint32_t','uint64_t','int32_t','int64_t','bool','string','vector','map','optional','std']),
+    solidity: new Set(['address','bool','string','bytes','bytes32','uint','uint8','uint16','uint32','uint64','uint128','uint256','int','int256']),
+    go: new Set(['string','int','int32','int64','uint','uint8','uint32','uint64','byte','rune','bool','float32','float64','error','any'])
+  };
+
+  function highlightCode(code, rawLang) {
+    const lang = LANG_ALIAS[String(rawLang || '').trim().toLowerCase()] || '';
+    const kw = LANG_KW[lang] || null;
+    const ty = LANG_TY[lang] || null;
+    const hashCm = lang === 'python' || lang === 'bash' || lang === 'toml' || lang === 'yaml' || lang === 'aml';
+    const slashCm = !lang || lang === 'rust' || lang === 'aml' || lang === 'javascript' || lang === 'typescript' || lang === 'c' || lang === 'cpp' || lang === 'solidity' || lang === 'go' || lang === 'css' || lang === 'json';
+    const n = code.length;
+    let i = 0;
+    let out = '';
+    while (i < n) {
+      const ch = code[i];
+      const next = code[i + 1] || '';
+      if (slashCm && ch === '/' && next === '/') {
+        const s = i;
+        while (i < n && code[i] !== '\n') i++;
+        out += `<span class="tok-cm">${esc(code.slice(s, i))}</span>`;
+        continue;
+      }
+      if (slashCm && ch === '/' && next === '*') {
+        const s = i;
+        i += 2;
+        while (i < n && !(code[i] === '*' && code[i + 1] === '/')) i++;
+        if (i < n) i += 2;
+        out += `<span class="tok-cm">${esc(code.slice(s, i))}</span>`;
+        continue;
+      }
+      if (lang === 'ocaml' && ch === '(' && next === '*') {
+        const s = i;
+        i += 2;
+        while (i < n && !(code[i] === '*' && code[i + 1] === ')')) i++;
+        if (i < n) i += 2;
+        out += `<span class="tok-cm">${esc(code.slice(s, i))}</span>`;
+        continue;
+      }
+      if (lang === 'sql' && ch === '-' && next === '-') {
+        const s = i;
+        while (i < n && code[i] !== '\n') i++;
+        out += `<span class="tok-cm">${esc(code.slice(s, i))}</span>`;
+        continue;
+      }
+      if (hashCm && ch === '#') {
+        const s = i;
+        while (i < n && code[i] !== '\n') i++;
+        out += `<span class="tok-cm">${esc(code.slice(s, i))}</span>`;
+        continue;
+      }
+      if (lang === 'rust' && ch === '#' && (next === '[' || (next === '!' && code[i + 2] === '['))) {
+        const s = i;
+        while (i < n && code[i] !== ']' && code[i] !== '\n') i++;
+        if (i < n && code[i] === ']') i++;
+        out += `<span class="tok-attr">${esc(code.slice(s, i))}</span>`;
+        continue;
+      }
+      if ((lang === 'c' || lang === 'cpp') && ch === '#') {
+        const s = i;
+        while (i < n && code[i] !== '\n') i++;
+        out += `<span class="tok-attr">${esc(code.slice(s, i))}</span>`;
+        continue;
+      }
+      if (lang === 'python' && (ch === 'f' || ch === 'r' || ch === 'b' || ch === 'u' || ch === 'F' || ch === 'R' || ch === 'B') && (next === '"' || next === "'")) {
+        const s = i;
+        const q = next;
+        i += 2;
+        const triple = code[i] === q && code[i + 1] === q;
+        if (triple) i += 2;
+        while (i < n) {
+          if (code[i] === '\\' && i + 1 < n) { i += 2; continue; }
+          if (triple) {
+            if (code[i] === q && code[i + 1] === q && code[i + 2] === q) { i += 3; break; }
+          } else if (code[i] === q || code[i] === '\n') {
+            if (code[i] === q) i++;
+            break;
+          }
+          i++;
+        }
+        out += `<span class="tok-str">${esc(code.slice(s, i))}</span>`;
+        continue;
+      }
+      if (ch === '"' || ch === '`' || (ch === "'" && !(lang === 'rust' || lang === 'ocaml'))) {
+        const s = i;
+        const q = ch;
+        i++;
+        const triple = q !== '`' && code[i] === q && code[i + 1] === q;
+        if (triple) i += 2;
+        while (i < n) {
+          if (code[i] === '\\' && i + 1 < n) { i += 2; continue; }
+          if (triple) {
+            if (code[i] === q && code[i + 1] === q && code[i + 2] === q) { i += 3; break; }
+          } else if (code[i] === q || (q !== '`' && code[i] === '\n')) {
+            if (code[i] === q) i++;
+            break;
+          }
+          i++;
+        }
+        const tok = code.slice(s, i);
+        let j = i;
+        while (j < n && (code[j] === ' ' || code[j] === '\t')) j++;
+        const cls = lang === 'json' && q === '"' && code[j] === ':' ? 'tok-key' : 'tok-str';
+        out += `<span class="${cls}">${esc(tok)}</span>`;
+        continue;
+      }
+      if (ch === '@' && /[A-Za-z_]/.test(next)) {
+        const s = i;
+        i++;
+        while (i < n && /[A-Za-z0-9_.]/.test(code[i])) i++;
+        out += `<span class="tok-attr">${esc(code.slice(s, i))}</span>`;
+        continue;
+      }
+      if (/[0-9]/.test(ch)) {
+        const s = i;
+        if (ch === '0' && (next === 'x' || next === 'X' || next === 'b' || next === 'B')) {
+          i += 2;
+          while (i < n && /[0-9a-fA-F_]/.test(code[i])) i++;
+        } else {
+          while (i < n && /[0-9_]/.test(code[i])) i++;
+          if (code[i] === '.' && /[0-9]/.test(code[i + 1] || '')) {
+            i++;
+            while (i < n && /[0-9_]/.test(code[i])) i++;
+          }
+        }
+        out += `<span class="tok-num">${esc(code.slice(s, i))}</span>`;
+        continue;
+      }
+      if (/[A-Za-z_]/.test(ch)) {
+        const s = i;
+        while (i < n && /[A-Za-z0-9_]/.test(code[i])) i++;
+        const word = code.slice(s, i);
+        if (kw && kw.has(word)) out += `<span class="tok-kw">${esc(word)}</span>`;
+        else if (ty && ty.has(word)) out += `<span class="tok-ty">${esc(word)}</span>`;
+        else if (code[i] === '(') out += `<span class="tok-fn">${esc(word)}</span>`;
+        else out += esc(word);
+        continue;
+      }
+      out += esc(ch);
+      i++;
+    }
+    return out;
+  }
+
+  function formatInlineMd(text) {
+    const parts = text.split(/(`[^`\n]+`)/g);
+    let out = '';
+    for (const part of parts) {
+      if (part.length >= 2 && part[0] === '`' && part[part.length - 1] === '`') {
+        out += `<code class="inline-code">${esc(part.slice(1, -1))}</code>`;
+        continue;
+      }
+      let s = esc(part);
+      s = s.replace(/\[([^\]]+)\]\((https?:\/\/(?:(?!&quot;|&#39;|&lt;|&gt;)[^\s)])+)\)/g, (_, label, url) => `<a href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>`);
+      s = s.replace(/(^|[\s(])(https?:\/\/(?:(?!&quot;|&#39;|&lt;|&gt;)[^\s<)])+)/g, (_, pre, url) => {
+        const clean = url.replace(/[.,;:!?]+$/, '');
+        const trail = url.slice(clean.length);
+        return `${pre}<a href="${clean}" target="_blank" rel="noopener noreferrer">${clean}</a>${trail}`;
+      });
+      s = s.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
+      s = s.replace(/(^|[^*])\*([^*\s\n](?:[^*\n]*[^*\s\n])?)\*(?!\*)/g, '$1<em>$2</em>');
+      out += s;
+    }
+    return out;
+  }
+
+  function renderProseBlock(chunk) {
+    const trimmed = chunk.replace(/^\r?\n+|\r?\n+$/g, '');
+    if (!trimmed) return '';
+    const lines = trimmed.split(/\r?\n/);
+    let html = '';
+    let buf = [];
+    const flush = () => {
+      if (!buf.length) return;
+      html += `<div class="md-prose">${buf.map(formatInlineMd).join('\n')}</div>`;
+      buf = [];
+    };
+    for (const line of lines) {
+      const hm = line.match(/^#{1,3}\s+(.+)$/);
+      if (hm) {
+        flush();
+        html += `<div class="md-h">${formatInlineMd(hm[1])}</div>`;
+        continue;
+      }
+      const qm = line.match(/^>\s?(.*)$/);
+      if (qm) {
+        flush();
+        html += `<blockquote class="md-quote">${formatInlineMd(qm[1])}</blockquote>`;
+        continue;
+      }
+      buf.push(line);
+    }
+    flush();
+    return html;
+  }
+
+  function renderPostBody(raw) {
+    const text = String(raw || '');
+    const fenceRe = /```([a-zA-Z0-9_+-]*)[ \t]*\r?\n([\s\S]*?)```/g;
+    let html = '';
+    let last = 0;
+    let m;
+    while ((m = fenceRe.exec(text)) !== null) {
+      if (m.index > last) html += renderProseBlock(text.slice(last, m.index));
+      const rawLang = (m[1] || '').trim().slice(0, 24);
+      const code = m[2].replace(/\r?\n$/, '');
+      const label = rawLang || 'code';
+      html += `<div class="code-wrap"><div class="code-head"><span class="code-lang">${esc(label)}</span><button type="button" class="code-copy" data-copy-code>Copy</button></div><pre class="code-pre"><code>${highlightCode(code, rawLang)}</code></pre></div>`;
+      last = fenceRe.lastIndex;
+    }
+    if (last < text.length) html += renderProseBlock(text.slice(last));
+    return html || '<div class="md-prose"></div>';
   }
 
   let cadenceCache = { ts: 0, sec: null, sample: 0, head: 0 };
@@ -1703,7 +1960,7 @@
           <select id="nt-cat" class="input input-inline">${catOpts}</select>
           <input id="nt-title" class="input flex-1" type="text" maxlength="140" placeholder="Topic title">
         </div>
-        <textarea id="nt-body" class="input" rows="5" maxlength="4096" placeholder="Write your post (plain text or markdown${mediaAllowed ? ', paste an image directly' : ''})..."></textarea>
+        <textarea id="nt-body" class="input" rows="5" maxlength="4096" placeholder="Write your post (markdown &amp; \`\`\`lang code blocks supported${mediaAllowed ? ', paste an image directly' : ''})..."></textarea>
         ${mediaAllowed ? `
         <div class="attach-bar">
           <input id="nt-file" type="file" accept="image/*" hidden>
@@ -1773,7 +2030,7 @@
             <div class="addr">${esc(opts.author)}</div>
           </td>
           <td class="post-body-cell">
-            <div class="post-text">${esc(opts.body)}</div>
+            <div class="post-text">${opts.hidden ? esc(opts.body) : renderPostBody(opts.body)}</div>
             ${!opts.hidden && opts.media ? `<div data-media="${esc(opts.media)}" class="muted">Loading onchain media...</div>` : ''}
             <div class="post-actions">
               <span class="vote-pill${opts.score > 0 ? ' pos' : opts.score < 0 ? ' neg' : ''}" title="Net upvotes">${opts.score >= 0 ? '▲' : '▼'} ${opts.score}</span>
@@ -1860,7 +2117,7 @@
             <span id="reply-parent-tag" class="badge ok" hidden></span>
             <button type="button" id="reply-parent-clear" class="btn btn-sm" hidden>Clear parent</button>
           </div>
-          <textarea id="rp-body" class="input" rows="4" maxlength="2048" placeholder="Write a reply${mediaAllowed ? ' (or paste an image directly)' : ''}..."></textarea>
+          <textarea id="rp-body" class="input" rows="4" maxlength="2048" placeholder="Write a reply (supports markdown &amp; \`\`\`lang code blocks${mediaAllowed ? ', or paste an image' : ''})..."></textarea>
           ${mediaAllowed ? `
           <div class="attach-bar">
             <input id="rp-file" type="file" accept="image/*" hidden>
@@ -1891,6 +2148,13 @@
     app.onclick = async (e) => {
       const btn = e.target.closest('button');
       if (!btn) return;
+      if (btn.hasAttribute('data-copy-code')) {
+        const codeText = btn.closest('.code-wrap')?.querySelector('code')?.textContent || '';
+        try { await navigator.clipboard.writeText(codeText); } catch (_) {}
+        btn.textContent = 'Copied';
+        setTimeout(() => { btn.textContent = 'Copy'; }, 1500);
+        return;
+      }
       const act = btn.getAttribute('data-act');
       const tipVal = btn.getAttribute('data-tip-send');
       const tipCustomGo = btn.getAttribute('data-tip-custom-go');
