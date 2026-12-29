@@ -673,6 +673,7 @@ test('CSP origins in mirror/_headers and mirror/index.html match mirror/forum.co
   assert.ok(css.includes('table.board th.num, .num'), 'style.css must right-align numeric table headers');
   assert.ok(css.includes('summary.field-label { display: list-item;'), 'style.css must preserve native disclosure arrows on details summaries');
   assert.ok(css.includes('.board-filters'), 'style.css must define equal-width mobile board filter grid');
+  assert.ok(css.includes('.acct-btn-name') && css.includes('.acct-btn-bal'), 'style.css must keep signed-in header balance visible and truncate long handles without overflow');
   assert.ok(!/\/\*[\s\S]*?\*\//.test(css), 'style.css must not contain CSS comments');
   const appJs = fs.readFileSync(path.join(ROOT, 'mirror', 'assets', 'app.js'), 'utf8');
   assert.ok(appJs.includes('let navGen = 0;') && appJs.includes('if (!isGen(gen)) return;'), 'app.js must guard async renders with monotonic navGen');

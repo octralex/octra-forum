@@ -2060,8 +2060,9 @@
     btn.classList.add('connected');
     const bal = await fetchBalance(st.account.address);
     const label = st.account.handle ? `@${st.account.handle}` : shortAddr(st.account.address);
-    btn.textContent = `${label} | ${fmtUnit(bal ? bal.raw : 0n, true)}`;
-    btn.title = 'forum wallet spendable balance (open account for weight, top-up, and withdrawals)';
+    const balStr = fmtUnit(bal ? bal.raw : 0n, true);
+    btn.innerHTML = `<span class="acct-btn-name">${esc(label)}</span><span class="acct-btn-sep">|</span><span class="acct-btn-bal">${esc(balStr)}</span>`;
+    btn.title = `${label} (${balStr}), forum wallet spendable balance (open account for weight, top-up, and withdrawals)`;
   }
 
   function flashBanner(id, text, kind = '') {
