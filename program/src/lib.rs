@@ -654,7 +654,7 @@ fn is_valid_addr(s: Sl) -> bool {
 #[inline(never)]
 fn is_e2e_ct(s: Sl) -> bool {
     let p = sl_sub(s, 0, 5);
-    sl_len(s) > 24 && (sl_eq(p, c_sl(c"E2E1:".as_ptr())) || sl_eq(p, c_sl(c"E2E2:".as_ptr())))
+    sl_len(s) > 24 && sl_eq(p, c_sl(c"E2E2:".as_ptr()))
 }
 
 #[inline(never)]
@@ -1396,7 +1396,7 @@ fn handle_update() {
             if !require_open(caller) { return; }
             let (tt, tid, seq) = (p_u32(0), p_u32(1), p_u32(2));
             let (title, body, media) = (p_ot(3), p_t(4), p_ot(5));
-            if !ok() || !enforce_policy(u, ep, 5, !sl_empty(media)) { return; }
+            if !ok() || !enforce_policy(u, ep, 6, !sl_empty(media)) { return; }
             if !is_valid_media(media) { return err(150); }
             let is_mod = u.role >= 1;
             if tt == 0 {
@@ -1430,7 +1430,8 @@ fn handle_update() {
                 if !found { return err(156); }
                 if !save_replies_bucket(tid, bucket, cnt as usize) { return; }
             } else { return err(157); }
-            emit_ev(c"PostEdited".as_ptr(), caller); finish_bool();
+            u.last_post = ep;
+            if save_user(u, caller, ep) { emit_ev(c"PostEdited".as_ptr(), caller); finish_bool(); }
         }
 
         6 => do_vote(caller, ep),
@@ -1464,7 +1465,7 @@ fn handle_update() {
             if !is_valid_addr(target) || role > 2 || sl_eq(target, m.owner) { return err(201); }
             let tu = unsafe { &mut *ptr::addr_of_mut!(USR2) };
             load_user_into(target, tu);
-            if tu.role >= 2 && !sl_eq(caller, m.owner) { return err(201); }
+            if (tu.role >= 2 || role >= 2) && !sl_eq(caller, m.owner) { return err(201); }
             tu.role = role as u8;
             let rb = [b'0' + role as u8];
             if save_user(tu, target, ep) && append_mod_log(ep, c_sl(c"set_role".as_ptr()), target, caller, sl_of(&rb)) { finish_bool(); }
@@ -1512,7 +1513,7 @@ fn handle_update() {
         }
 
         14 => {
-            if !require_role(caller, 2, false) { return; }
+            if !require_owner(caller, false) { return; }
             let (gated, pmode, salt) = (p_u32(0) != 0, p_opt_u32(1, m.privacy_mode as u32), p_ot(2));
             if !ok() { return; }
             if pmode > 2 || sl_len(salt) > 64 { return err(228); }
@@ -1970,7 +1971,7 @@ fn handle_query() {
             load_policy();
             let p = pol_mut();
             w_jopen();
-            w_js(c"version".as_ptr(), c_sl(c"forum-wasm/2.7".as_ptr()));
+            w_js(c"version".as_ptr(), c_sl(c"forum-wasm/2.8".as_ptr()));
             w_jb(c"initialized".as_ptr(), m.initialized); w_jb(c"archived".as_ptr(), m.archived);
             w_j32(c"shard_index".as_ptr(), m.shard_index);
             w_js(c"owner".as_ptr(), m.owner); w_js(c"title".as_ptr(), m.title); w_js(c"description".as_ptr(), m.desc);

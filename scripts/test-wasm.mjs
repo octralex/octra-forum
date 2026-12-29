@@ -209,7 +209,7 @@ class MockHost {
   }
 }
 
-test('manifest includes v2.7 methods and binary stays ultra-compact', () => {
+test('manifest includes v2.8 methods and binary stays ultra-compact', () => {
   assert.ok(WASM_BYTES.length <= 28000, `wasm size ${WASM_BYTES.length} > 28000`);
   const m = new MockHost().manifest();
   const names = new Set(m.methods.map((x) => x.name));
@@ -300,12 +300,16 @@ test('same-value legacy vote persists V bucket and cannot double-vote', () => {
   assert.equal(h.viewJson('get_user', [ALICE]).rep, 0);
 });
 
-test('membership-only users indexed for rollover and non-owner admin cannot demote peer admin', () => {
+test('membership-only users indexed for rollover and non-owner admin cannot grant/demote admins or change gate', () => {
   const h = new MockHost();
   assert.equal(h.update(OWNER, 'init', ['Gated', '', 'General', '', 1, 0, 1, '']).code, 0);
   const ADMIN2 = mkAddr(77);
   const MEMBER_ONLY = mkAddr(78);
   assert.equal(h.update(OWNER, 'set_role', [ADMIN, 2]).code, 0);
+  assert.equal(h.update(ADMIN, 'set_role', [ADMIN2, 2]).code, 201);
+  assert.equal(h.update(ADMIN, 'set_role', [ADMIN2, 1]).code, 0);
+  assert.equal(h.update(ADMIN, 'set_gate', [0, 1, 'abcd']).code, 190);
+  assert.equal(h.update(OWNER, 'set_gate', [1, 0, '']).code, 0);
   assert.equal(h.update(OWNER, 'set_role', [ADMIN2, 2]).code, 0);
   assert.equal(h.update(ADMIN, 'set_role', [ADMIN2, 0]).code, 201);
   assert.equal(h.update(OWNER, 'set_role', [ADMIN2, 1]).code, 0);
@@ -331,18 +335,22 @@ test('index_boards clears removed and restored boards and supports chunked reind
   assert.deepEqual(metaThreads.map((t) => t.tid), [3, 2]);
 });
 
-test('private mode 1 rejects plaintext threads, replies, edits, and raster media', () => {
+test('private mode 1 rejects plaintext, legacy E2E1 writes, and raster media', () => {
   const h = new MockHost();
   assert.equal(h.update(OWNER, 'init', ['Secret', 'E2E', 'General', '', 1, 1, 0, 'deadbeef']).code, 0);
   assert.equal(h.update(ALICE, 'create_thread', [0, 'Plain Title', 'Plain Body', '']).code, 133);
   assert.equal(h.update(ALICE, 'put_media', ['image/webp', 'AAAA'.repeat(10)]).code, 245);
   assert.equal(h.update(ALICE, 'put_media', ['application/octet-stream', 'AAAA'.repeat(10)]).code, 0);
   const ct = 'E2E2:' + 'A'.repeat(40);
+  const ctOld = 'E2E1:' + 'B'.repeat(40);
+  assert.equal(h.update(ALICE, 'create_thread', [0, ctOld, ctOld, '']).code, 133);
   assert.equal(h.update(ALICE, 'create_thread', [0, ct, ct, '/kv/1']).code, 0);
   assert.equal(h.update(ALICE, 'create_reply', [1, 0, 'Plain reply', '']).code, 133);
+  assert.equal(h.update(ALICE, 'create_reply', [1, 0, ctOld, '']).code, 133);
   assert.equal(h.update(ALICE, 'create_reply', [1, 0, ct, '']).code, 0);
   assert.equal(h.update(ALICE, 'edit_post', [0, 1, 0, ct, 'Plain edit', '']).code, 133);
-  assert.equal(h.update(ALICE, 'edit_post', [0, 1, 0, ct, 'E2E1:' + 'B'.repeat(40), '']).code, 0);
+  assert.equal(h.update(ALICE, 'edit_post', [0, 1, 0, ct, ctOld, '']).code, 133);
+  assert.equal(h.update(ALICE, 'edit_post', [0, 1, 0, ct, 'E2E2:' + 'C'.repeat(40), '']).code, 0);
 });
 
 test('reg_paused, reg_cd, and post_cd block unseen callers without breaking media and post flow', () => {
@@ -367,8 +375,12 @@ test('reg_paused, reg_cd, and post_cd block unseen callers without breaking medi
   assert.equal(h.update(ALICE, 'create_thread', [0, 'WithImg', 'Body', '/kv/1']).code, 0);
   assert.equal(h.update(ALICE, 'put_media', ['image/webp', 'AAAA'.repeat(5)]).code, 253);
   assert.equal(h.update(ALICE, 'create_reply', [2, 0, 'Fast', '']).code, 253);
+  assert.equal(h.update(ALICE, 'edit_post', [0, 2, 0, '', 'Fast edit', '']).code, 253);
   assert.equal(h.update(ALICE, 'flag', [0, 1, 0, 'spam']).code, 253);
   h.epoch = 1060;
+  assert.equal(h.update(ALICE, 'edit_post', [0, 2, 0, '', 'Allowed edit', '']).code, 0);
+  assert.equal(h.update(ALICE, 'edit_post', [0, 2, 0, '', 'Second rapid edit', '']).code, 253);
+  h.epoch = 1070;
   assert.equal(h.update(ALICE, 'create_reply', [2, 0, 'Allowed', '']).code, 0);
 });
 
@@ -546,7 +558,7 @@ test('atomic successor read_only lock and exact rollover reconciliation', () => 
   const PARENT = mkAddr(500);
   assert.equal(h.update(OWNER, 'init', ['Child', 'Desc', 'General', PARENT, 2, 0, 1, '']).code, 0);
   const m = h.viewJson('get_meta');
-  assert.equal(m.version, 'forum-wasm/2.7');
+  assert.equal(m.version, 'forum-wasm/2.8');
   assert.equal(m.read_only, true);
   const hPub = new MockHost();
   assert.equal(hPub.update(OWNER, 'init', ['PubChild', 'Desc', 'General', PARENT, 2, 0, 0, '']).code, 0);
@@ -682,6 +694,7 @@ test('CSP origins in mirror/_headers and mirror/index.html match mirror/forum.co
   assert.ok(!appJs.includes('sortTopicRows(') && !appJs.includes('sortBoardRows('), 'app.js must not reorder visible rows during background hydration');
   assert.ok(appJs.includes('Number.isFinite(quote.price) && quote.price > 0') && appJs.includes('history.state?.scrollY'), 'app.js must preserve fractional oracle prices and restore scroll on reload');
   assert.ok(appJs.includes('BOOT_STORE_KEY') && appJs.includes('flushSnapSave()') && appJs.includes("item.status = 'refreshing'"), 'app.js must warm-boot without loading flash and distinguish receipt confirmation from score repaint');
+  assert.ok(appJs.includes('rg-unlock-pw') && appJs.includes("tx.op_type === 'standard'") && appJs.includes('BigInt(bigStr(tx.amount_raw)) >= minRaw'), 'app.js must isolate non-persistent pending keys and enforce standard minimum funding proofs');
   assert.ok(appJs.includes('bootClient(') && appJs.includes('boot-retry-btn'), 'app.js must provide retryable boot recovery');
   assert.ok(appJs.includes('activateModal(') && appJs.includes("e.key === 'Escape'") && appJs.includes("setAttribute('inert', '')") && appJs.includes('details:not([open])'), 'app.js must trap modal focus across closed details, mark background inert, and handle Escape');
 });

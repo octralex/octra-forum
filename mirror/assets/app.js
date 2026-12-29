@@ -628,14 +628,19 @@
   function loadPendingReg() {
     try {
       const k = pendingKey();
-      const raw = localStorage.getItem(k) || sessionStorage.getItem(k);
-      if (!raw) return null;
-      const obj = JSON.parse(raw);
-      if (obj && !localStorage.getItem(k)) {
-        localStorage.setItem(k, raw);
-        sessionStorage.removeItem(k);
+      const sRaw = sessionStorage.getItem(k);
+      if (sRaw) {
+        const sObj = JSON.parse(sRaw);
+        if (sObj && typeof sObj === 'object' && sObj.address) return sObj;
       }
-      return obj;
+      const lRaw = localStorage.getItem(k);
+      if (!lRaw) return null;
+      const lObj = JSON.parse(lRaw);
+      if (!lObj || typeof lObj !== 'object' || !lObj.address) return null;
+      if (lObj.privB64 && !lObj.persist) {
+        savePendingReg(lObj);
+      }
+      return lObj;
     } catch (_) { return null; }
   }
 
@@ -643,13 +648,27 @@
     try {
       const k = pendingKey();
       sessionStorage.removeItem(k);
-      if (!obj) {
-        localStorage.removeItem(k);
-        return true;
+      localStorage.removeItem(k);
+      if (!obj) return true;
+      if (obj.persist) {
+        const raw = JSON.stringify(obj);
+        localStorage.setItem(k, raw);
+        return localStorage.getItem(k) === raw;
       }
-      const raw = JSON.stringify(obj);
-      localStorage.setItem(k, raw);
-      return localStorage.getItem(k) === raw;
+      const fullRaw = JSON.stringify(obj);
+      sessionStorage.setItem(k, fullRaw);
+      if (obj.vault) {
+        const stub = {
+          handle: obj.handle,
+          address: obj.address,
+          pubB64: obj.pubB64,
+          vault: obj.vault,
+          persist: false,
+          backedUp: Boolean(obj.backedUp)
+        };
+        try { localStorage.setItem(k, JSON.stringify(stub)); } catch (_) {}
+      }
+      return sessionStorage.getItem(k) === fullRaw;
     } catch (_) {
       return false;
     }
@@ -1571,11 +1590,15 @@
     try {
       const tx = await fetchTxDetail(acc.proof_tx);
       if (!tx || !tx.status) return null;
+      const minRaw = 10n ** BigInt(Math.max(0, num(st.cfg?.unit_decimals, 6)));
+      const shardSet = new Set(st.shards.map((s) => s.circle));
       const ok = Boolean(
         tx.status === 'confirmed' &&
+        tx.op_type === 'standard' &&
         tx.from === acc.main_addr &&
         tx.to === acc.poster &&
-        BigInt(bigStr(tx.amount_raw)) > 0n
+        !shardSet.has(tx.from) &&
+        BigInt(bigStr(tx.amount_raw)) >= minRaw
       );
       if (tx.status === 'confirmed') st.txProofCache.set(key, ok);
       return ok;
@@ -5069,7 +5092,7 @@
         const sub = u.name && u.handle && u.name.toLowerCase() !== u.handle.toLowerCase() ? `${u.name} | ` : '';
         const myEffectiveRole = eff === m.owner ? 3 : st.userRole;
         const canBan = isMod && !isOwner && myEffectiveRole > u.role;
-        const canRole = isAdmin && !isOwner && !m.archived;
+        const canRole = isAdmin && !isOwner && !m.archived && (eff === m.owner || u.role < 2);
         let actHtml = '';
         if (isMod) {
           actHtml = `<div class="form-row">`;
@@ -5077,7 +5100,7 @@
             actHtml += `<select class="input inline-select" data-role-sel="${esc(u.addr)}">
               <option value="0"${u.role === 0 ? ' selected' : ''}>Member</option>
               <option value="1"${u.role === 1 ? ' selected' : ''}>Moderator</option>
-              <option value="2"${u.role === 2 ? ' selected' : ''}>Admin</option>
+              ${eff === m.owner ? `<option value="2"${u.role === 2 ? ' selected' : ''}>Admin</option>` : ''}
             </select><button type="button" class="btn btn-sm" data-role-save="${esc(u.addr)}">Set Role</button>`;
           }
           if (canBan) {
@@ -5537,9 +5560,11 @@
 
         <h3>Trust Model &amp; Security Boundaries</h3>
         <ul>
-          <li><strong>Owner permissions:</strong> The circle owner controls boards, posting policy (including <code>read_only</code>), roles, staged rollover (<code>spawn_next</code> / <code>import_user</code> / <code>seal_next</code>), and <code>sweep</code> for accidental direct transfers. Tips pay post authors atomically, so the circle never custodies user funds.</li>
+          <li><strong>Owner vs. admin permissions:</strong> In <code>forum-wasm/2.8</code>, only the circle owner can change privacy gates (<code>set_gate</code>), grant or revoke role-2 admins, run staged rollover (<code>spawn_next</code> / <code>import_user</code> / <code>seal_next</code>), or <code>sweep</code> accidental direct transfers. Role-2 admins manage boards, posting policy (including <code>read_only</code> and cooldowns), the write allowlist, and moderators. Deployments still running <code>forum-wasm/2.7</code> also allow role-2 admins to call <code>set_gate</code> and promote role-2 admins. Tips pay post authors atomically, so the circle never custodies user funds.</li>
           <li><strong>Limits of control:</strong> Owners and admins cannot edit other users' posts, cannot erase historical ledger transactions (hiding is UI-only), and cannot spend from user forum wallets or linked wallets.</li>
-          <li><strong>Voting vs. weight:</strong> Voting is 1 account = 1 vote. Displayed holder weight is informational context only and does not multiply vote counts.</li>
+          <li><strong>Deployment &amp; rollover init:</strong> Circle creation and <code>init</code> are separate transactions on Octra. Both <code>cli/forum.mjs</code> and <code>/launch</code> verify that <code>meta.owner</code> matches the deploying signer after <code>init</code> before publishing or sealing a successor.</li>
+          <li><strong>Allowlist &amp; privacy:</strong> The member allowlist (<code>gated</code>) restricts writes only. All <code>circle_view</code> reads and encrypted account vaults stay publicly readable onchain, so combine gating with Mode 1 (<code>E2E2:</code>) if post bodies must stay private.</li>
+          <li><strong>Voting vs. weight:</strong> Voting is 1 account = 1 vote. Linked wallet metadata (<code>main_addr</code> / <code>proof_tx</code>) is verified client-side (confirmed standard transfer of at least 1 unit) for display-only holder weight and does not multiply vote counts.</li>
           <li><strong>Mirror trust &amp; vaults:</strong> Any public web mirror serves frontend JS you can audit or self-host via <code>mirror/</code>, <code>cli/forum.mjs</code>, or <code>oct://&lt;circle&gt;/index.html</code>. Encrypted account vaults live permanently onchain (<code>PBKDF2-SHA256</code> 600k + <code>AES-256-GCM</code>), so use a strong generated passphrase and keep only small spending amounts in your forum wallet.</li>
         </ul>
       </div>`;
@@ -5583,7 +5608,7 @@
             <label class="field-label" for="ln-pass">Shared Passphrase (stays strictly on your device)</label>
             <input id="ln-pass" class="input" type="password" placeholder="enter strong passphrase" autocomplete="off">
           </div>
-          <label class="check-row" id="ln-gate-wrap"><input id="ln-gated" type="checkbox" checked> Require member allowlist for posting</label>
+          <label class="check-row" id="ln-gate-wrap"><input id="ln-gated" type="checkbox" checked> Require member allowlist for posting (restricts writes only, views and vaults remain public onchain)</label>
           <div id="ln-seal-opts" class="form-row" hidden>
             <label for="ln-keyid">Key ID:</label>
             <input id="ln-keyid" class="input input-inline" type="text" value="k1">
@@ -5689,7 +5714,7 @@
 
     const modeDescs = {
       public: 'open read, mirrorable at /?c=<id>, public_resources.',
-      encrypted: 'onchain-enforced E2E AES-256-GCM posts and media with optional member allowlist. shared group passphrase: removing a member does not revoke access to past posts.',
+      encrypted: 'onchain-enforced E2E2 AES-256-GCM posts and media with optional write allowlist (views and vaults remain public). shared group passphrase: removing a member does not revoke access to past posts.',
       sealed: 'native sealed_read OCRS1 encrypted circle assets.'
     };
     const syncUi = () => {
@@ -6265,13 +6290,55 @@
               $('rg-next').disabled = false;
             }
           };
+        } else if (!pending.privB64 && pending.vault) {
+          pane.innerHTML = `
+            <div class="form-grid">
+              <div class="muted">pending registration for <strong>@${esc(pending.handle)}</strong> (<span class="mono nowrap">${esc(shortAddr(pending.address))}</span>) was saved as an encrypted backup without keeping your private key on disk.</div>
+              <div>
+                <label class="field-label" for="rg-unlock-pw">registration passphrase</label>
+                <input id="rg-unlock-pw" class="input" type="password" placeholder="enter your registration passphrase" autocomplete="current-password">
+              </div>
+              <div class="form-row">
+                <button type="button" id="rg-unlock-go" class="btn btn-primary">unlock pending registration</button>
+                <button type="button" id="rg-forget" class="btn">forget pending registration</button>
+              </div>
+            </div>`;
+          const doUnlockPending = async () => {
+            const pw = $('rg-unlock-pw').value;
+            if (!pw) return setMsg('Enter your registration passphrase.', 'status-err');
+            try {
+              $('rg-unlock-go').disabled = true;
+              setMsg('Decrypting pending key locally...', 'status-wait');
+              const k = await decryptVault(pending.vault, pw);
+              if (k.address !== pending.address) throw new Error('Account key mismatch.');
+              pending = { ...pending, privB64: k.privB64, pubB64: k.pubB64, persisted: true };
+              pending.persisted = savePendingReg(pending);
+              setMsg('', '');
+              draw();
+            } catch (err) {
+              setMsg(err?.name === 'OperationError' ? 'Wrong passphrase.' : (err.message || String(err)), 'status-err');
+              $('rg-unlock-go').disabled = false;
+            }
+          };
+          $('rg-unlock-go').onclick = doUnlockPending;
+          $('rg-unlock-pw').onkeydown = (e) => { if (e.key === 'Enter') doUnlockPending(); };
+          $('rg-forget').onclick = async () => {
+            const liveBal = await fetchBalance(pending.address, true).catch(() => null);
+            if (liveBal && liveBal.raw > 0n && !pending.backedUp) {
+              return setMsg(`This pending address holds ${fmtUnit(liveBal.raw)}. Unlock with your passphrase first so you do not lose access to your funds.`, 'status-err');
+            }
+            savePendingReg(null);
+            pending = null;
+            setMsg('', '');
+            draw();
+          };
         } else {
           let lastBalKnown = false;
           let lastBalRaw = 0n;
           const canRevealFunding = Boolean(pending.persisted || pending.backedUp);
           pane.innerHTML = `
             <div class="form-grid">
-              ${!pending.persisted ? `<div class="banner err">Browser localStorage is blocked or unavailable. Download your Key Backup JSON first before sending any ${esc(unit)} so you cannot lose your funds if this tab closes.</div>` : ''}
+              ${!pending.persisted ? `<div class="banner err">Browser storage is blocked or unavailable. Download your Key Backup JSON first before sending any ${esc(unit)} so you cannot lose your funds if this tab closes.</div>` : ''}
               <div class="muted">${pending.persisted ? `send <strong>1 ${esc(unit)}</strong> from your own wallet (never an exchange). registration completes automatically once confirmed (10-20s).` : `click <strong>export key backup</strong> below to reveal your funding address.`}</div>
               ${canRevealFunding ? `
               <div>
@@ -6290,7 +6357,7 @@
               <div class="form-row">
                 ${canRevealFunding ? '<button type="button" id="rg-check" class="btn btn-primary">Check Now</button>' : ''}
                 <button type="button" id="rg-export" class="btn${canRevealFunding ? '' : ' btn-primary'}">Export Key Backup</button>
-                <button type="button" id="rg-reset" class="btn">Start Over</button>
+                <button type="button" id="rg-reset" class="btn">forget pending registration</button>
               </div>
             </div>`;
 
@@ -6394,13 +6461,14 @@
 
               let mainAddr = '';
               let proofTx = '';
+              const shardSet = new Set(st.shards.map((s) => s.circle));
               const txs = [...(acctInfo?.recent_txs || [])].sort((a, b) => num(a.epoch) - num(b.epoch));
               for (const t of txs) {
                 const full = await rpcCall('octra_transaction', [t.hash]).catch(() => null);
-                if (full && full.status === 'confirmed' && full.to === pending.address && CIRCLE_RE.test(full.from || '') && full.from !== pending.address && BigInt(bigStr(full.amount_raw)) > 0n) {
+                if (full && full.status === 'confirmed' && full.op_type === 'standard' && full.to === pending.address && CIRCLE_RE.test(full.from || '') && full.from !== pending.address && !shardSet.has(full.from) && BigInt(bigStr(full.amount_raw)) >= reqRaw) {
                   mainAddr = full.from;
                   proofTx = full.tx_hash || t.hash;
-                  if (BigInt(bigStr(full.amount_raw)) >= reqRaw) break;
+                  break;
                 }
               }
 
