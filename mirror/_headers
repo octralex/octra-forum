@@ -19,6 +19,14 @@
   ! Cache-Control
   Cache-Control: public, max-age=31536000, immutable
 
+/assets/pages.js
+  ! Cache-Control
+  Cache-Control: public, max-age=31536000, immutable
+
+/assets/account.js
+  ! Cache-Control
+  Cache-Control: public, max-age=31536000, immutable
+
 /assets/og-card.png
   ! Cross-Origin-Resource-Policy
   Cross-Origin-Resource-Policy: cross-origin

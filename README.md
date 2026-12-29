@@ -81,9 +81,11 @@ node cli/forum.mjs rollover --circle <circle_id> --wallet ./wallet.json [--next 
 
 ## Static Deployment & Customization (`mirror/`)
 
+Ship the entire directory together. The reader imports `pages.js` on help, launch and moderation routes, and `account.js` when the account dialog opens. Serve both as JavaScript. Rerun the stamper after editing either file so the reader URL and all script URLs stay in sync.
+
 Deploy `mirror/` to Cloudflare Pages or any root-path static host with SPA fallback to `/index.html` (no build command required):
 
-1. Edit `mirror/forum.config.json` with your title, subtitle, boards/FAQ, theme colors, `rpc_urls`, and `root_circle`.
+1. Edit `mirror/forum.config.json` with your title, subtitle, boards/FAQ, theme colors, `rpc_urls`, and `root_circle`. The bundled `faq_extra` adds funding instructions after registration. A nonempty `faq` array replaces all default questions.
 2. Run `node scripts/stamp-version.mjs` to automatically stamp `mirror/version.json` (including `wasm_sha256`), update cache-busters (`?v=`) in `mirror/index.html`, and sync `connect-src` RPC origins across both `mirror/_headers` and the `<meta http-equiv="Content-Security-Policy">` tag in `mirror/index.html`.
 
 All transactions are signed locally in the browser and submitted directly to JSON-RPC. Onchain media is rendered via sandboxed Blob `<img>` URLs under a strict Content Security Policy with no inline scripts or inline styles.
@@ -105,7 +107,7 @@ rustup target add wasm32-unknown-unknown
 
 ## Trust Model and Security Notes
 
-- **Owner vs. admin capabilities**: in `forum-wasm/2.8`, only the circle owner can change privacy gates (`set_gate`), grant or revoke role-2 admins (`set_role`), run staged rollover (`spawn_next`, `import_user`, `seal_next`), or `sweep` accidental direct transfers (since `tip` transfers atomically straight to the post author and the Circle holds no user deposits). Role-2 admins control board configuration (`set_config`), posting policy (`set_policy`, including `read_only`, `reg_paused`, and cooldowns), the write allowlist (`set_member`), moderator roles (`0`/`1`), and reindexing. Deployments still running `forum-wasm/2.7` also permit role-2 admins to call `set_gate` and promote role-2 admins.
+- **Owner vs. admin capabilities**: from `forum-wasm/2.8`, only the circle owner can change privacy gates (`set_gate`), grant or revoke role-2 admins (`set_role`), run staged rollover (`spawn_next`, `import_user`, `seal_next`), or `sweep` accidental direct transfers (since `tip` transfers atomically straight to the post author and the Circle holds no user deposits). Role-2 admins control board configuration (`set_config`), posting policy (`set_policy`, including `read_only`, `reg_paused`, and cooldowns), the write allowlist (`set_member`), moderator roles (`0`/`1`), and reindexing. Deployments still running `forum-wasm/2.7` also permit role-2 admins to call `set_gate` and promote role-2 admins.
 - **Deployment and rollover initialization**: Circle creation (`deploy_circle` or `spawn_next`) and `init` are separate transactions on Octra, where `circle_call` is permissionless on public circles. Both `cli/forum.mjs` (`deploy` and `rollover`) and `/launch` verify `meta.owner === signer.address` after `init` and abort before sealing or publishing if ownership does not match.
 - **Non-custodial boundaries**: owners, admins, and moderators cannot edit other users' posts, cannot spend from user forum wallets or linked wallets, and cannot erase historical transactions from the ledger (`hide` is UI-only).
 - **Allowlist and privacy tradeoffs**: `gated` restricts writes only (posting, voting, and registering) while all `circle_view` queries and account vaults remain publicly readable onchain. Mode 1 (`E2E2:` enforced on writes in `forum-wasm/2.8`, keeping legacy `E2E1:` readable) uses one shared group passphrase (removing a member requires rotating to a new Circle and does not revoke decryption of past posts). Mode 2 (`sealed`) encrypts `OCRS1` circle assets only, while `circle_call` transaction parameters stay publicly visible onchain unless encrypted client-side.

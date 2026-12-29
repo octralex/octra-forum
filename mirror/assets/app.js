@@ -23,7 +23,6 @@
     .replace(/[^a-z0-9]+/g, '');
   const isReservedName = (s) => RESERVED_NAMES.has(normReserved(s));
   const ROLE = ['member', 'moderator', 'admin'];
-  const FLAG_ST = ['open', 'resolved', 'dismissed'];
   const LOWER_TOKEN_RE = /((?:https?:\/\/|oct:\/\/)[^\s<>"')]+|\boct[1-9A-HJ-NP-Za-km-z]{30,52}\b|\boct[1-9A-HJ-NP-Za-km-z]{5,12}\.\.\.[1-9A-HJ-NP-Za-km-z]{4,8}\b|@[A-Za-z0-9_-]{3,32}\b|\b(?:0x)?[0-9a-fA-F]{16,}\b|[A-Za-z\u0400-\u04FF0-9]+)/g;
   const ACRONYM_RE = /^(?:[A-Z\u0410-\u042F\u0401]{2,}|(?=[A-Z\u0410-\u042F\u04010-9]*[A-Z\u0410-\u042F\u0401])(?=[A-Z\u0410-\u042F\u04010-9]*[0-9])[A-Z\u0410-\u042F\u04010-9]{2,})$/;
   const FORCE_LOWER = new Set(['OCTRA', 'PIN', 'PINNED', 'LOCKED', 'HIDDEN', 'BANNED', 'UNENCRYPTED', 'ACTIVE', 'ARCHIVED', 'IMG', 'OP']);
@@ -68,8 +67,6 @@
   }
   const B58 = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
   const PKCS8_PREFIX = Uint8Array.from([0x30,0x2e,0x02,0x01,0x00,0x30,0x05,0x06,0x03,0x2b,0x65,0x70,0x04,0x22,0x04,0x20]);
-  const SPKI_PREFIX = Uint8Array.from([0x30,0x2a,0x30,0x05,0x06,0x03,0x2b,0x65,0x70,0x03,0x21,0x00]);
-  const PAD_BYTES = { '4k': 4096, '16k': 16384, '32k': 32768, '128k': 131072 };
   const LEGACY_SESSION_KEY = 'octra_forum_acct_v2';
   const $ = (id) => document.getElementById(id);
 
@@ -84,7 +81,7 @@
 
   const st = {
     cfg: null,
-    ver: null,
+    ver: document.currentScript?.dataset,
     bootReady: false,
     pendingNav: null,
     pendingModal: null,
@@ -95,7 +92,7 @@
     chainTruncated: false,
     assetCache: new Map(),
     viewCache: new Map(),
-    mediaCache: new Map(),
+    mediaCache: null,
     circleFp: new Map(),
     circleFreshUntil: new Map(),
     circleMetaFetchedAt: new Map(),
@@ -105,7 +102,7 @@
     handleCache: new Map(),
     acctCache: new Map(),
     txProofCache: new Map(),
-    txDetailCache: new Map(),
+    txDetailCache: null,
     priceOracle: null,
     priceOracleAttemptTs: 0,
     userDir: null,
@@ -164,8 +161,6 @@
   const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
   function sessionKey() { return `octra_forum_acct_v3:${st.rootCircle}`; }
-  function pendingKey() { return `octra_forum_pending_reg_v3:${st.rootCircle}`; }
-
   function normMeta(m) {
     if (!m || typeof m !== 'object') return {};
     return {
@@ -284,108 +279,8 @@
     return out.reverse().join('');
   }
 
-  function randHex(len) {
-    const b = crypto.getRandomValues(new Uint8Array(len));
-    return Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
-  }
-
-  function genStrongPassphrase() {
-    const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%^&*-_';
-    const out = [];
-    const buf = crypto.getRandomValues(new Uint8Array(24));
-    for (const x of buf) out.push(chars[x % chars.length]);
-    return out.join('');
-  }
-
-  function evaluatePassphrase(pw, handle = '') {
-    const s = String(pw || '');
-    const len = s.length;
-    if (len < 12) return { ok: false, level: 'weak', bits: 0, reason: 'must be at least 12 characters (use generate for a 24-char random passphrase)' };
-    const low = s.toLowerCase();
-    const h = String(handle || '').trim().toLowerCase();
-    if (h.length >= 3 && low.includes(h)) {
-      return { ok: false, level: 'weak', bits: 0, reason: 'cannot contain your username' };
-    }
-    const hasLower = /[a-z]/.test(s);
-    const hasUpper = /[A-Z]/.test(s);
-    const hasDigit = /[0-9]/.test(s);
-    const hasSym = /[^a-zA-Z0-9]/.test(s);
-    const classes = (hasLower ? 1 : 0) + (hasUpper ? 1 : 0) + (hasDigit ? 1 : 0) + (hasSym ? 1 : 0);
-    const uniq = new Set(s).size;
-    const words = s.trim().split(/[\s\-_./]+/).filter((w) => w.length >= 3);
-    const uniqWords = new Set(words.map((w) => w.toLowerCase())).size;
-    const weakWord = /(password|passphrase|octraforum|octra|qwerty|letmein|welcome|admin|123456|abcdef|iloveyou)/i.test(low);
-    const hasRun = /(?:0123|1234|2345|3456|4567|5678|6789|abcd|bcde|cdef|qwer|wert|asdf|zxcv)/i.test(low) || /(.)\1{3,}/.test(s);
-    let pool = (hasLower ? 26 : 0) + (hasUpper ? 26 : 0) + (hasDigit ? 10 : 0) + (hasSym ? 32 : 0);
-    if (pool < 2) pool = 2;
-    let bits = Math.round(Math.min(len, uniq * 2) * Math.log2(pool));
-    if (uniqWords >= 4 && len >= 18) bits = Math.max(bits, uniqWords * 15);
-    if (weakWord) bits = Math.max(0, bits - 28);
-    if (hasRun) bits = Math.max(0, bits - 20);
-    if (uniq < Math.min(8, Math.ceil(len * 0.45))) {
-      return { ok: false, level: 'weak', bits, reason: 'too repetitive, use more unique characters or click generate' };
-    }
-    if (weakWord && len < 20) {
-      return { ok: false, level: 'weak', bits, reason: 'avoid common words or forum names in public onchain vaults' };
-    }
-    if (hasRun && len < 18) {
-      return { ok: false, level: 'weak', bits, reason: 'avoid keyboard or number sequences, use a random passphrase' };
-    }
-    if (bits < 60 || (classes < 3 && len < 18 && uniqWords < 4)) {
-      return { ok: false, level: 'weak', bits, reason: 'too weak for a public onchain vault: mix upper, lower, digits, and symbols (or 18+ chars / click generate)' };
-    }
-    const level = bits >= 85 ? 'strong' : 'fair';
-    return { ok: true, level, bits, reason: `${level} (~${bits} bits)` };
-  }
-
-  function wirePassMeter(inputId, meterId, handleGetter) {
-    const inp = $(inputId);
-    const meter = $(meterId);
-    if (!inp || !meter) return;
-    const sync = () => {
-      const v = inp.value;
-      if (!v) { meter.textContent = ''; meter.className = 'pw-meter'; return; }
-      const ev = evaluatePassphrase(v, typeof handleGetter === 'function' ? handleGetter() : handleGetter);
-      meter.className = `pw-meter ${ev.level}`;
-      meter.textContent = lowerText(ev.ok ? `strength: ${ev.reason}` : `weak: ${ev.reason}`);
-    };
-    inp.oninput = sync;
-    sync();
-  }
-
   async function sha256(bytes) {
     return new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
-  }
-
-  async function h256(tag, parts) {
-    const enc = new TextEncoder();
-    const chunks = [enc.encode(tag), new Uint8Array([0])];
-    for (const p of parts) {
-      const buf = p instanceof Uint8Array ? p : enc.encode(p);
-      const len = new Uint8Array(4);
-      new DataView(len.buffer).setUint32(0, buf.length, false);
-      chunks.push(len, buf);
-    }
-    const total = chunks.reduce((a, c) => a + c.length, 0);
-    const merged = new Uint8Array(total);
-    let off = 0;
-    for (const c of chunks) { merged.set(c, off); off += c.length; }
-    return sha256(merged);
-  }
-
-  async function deriveCircleId(deployer, nonce, deployBody) {
-    const ph = Array.from(await h256('octra:circle_deploy_payload:v1', [deployBody]), (b) => b.toString(16).padStart(2, '0')).join('');
-    const nb = new Uint8Array(8);
-    new DataView(nb.buffer).setBigUint64(0, BigInt(nonce), false);
-    const seed = await h256('octra:circle_deploy_id:v1', [deployer, nb, ph]);
-    let b58 = b58Encode(seed) || '1'.repeat(44);
-    while (b58.length < 44) b58 += b58;
-    return 'oct' + b58.slice(0, 44);
-  }
-
-  async function deriveAddressFromPub(pub32) {
-    const h = await sha256(pub32);
-    return 'oct' + b58Encode(h).padStart(44, '1');
   }
 
   async function importEd25519Key(privB64) {
@@ -395,80 +290,6 @@
     der.set(PKCS8_PREFIX, 0);
     der.set(raw, PKCS8_PREFIX.length);
     return crypto.subtle.importKey('pkcs8', der, 'Ed25519', true, ['sign']);
-  }
-
-  async function verifyKeypairMatch(cryptoKey, pubBytes) {
-    if (pubBytes.length !== 32) throw new Error('public key must be 32 bytes');
-    const spki = new Uint8Array(SPKI_PREFIX.length + 32);
-    spki.set(SPKI_PREFIX, 0);
-    spki.set(pubBytes, SPKI_PREFIX.length);
-    const pubKey = await crypto.subtle.importKey('spki', spki, 'Ed25519', false, ['verify']);
-    const msg = new TextEncoder().encode('octra-forum-key-check');
-    const sig = await crypto.subtle.sign('Ed25519', cryptoKey, msg);
-    const ok = await crypto.subtle.verify('Ed25519', pubKey, sig, msg);
-    if (!ok) throw new Error('private key does not match public key');
-  }
-
-  async function generateKeypair() {
-    if (!crypto?.subtle) throw new Error('WebCrypto unavailable');
-    const kp = await crypto.subtle.generateKey('Ed25519', true, ['sign', 'verify']);
-    const pkcs8 = new Uint8Array(await crypto.subtle.exportKey('pkcs8', kp.privateKey));
-    const pubRaw = new Uint8Array(await crypto.subtle.exportKey('raw', kp.publicKey));
-    const privRaw = pkcs8.subarray(pkcs8.length - 32);
-    const address = await deriveAddressFromPub(pubRaw);
-    return {
-      address,
-      privRaw,
-      pubRaw,
-      privB64: bytesToB64(privRaw),
-      pubB64: bytesToB64(pubRaw),
-      cryptoKey: kp.privateKey
-    };
-  }
-
-  async function encryptVault(privRaw, pubRaw, password) {
-    const enc = new TextEncoder();
-    const salt = crypto.getRandomValues(new Uint8Array(16));
-    const nonce = crypto.getRandomValues(new Uint8Array(12));
-    const mat = await crypto.subtle.importKey('raw', enc.encode(password), 'PBKDF2', false, ['deriveKey']);
-    const key = await crypto.subtle.deriveKey(
-      { name: 'PBKDF2', salt, iterations: 600000, hash: 'SHA-256' },
-      mat, { name: 'AES-GCM', length: 256 }, false, ['encrypt']
-    );
-    const plain = new Uint8Array(64);
-    plain.set(privRaw, 0);
-    plain.set(pubRaw, 32);
-    const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv: nonce }, key, plain));
-    const out = new Uint8Array(16 + 12 + ct.length);
-    out.set(salt, 0); out.set(nonce, 16); out.set(ct, 28);
-    return 'V2:' + bytesToB64(out);
-  }
-
-  async function decryptVault(blob, password) {
-    if (typeof blob !== 'string') throw new Error('unsupported vault format');
-    let iters = 0;
-    if (blob.startsWith('V2:')) iters = 600000;
-    else if (blob.startsWith('V1:')) iters = 210000;
-    else throw new Error('unsupported vault format');
-    const raw = b64ToBytes(blob.slice(3));
-    if (raw.length < 16 + 12 + 64 + 16) throw new Error('corrupted vault');
-    const salt = raw.subarray(0, 16);
-    const nonce = raw.subarray(16, 28);
-    const ct = raw.subarray(28);
-    const mat = await crypto.subtle.importKey('raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveKey']);
-    const key = await crypto.subtle.deriveKey(
-      { name: 'PBKDF2', salt, iterations: iters, hash: 'SHA-256' },
-      mat, { name: 'AES-GCM', length: 256 }, false, ['decrypt']
-    );
-    const plain = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: nonce }, key, ct));
-    if (plain.length !== 64) throw new Error('invalid decrypted key');
-    const privRaw = plain.subarray(0, 32);
-    const pubRaw = plain.subarray(32, 64);
-    const address = await deriveAddressFromPub(pubRaw);
-    const privB64 = bytesToB64(privRaw);
-    const pubB64 = bytesToB64(pubRaw);
-    const cryptoKey = await importEd25519Key(privB64);
-    return { address, privRaw, pubRaw, privB64, pubB64, cryptoKey };
   }
 
   async function deriveE2eKey(passphrase, salt) {
@@ -511,49 +332,6 @@
     } catch (_) {
       return { text: '[encrypted - wrong passphrase]', ok: false, plaintext: false };
     }
-  }
-
-  async function encryptSealedBytes(circleId, keyId, passphrase, plainBytes, paddingClass) {
-    const enc = new TextEncoder();
-    const mat = await crypto.subtle.importKey('raw', enc.encode(passphrase), 'PBKDF2', false, ['deriveKey']);
-    const aesKey = await crypto.subtle.deriveKey(
-      { name: 'PBKDF2', salt: enc.encode(`octra:circle:sealed_read:v1:${circleId}:${keyId}`), iterations: 120000, hash: 'SHA-256' },
-      mat, { name: 'AES-GCM', length: 256 }, false, ['encrypt']
-    );
-    const bare = new Uint8Array(4 + plainBytes.length);
-    new DataView(bare.buffer).setUint32(0, plainBytes.length, false);
-    bare.set(plainBytes, 4);
-    const target = PAD_BYTES[paddingClass] || 0;
-    let frame = bare;
-    if (target) {
-      const aligned = Math.ceil(bare.length / target) * target;
-      if (aligned > bare.length) {
-        const pad = crypto.getRandomValues(new Uint8Array(aligned - bare.length));
-        frame = new Uint8Array(aligned);
-        frame.set(bare, 0); frame.set(pad, bare.length);
-      }
-    }
-    const nonce = crypto.getRandomValues(new Uint8Array(12));
-    const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv: nonce }, aesKey, frame));
-    const magic = enc.encode('OCRS1');
-    const env = new Uint8Array(magic.length + nonce.length + ct.length);
-    env.set(magic, 0); env.set(nonce, magic.length); env.set(ct, magic.length + nonce.length);
-    const dSalt = JSON.stringify(['octra:circle:sealed_digest', circleId, keyId]).replace(/\u007f/g, '\\u007f');
-    const hmacKey = await crypto.subtle.deriveKey(
-      { name: 'PBKDF2', salt: enc.encode(dSalt), iterations: 120000, hash: 'SHA-256' },
-      mat, { name: 'HMAC', hash: 'SHA-256', length: 256 }, false, ['sign']
-    );
-    const dig = new Uint8Array(await crypto.subtle.sign('HMAC', hmacKey, plainBytes));
-    const hex = Array.from(dig, (b) => b.toString(16).padStart(2, '0')).join('');
-    return { ciphertext_b64: bytesToB64(env), plaintext_hash: hex };
-  }
-
-  function assetOu(b64Len) {
-    const raw = Math.ceil(b64Len / 4) * 3;
-    for (const [lim, ou] of [[4096, 5000], [16384, 10000], [32768, 20000], [131072, 40000], [524288, 80000]]) {
-      if (raw <= lim) return ou;
-    }
-    return 160000;
   }
 
   function parseUnitRaw(val) {
@@ -611,7 +389,8 @@
         rawStr = localStorage.getItem(LEGACY_SESSION_KEY) || sessionStorage.getItem(LEGACY_SESSION_KEY);
         migrated = Boolean(rawStr);
       }
-      const raw = JSON.parse(rawStr || 'null');
+      if (!rawStr) return;
+      const raw = JSON.parse(rawStr);
       if (!raw || !raw.privB64 || !raw.pubB64 || !CIRCLE_RE.test(raw.address || '')) return;
       st.account.cryptoKey = await importEd25519Key(raw.privB64);
       st.account.signedIn = true;
@@ -622,55 +401,6 @@
       st.account.persist = Boolean(raw.persist);
       if (migrated) saveSession();
     } catch (_) {}
-  }
-
-  function loadPendingReg() {
-    try {
-      const k = pendingKey();
-      const sRaw = sessionStorage.getItem(k);
-      if (sRaw) {
-        const sObj = JSON.parse(sRaw);
-        if (sObj && typeof sObj === 'object' && sObj.address) return sObj;
-      }
-      const lRaw = localStorage.getItem(k);
-      if (!lRaw) return null;
-      const lObj = JSON.parse(lRaw);
-      if (!lObj || typeof lObj !== 'object' || !lObj.address) return null;
-      if (lObj.privB64 && !lObj.persist) {
-        savePendingReg(lObj);
-      }
-      return lObj;
-    } catch (_) { return null; }
-  }
-
-  function savePendingReg(obj) {
-    try {
-      const k = pendingKey();
-      sessionStorage.removeItem(k);
-      localStorage.removeItem(k);
-      if (!obj) return true;
-      if (obj.persist) {
-        const raw = JSON.stringify(obj);
-        localStorage.setItem(k, raw);
-        return localStorage.getItem(k) === raw;
-      }
-      const fullRaw = JSON.stringify(obj);
-      sessionStorage.setItem(k, fullRaw);
-      if (obj.vault) {
-        const stub = {
-          handle: obj.handle,
-          address: obj.address,
-          pubB64: obj.pubB64,
-          vault: obj.vault,
-          persist: false,
-          backedUp: Boolean(obj.backedUp)
-        };
-        try { localStorage.setItem(k, JSON.stringify(stub)); } catch (_) {}
-      }
-      return sessionStorage.getItem(k) === fullRaw;
-    } catch (_) {
-      return false;
-    }
   }
 
   function qs(extra = {}) {
@@ -746,54 +476,60 @@
     return msg || fallback;
   }
 
-  const LANG_ALIAS = {
-    py: 'python', python: 'python', python3: 'python',
-    rs: 'rust', rust: 'rust',
-    aml: 'aml', octra: 'aml', octb: 'aml',
-    ml: 'ocaml', mli: 'ocaml', ocaml: 'ocaml',
-    js: 'javascript', javascript: 'javascript', mjs: 'javascript', cjs: 'javascript', jsx: 'javascript',
-    ts: 'typescript', typescript: 'typescript', tsx: 'typescript',
-    c: 'c', h: 'c', cpp: 'cpp', cc: 'cpp', cxx: 'cpp', hpp: 'cpp', 'c++': 'cpp',
-    sol: 'solidity', solidity: 'solidity',
-    go: 'go', golang: 'go',
-    sh: 'bash', bash: 'bash', zsh: 'bash', shell: 'bash',
-    json: 'json', jsonc: 'json',
-    sql: 'sql', toml: 'toml', yaml: 'yaml', yml: 'yaml',
-    html: 'html', xml: 'html', svg: 'html', css: 'css'
-  };
+  let languageTables;
+  function loadLanguages() {
+    const words = (s) => new Set(s.split(' '));
+    const LANG_ALIAS = {
+      py: 'python', python: 'python', python3: 'python',
+      rs: 'rust', rust: 'rust',
+      aml: 'aml', octra: 'aml', octb: 'aml',
+      ml: 'ocaml', mli: 'ocaml', ocaml: 'ocaml',
+      js: 'javascript', javascript: 'javascript', mjs: 'javascript', cjs: 'javascript', jsx: 'javascript',
+      ts: 'typescript', typescript: 'typescript', tsx: 'typescript',
+      c: 'c', h: 'c', cpp: 'cpp', cc: 'cpp', cxx: 'cpp', hpp: 'cpp', 'c++': 'cpp',
+      sol: 'solidity', solidity: 'solidity',
+      go: 'go', golang: 'go',
+      sh: 'bash', bash: 'bash', zsh: 'bash', shell: 'bash',
+      json: 'json', jsonc: 'json',
+      sql: 'sql', toml: 'toml', yaml: 'yaml', yml: 'yaml',
+      html: 'html', xml: 'html', svg: 'html', css: 'css'
+    };
 
-  const LANG_KW = {
-    python: new Set(['def','class','return','if','elif','else','for','while','in','not','and','or','is','import','from','as','pass','break','continue','try','except','finally','raise','with','yield','lambda','async','await','global','nonlocal','assert','del','match','case','True','False','None','self','cls']),
-    rust: new Set(['fn','let','mut','const','static','pub','struct','enum','impl','trait','for','in','while','loop','if','else','match','return','break','continue','use','mod','crate','super','self','Self','where','as','ref','move','async','await','unsafe','extern','type','dyn','true','false']),
-    aml: new Set(['public','private','view','fn','let','mut','const','return','if','else','for','while','in','match','struct','enum','contract','program','circle','state','storage','event','emit','require','assert','true','false','self','caller','import','export','as','type','impl','mod','use']),
-    ocaml: new Set(['let','rec','in','fun','function','match','with','if','then','else','type','module','struct','sig','end','open','val','and','or','not','of','as','when','try','begin','for','to','downto','do','done','while','exception','raise','true','false','mutable','private','include','functor']),
-    javascript: new Set(['function','const','let','var','return','if','else','for','while','do','switch','case','default','break','continue','try','catch','finally','throw','new','class','extends','super','this','import','export','from','as','async','await','yield','typeof','instanceof','in','of','void','delete','true','false','null','undefined']),
-    typescript: new Set(['function','const','let','var','return','if','else','for','while','do','switch','case','default','break','continue','try','catch','finally','throw','new','class','extends','super','this','import','export','from','as','async','await','yield','typeof','instanceof','in','of','void','delete','true','false','null','undefined','interface','type','enum','implements','private','public','protected','readonly']),
-    c: new Set(['if','else','for','while','do','switch','case','default','break','continue','return','struct','union','enum','typedef','const','static','extern','inline','sizeof','goto','volatile','true','false','NULL']),
-    cpp: new Set(['if','else','for','while','do','switch','case','default','break','continue','return','struct','class','union','enum','typedef','using','namespace','template','typename','public','private','protected','virtual','override','const','constexpr','static','extern','inline','auto','new','delete','try','catch','throw','nullptr','true','false','this']),
-    solidity: new Set(['pragma','solidity','contract','interface','library','function','modifier','event','error','struct','enum','mapping','public','private','internal','external','view','pure','payable','memory','storage','calldata','returns','return','if','else','for','while','emit','revert','require','assert','import','is','constant','immutable','true','false']),
-    go: new Set(['package','import','func','return','var','const','type','struct','interface','map','chan','if','else','for','range','switch','case','default','break','continue','go','defer','select','fallthrough','true','false','nil']),
-    bash: new Set(['if','then','else','elif','fi','for','in','do','done','while','until','case','esac','function','return','local','export','readonly','set','unset','true','false','echo','exit','cd','curl','grep','awk','sed']),
-    sql: new Set(['SELECT','FROM','WHERE','INSERT','INTO','VALUES','UPDATE','SET','DELETE','CREATE','TABLE','INDEX','DROP','ALTER','JOIN','LEFT','RIGHT','INNER','ON','GROUP','BY','ORDER','LIMIT','AS','AND','OR','NOT','NULL','PRIMARY','KEY','UNIQUE','DEFAULT','select','from','where','insert','into','values','update','set','delete','create','table','join','left','on','group','by','order','limit','as','and','or','not','null']),
-    json: new Set(['true','false','null']),
-    yaml: new Set(['true','false','null','yes','no']),
-    toml: new Set(['true','false'])
-  };
+    const LANG_KW = {
+      python: words('def class return if elif else for while in not and or is import from as pass break continue try except finally raise with yield lambda async await global nonlocal assert del match case True False None self cls'),
+      rust: words('fn let mut const static pub struct enum impl trait for in while loop if else match return break continue use mod crate super self Self where as ref move async await unsafe extern type dyn true false'),
+      aml: words('public private view fn let mut const return if else for while in match struct enum contract program circle state storage event emit require assert true false self caller import export as type impl mod use'),
+      ocaml: words('let rec in fun function match with if then else type module struct sig end open val and or not of as when try begin for to downto do done while exception raise true false mutable private include functor'),
+      javascript: words('function const let var return if else for while do switch case default break continue try catch finally throw new class extends super this import export from as async await yield typeof instanceof in of void delete true false null undefined'),
+      typescript: words('function const let var return if else for while do switch case default break continue try catch finally throw new class extends super this import export from as async await yield typeof instanceof in of void delete true false null undefined interface type enum implements private public protected readonly'),
+      c: words('if else for while do switch case default break continue return struct union enum typedef const static extern inline sizeof goto volatile true false NULL'),
+      cpp: words('if else for while do switch case default break continue return struct class union enum typedef using namespace template typename public private protected virtual override const constexpr static extern inline auto new delete try catch throw nullptr true false this'),
+      solidity: words('pragma solidity contract interface library function modifier event error struct enum mapping public private internal external view pure payable memory storage calldata returns return if else for while emit revert require assert import is constant immutable true false'),
+      go: words('package import func return var const type struct interface map chan if else for range switch case default break continue go defer select fallthrough true false nil'),
+      bash: words('if then else elif fi for in do done while until case esac function return local export readonly set unset true false echo exit cd curl grep awk sed'),
+      sql: words('SELECT FROM WHERE INSERT INTO VALUES UPDATE SET DELETE CREATE TABLE INDEX DROP ALTER JOIN LEFT RIGHT INNER ON GROUP BY ORDER LIMIT AS AND OR NOT NULL PRIMARY KEY UNIQUE DEFAULT select from where insert into values update set delete create table join left on group by order limit as and or not null'),
+      json: words('true false null'),
+      yaml: words('true false null yes no'),
+      toml: words('true false')
+    };
 
-  const LANG_TY = {
-    python: new Set(['str','int','float','bool','bytes','list','dict','set','tuple','object','type','len','range','print','enumerate','zip','map','filter','any','all','sum','min','max','open','isinstance','super']),
-    rust: new Set(['u8','u16','u32','u64','u128','usize','i8','i16','i32','i64','i128','isize','f32','f64','bool','char','str','String','Vec','Option','Result','Some','None','Ok','Err','Box','Arc','Rc']),
-    aml: new Set(['address','int','uint','u8','u16','u32','u64','i32','i64','bool','string','bytes','map','vec','option','result','fhe','fhe_add','fhe_sub','fhe_mul','fhe_enc','fhe_dec','fhe_eq','fhe_lt','fhe_gt','fhe_select']),
-    ocaml: new Set(['int','int32','int64','float','bool','char','string','bytes','unit','list','array','option','result','Some','None','Ok','Error','Buffer','List','String','Option','Result','Lwt','Z']),
-    javascript: new Set(['Promise','Array','Map','Set','Uint8Array','Buffer','Error','JSON','Math','BigInt','Date','URL','console','Object','Number','String','Boolean']),
-    typescript: new Set(['string','number','boolean','bigint','symbol','any','unknown','never','object','Promise','Array','Map','Set','Uint8Array','Buffer','Error','JSON','Math','BigInt','Date','URL','console']),
-    c: new Set(['void','char','short','int','long','float','double','signed','unsigned','size_t','uint8_t','uint16_t','uint32_t','uint64_t','int32_t','int64_t','bool']),
-    cpp: new Set(['void','char','short','int','long','float','double','signed','unsigned','size_t','uint8_t','uint16_t','uint32_t','uint64_t','int32_t','int64_t','bool','string','vector','map','optional','std']),
-    solidity: new Set(['address','bool','string','bytes','bytes32','uint','uint8','uint16','uint32','uint64','uint128','uint256','int','int256']),
-    go: new Set(['string','int','int32','int64','uint','uint8','uint32','uint64','byte','rune','bool','float32','float64','error','any'])
-  };
+    const LANG_TY = {
+      python: words('str int float bool bytes list dict set tuple object type len range print enumerate zip map filter any all sum min max open isinstance super'),
+      rust: words('u8 u16 u32 u64 u128 usize i8 i16 i32 i64 i128 isize f32 f64 bool char str String Vec Option Result Some None Ok Err Box Arc Rc'),
+      aml: words('address int uint u8 u16 u32 u64 i32 i64 bool string bytes map vec option result fhe fhe_add fhe_sub fhe_mul fhe_enc fhe_dec fhe_eq fhe_lt fhe_gt fhe_select'),
+      ocaml: words('int int32 int64 float bool char string bytes unit list array option result Some None Ok Error Buffer List String Option Result Lwt Z'),
+      javascript: words('Promise Array Map Set Uint8Array Buffer Error JSON Math BigInt Date URL console Object Number String Boolean'),
+      typescript: words('string number boolean bigint symbol any unknown never object Promise Array Map Set Uint8Array Buffer Error JSON Math BigInt Date URL console'),
+      c: words('void char short int long float double signed unsigned size_t uint8_t uint16_t uint32_t uint64_t int32_t int64_t bool'),
+      cpp: words('void char short int long float double signed unsigned size_t uint8_t uint16_t uint32_t uint64_t int32_t int64_t bool string vector map optional std'),
+      solidity: words('address bool string bytes bytes32 uint uint8 uint16 uint32 uint64 uint128 uint256 int int256'),
+      go: words('string int int32 int64 uint uint8 uint32 uint64 byte rune bool float32 float64 error any')
+    };
+    return { LANG_ALIAS, LANG_KW, LANG_TY };
+  }
 
   function highlightCode(code, rawLang) {
+    const { LANG_ALIAS, LANG_KW, LANG_TY } = languageTables ||= loadLanguages();
     const lang = LANG_ALIAS[String(rawLang || '').trim().toLowerCase()] || '';
     const kw = LANG_KW[lang] || null;
     const ty = LANG_TY[lang] || null;
@@ -842,29 +578,11 @@
         out += `<span class="tok-attr">${esc(code.slice(s, i))}</span>`;
         continue;
       }
-      if (lang === 'python' && (ch === 'f' || ch === 'r' || ch === 'b' || ch === 'u' || ch === 'F' || ch === 'R' || ch === 'B') && (next === '"' || next === "'")) {
+      const pyPrefix = lang === 'python' && 'frbuFRB'.includes(ch) && (next === '"' || next === "'");
+      if (pyPrefix || ch === '"' || ch === '`' || (ch === "'" && lang !== 'rust' && lang !== 'ocaml')) {
         const s = i;
-        const q = next;
-        i += 2;
-        const triple = code[i] === q && code[i + 1] === q;
-        if (triple) i += 2;
-        while (i < n) {
-          if (code[i] === '\\' && i + 1 < n) { i += 2; continue; }
-          if (triple) {
-            if (code[i] === q && code[i + 1] === q && code[i + 2] === q) { i += 3; break; }
-          } else if (code[i] === q || code[i] === '\n') {
-            if (code[i] === q) i++;
-            break;
-          }
-          i++;
-        }
-        out += `<span class="tok-str">${esc(code.slice(s, i))}</span>`;
-        continue;
-      }
-      if (ch === '"' || ch === '`' || (ch === "'" && !(lang === 'rust' || lang === 'ocaml'))) {
-        const s = i;
-        const q = ch;
-        i++;
+        if (pyPrefix) i++;
+        const q = code[i++];
         const triple = q !== '`' && code[i] === q && code[i + 1] === q;
         if (triple) i += 2;
         while (i < n) {
@@ -998,47 +716,6 @@
     return html || '<div class="md-prose"></div>';
   }
 
-  let cadenceCache = { ts: 0, sec: null, sample: 0, head: 0 };
-
-  async function fetchEpochCadence(force = false) {
-    const now = Date.now();
-    if (!force && cadenceCache.sec && now - cadenceCache.ts < 60000) return cadenceCache;
-    try {
-      const ns = await rpcCall('node_status', []);
-      const head = num(ns?.head_epoch || ns?.epoch || ns?.current_epoch);
-      if (!head) return cadenceCache;
-      const ids = Array.from({ length: 16 }, (_, i) => head - i).filter((x) => x > 0);
-      const sums = await rpcCall('epoch_summaries', [ids]);
-      const arr = Array.isArray(sums) ? sums : [];
-      const gaps = [];
-      for (let i = 0; i + 1 < arr.length; i++) {
-        const a = Number(arr[i]?.finalized_at);
-        const b = Number(arr[i + 1]?.finalized_at);
-        if (Number.isFinite(a) && Number.isFinite(b) && a > b && a - b < 3600) gaps.push(a - b);
-      }
-      gaps.sort((x, y) => x - y);
-      const sec = gaps.length ? gaps[Math.floor(gaps.length / 2)] : null;
-      if (sec) cadenceCache = { ts: now, sec, sample: gaps.length, head };
-    } catch (_) {}
-    return cadenceCache;
-  }
-
-  function fmtDuration(totalSec) {
-    if (!Number.isFinite(totalSec) || totalSec <= 0) return '0s';
-    const s = Math.round(totalSec);
-    if (s < 60) return `${s}s`;
-    const d = Math.floor(s / 86400);
-    const h = Math.floor((s % 86400) / 3600);
-    const m = Math.floor((s % 3600) / 60);
-    const r = s % 60;
-    const parts = [];
-    if (d) parts.push(`${d}d`);
-    if (h) parts.push(`${h}h`);
-    if (m) parts.push(`${m}m`);
-    if (!d && !h && r) parts.push(`${r}s`);
-    return parts.join(' ');
-  }
-
   let rpcInFlight = 0;
   const rpcWaiters = [];
   const MAX_RPC_CONC = 6;
@@ -1051,14 +728,15 @@
   let modalKeysBound = false;
   const TX_STORE_KEY = 'octra_forum_tx_v1';
   const MEDIA_STORE_KEY = 'octra_forum_media_v1';
-  const BOOT_STORE_KEY = 'octra_forum_boot_v1';
+  const BOOT_STORE_KEY = 'octra_forum_boot_v2';
+  const CONFIG_URL = '/forum.config.json?v=2';
   const snapStoreKey = () => `octra_forum_snap_v2:${st.rootCircle}`;
   let snapSaveTimer = null;
 
   function saveBootCache() {
     try {
       if (st.cfg && typeof st.cfg === 'object' && CIRCLE_RE.test(st.cfg.root_circle || '')) {
-        localStorage.setItem(BOOT_STORE_KEY, JSON.stringify({ cfg: st.cfg, ver: st.ver || null, ts: Date.now() }));
+        localStorage.setItem(BOOT_STORE_KEY, JSON.stringify({ cfg: st.cfg }));
       }
     } catch (_) {}
   }
@@ -1066,50 +744,36 @@
   function loadBootCache() {
     try {
       const obj = JSON.parse(localStorage.getItem(BOOT_STORE_KEY) || 'null');
-      if (obj && obj.cfg && typeof obj.cfg === 'object' && CIRCLE_RE.test(obj.cfg.root_circle || '')) {
+      if (obj?.cfg && typeof obj.cfg === 'object' && CIRCLE_RE.test(obj.cfg.root_circle || '')) {
         return obj;
       }
     } catch (_) {}
     return null;
   }
 
-  function hasStoredSession() {
+  function loadMap(key, valid) {
     try {
-      const k = sessionKey();
-      if (localStorage.getItem(k) || sessionStorage.getItem(k)) return true;
-      if (!st.customCircle && (localStorage.getItem(LEGACY_SESSION_KEY) || sessionStorage.getItem(LEGACY_SESSION_KEY))) return true;
+      const data = JSON.parse(localStorage.getItem(key) || 'null');
+      if (data && typeof data === 'object') return new Map(Object.entries(data).filter(([, v]) => valid(v)));
     } catch (_) {}
-    return false;
+    return new Map();
   }
 
-  function loadPersistentCaches() {
+  function restorePublicSnapshot() {
+    try { localStorage.removeItem(`octra_forum_snap_v1:${st.rootCircle}`); } catch (_) {}
     try {
-      const txObj = JSON.parse(localStorage.getItem(TX_STORE_KEY) || 'null');
-      if (txObj && typeof txObj === 'object') {
-        for (const [h, v] of Object.entries(txObj)) {
-          if (v && v.status === 'confirmed') st.txDetailCache.set(h, v);
-        }
-      }
-    } catch (_) {}
-    try {
-      const medObj = JSON.parse(localStorage.getItem(MEDIA_STORE_KEY) || 'null');
-      if (medObj && typeof medObj === 'object') {
-        for (const [k, v] of Object.entries(medObj)) {
-          if (typeof v === 'string' && v.includes('\n')) st.mediaCache.set(k, v);
-        }
-      }
-    } catch (_) {}
-    try {
-      try { localStorage.removeItem(`octra_forum_snap_v1:${st.rootCircle}`); } catch (_) {}
       const snap = JSON.parse(localStorage.getItem(snapStoreKey()) || 'null');
-      if (snap && Array.isArray(snap.shards) && snap.shards.length && snap.views && typeof snap.views === 'object') {
+      if (!Array.isArray(snap?.shards) || snap.shards[0]?.circle !== st.rootCircle ||
+          !snap.shards.every((s) => s?.meta && num(s.meta.privacy_mode) === 0)) return false;
+      st.shards = snap.shards;
+      for (const s of st.shards) st.circleFp.set(s.circle, metaFingerprint(s.meta));
+      parseRoute();
+      st.liveFp = metaFingerprint(st.active?.meta);
+      st.usingSnapshot = true;
+      if (snap.views && typeof snap.views === 'object') {
         const now = Date.now();
-        for (const s of snap.shards) {
-          const fp = metaFingerprint(s?.meta);
-          if (s?.circle && fp) st.circleFp.set(s.circle, fp);
-        }
         for (const [k, entry] of Object.entries(snap.views)) {
-          if (entry && 'val' in entry) st.viewCache.set(k, { ts: num(entry.ts, now), fp: str(entry.fp), val: entry.val });
+          if (entry && typeof entry === 'object' && 'val' in entry) st.viewCache.set(k, { ts: num(entry.ts, now), fp: str(entry.fp), val: entry.val });
         }
         if (snap.holders && typeof snap.holders === 'object') {
           for (const [addr, h] of Object.entries(snap.holders)) {
@@ -1145,7 +809,8 @@
             Number.isFinite(quote.price) && quote.price > 0 && Number.isFinite(quote.ts) &&
             quote.ts <= now && now - quote.ts < 300000) st.priceOracle = quote;
       }
-    } catch (_) {}
+      return true;
+    } catch (_) { return false; }
   }
 
   function saveTxCache() {
@@ -1182,7 +847,7 @@
       let bytes = 0;
       const entries = Array.from(st.viewCache.entries()).reverse();
       for (const [k, entry] of entries) {
-        if (k.startsWith('raw:') || !entry) continue;
+        if (!entry) continue;
         const serialized = JSON.stringify(entry);
         if (serialized.length > 64000 || bytes + serialized.length > 200000) continue;
         views[k] = { ts: entry.ts, fp: entry.fp || '', val: entry.val };
@@ -1220,9 +885,8 @@
     if (st.userDir && st.userDir.circle === circle) st.userDir = null;
     st.circleFreshUntil.set(circle, until);
     const pref = `${circle}:`;
-    const rPref = `raw:${circle}:`;
     for (const k of Array.from(st.viewCache.keys())) {
-      if (k.startsWith(pref) || k.startsWith(rPref)) st.viewCache.delete(k);
+      if (k.startsWith(pref)) st.viewCache.delete(k);
     }
   }
 
@@ -1324,7 +988,6 @@
           }
           if (opts?.meta) {
             opts.meta.fetchedAt = Number(res.headers.get('x-rpc-fetched') || 0);
-            opts.meta.cache = res.headers.get('x-rpc-cache') || '';
           }
           return data.result;
         } catch (err) {
@@ -1341,51 +1004,22 @@
     }
   }
 
-  async function viewRaw(circle, method, params = [], fresh = false) {
-    if (method === 'get_media') {
-      const mKey = `${circle}:m:${params[0]}`;
-      if (!fresh && st.mediaCache.has(mKey)) return st.mediaCache.get(mKey);
-      const inflightKey = `raw:${mKey}`;
-      if (!fresh && viewInflight.has(inflightKey)) return viewInflight.get(inflightKey);
-      const p = runCircleViewQueued(circle, async () => {
-        const r = await rpcCall('circle_view', [circle, method, params], { fresh });
-        const raw = r && typeof r === 'object' && 'result' in r ? r.result : r;
-        if (typeof raw === 'string' && raw.includes('\n')) {
-          st.mediaCache.set(mKey, raw);
-          saveMediaCache();
-        }
-        return raw;
-      }).finally(() => viewInflight.delete(inflightKey));
-      viewInflight.set(inflightKey, p);
-      return p;
-    }
-    const key = `raw:${circle}:${method}:${JSON.stringify(params)}`;
-    const now = Date.now();
-    const hit = st.viewCache.get(key);
-    const curFp = st.circleFp.get(circle) || '';
-    const ttl = num(st.cfg?.cache_ttl_ms, 30000);
-    const fpMismatch = Boolean(curFp && hit && hit.fp && hit.fp !== curFp);
-    const isArchived = st.shards.some((s) => s.circle === circle && s.meta?.archived);
-    if (!fresh && hit && !fpMismatch && ((isArchived && curFp && hit.fp === curFp) || st.usingSnapshot || now - hit.ts < ttl)) return hit.val;
-    if (!fresh && viewInflight.has(key)) return viewInflight.get(key);
-    const useFresh = fresh || Date.now() < (st.circleFreshUntil.get(circle) || 0);
+  async function viewMedia(circle, id) {
+    const key = `${circle}:m:${id}`;
+    st.mediaCache ||= loadMap(MEDIA_STORE_KEY, (v) => typeof v === 'string' && v.includes('\n'));
+    if (st.mediaCache.has(key)) return st.mediaCache.get(key);
+    const inflight = `raw:${key}`;
+    if (viewInflight.has(inflight)) return viewInflight.get(inflight);
     const p = runCircleViewQueued(circle, async () => {
-      try {
-        const rpcMeta = {};
-        let r = await rpcCall('circle_view', [circle, method, params], { fresh: useFresh, meta: rpcMeta });
-        const metaTs = st.circleMetaFetchedAt.get(circle) || 0;
-        if (!useFresh && metaTs > 0 && rpcMeta.fetchedAt > 0 && rpcMeta.fetchedAt < metaTs) {
-          r = await rpcCall('circle_view', [circle, method, params], { fresh: true, meta: rpcMeta });
-        }
-        const raw = r && typeof r === 'object' && 'result' in r ? r.result : r;
-        st.viewCache.set(key, { ts: Date.now(), fp: st.circleFp.get(circle) || curFp, val: raw });
-        return raw;
-      } catch (err) {
-        if (!fresh && hit) return hit.val;
-        throw err;
+      const r = await rpcCall('circle_view', [circle, 'get_media', [id]]);
+      const raw = r && typeof r === 'object' && 'result' in r ? r.result : r;
+      if (typeof raw === 'string' && raw.includes('\n')) {
+        st.mediaCache.set(key, raw);
+        saveMediaCache();
       }
-    }).finally(() => viewInflight.delete(key));
-    viewInflight.set(key, p);
+      return raw;
+    }).finally(() => viewInflight.delete(inflight));
+    viewInflight.set(inflight, p);
     return p;
   }
 
@@ -1400,12 +1034,12 @@
     const immutableByFp = method !== 'get_meta' && isArchived && Boolean(curFp && hit && hit.fp === curFp);
     if (!fresh && hit && !fpMismatch && (immutableByFp || st.usingSnapshot || now - hit.ts < ttl)) return hit.val;
     if (!fresh && viewInflight.has(key)) return viewInflight.get(key);
-    const useFresh = fresh || (method !== 'get_media' && Date.now() < (st.circleFreshUntil.get(circle) || 0));
+    const useFresh = fresh || Date.now() < (st.circleFreshUntil.get(circle) || 0);
     const p = runCircleViewQueued(circle, async () => {
       try {
         const rpcMeta = {};
         let r = await rpcCall('circle_view', [circle, method, params], { fresh: useFresh, meta: rpcMeta });
-        if (method !== 'get_meta' && method !== 'get_media' && !useFresh) {
+        if (method !== 'get_meta' && !useFresh) {
           const metaTs = st.circleMetaFetchedAt.get(circle) || 0;
           if (metaTs > 0 && rpcMeta.fetchedAt > 0 && rpcMeta.fetchedAt < metaTs) {
             r = await rpcCall('circle_view', [circle, method, params], { fresh: true, meta: rpcMeta });
@@ -1479,6 +1113,7 @@
 
   async function fetchTxDetail(hash) {
     if (!hash) return null;
+    st.txDetailCache ||= loadMap(TX_STORE_KEY, (v) => v?.status === 'confirmed');
     if (st.txDetailCache.has(hash)) return st.txDetailCache.get(hash);
     const full = await rpcCall('octra_transaction', [hash]).catch(() => null);
     if (full && full.status === 'confirmed') {
@@ -1494,33 +1129,6 @@
       return compact;
     }
     return full;
-  }
-
-  async function scanMyFundingCandidates(addr) {
-    if (!CIRCLE_RE.test(addr || '')) return [];
-    const acctInfo = await rpcCall('octra_account', [addr, 30]);
-    const shardSet = new Set(st.shards.map((s) => s.circle));
-    const txs = [...(acctInfo?.recent_txs || [])].sort((a, b) => num(b.epoch) - num(a.epoch));
-    const seen = new Set();
-    const out = [];
-    const minRaw = 10n ** BigInt(Math.max(0, num(st.cfg?.unit_decimals, 6)));
-    for (const t of txs) {
-      const full = await fetchTxDetail(t.hash);
-      if (!full || full.status !== 'confirmed' || full.op_type !== 'standard' || full.to !== addr) continue;
-      if (!CIRCLE_RE.test(full.from || '') || full.from === addr || shardSet.has(full.from)) continue;
-      const amt = BigInt(bigStr(full.amount_raw));
-      if (amt >= minRaw && !seen.has(full.from)) {
-        seen.add(full.from);
-        const bal = await fetchBalance(full.from).catch(() => null);
-        out.push({
-          addr: full.from,
-          txHash: t.hash,
-          amountRaw: amt,
-          balRaw: bal ? bal.raw : 0n
-        });
-      }
-    }
-    return out;
   }
 
   async function checkHandleCollision(rawName, ownerAddr) {
@@ -1612,13 +1220,13 @@
     }
   }
 
-  async function resolveHolderInfo(addr, fresh = false, includeFunders = true) {
+  async function resolveHolderInfo(addr, fresh = false) {
     const prev = st.holderCache.get(addr) || null;
-    const [bal, acc] = await Promise.all([fetchBalance(addr, fresh), includeFunders ? findAccount(addr, fresh) : Promise.resolve(null)]);
+    const [bal, acc] = await Promise.all([fetchBalance(addr, fresh), findAccount(addr, fresh)]);
     let complete = bal !== null;
     let totalRaw = bal ? bal.raw : 0n;
     const funders = [];
-    if (includeFunders && acc && acc.exists && acc.main_addr && acc.proof_tx && acc.main_addr !== addr) {
+    if (acc?.exists && acc.main_addr && acc.proof_tx && acc.main_addr !== addr) {
       const proof = await verifyFundingProof(acc);
       if (proof === null) {
         complete = false;
@@ -1762,14 +1370,14 @@
     return '<$0.001';
   }
 
-  function fmtRawUsd(raw, prefix = '≈ ') {
+  function fmtRawUsd(raw) {
     const p = currentUsdPrice();
     if (!p) return '';
     const v = BigInt(raw || 0);
     const d = Math.max(0, num(st.cfg?.unit_decimals, 6));
     const units = Number(v) / (10 ** d);
     if (!Number.isFinite(units)) return '';
-    return `${prefix}${fmtUsdAmount(units * p)}`;
+    return `≈ ${fmtUsdAmount(units * p)}`;
   }
 
   function fmtUnitPrice() {
@@ -1829,11 +1437,11 @@
     }
   }
 
-  async function refreshOraclePrice(force = false) {
+  async function refreshOraclePrice() {
     const o = oracleConfig();
     if (!o) return null;
     const now = Date.now();
-    if (!force && now - st.priceOracleAttemptTs < 55000) return st.priceOracle;
+    if (now - st.priceOracleAttemptTs < 55000) return st.priceOracle;
     st.priceOracleAttemptTs = now;
     try {
       const res = await rpcCall('octra_programCall', [o.program, 'get_price', [o.pair, o.ttl]], { maxAttempts: 2 });
@@ -1904,7 +1512,7 @@
     });
   }
 
-  async function hydrateBios(rootEl, circle, gen = navGen) {
+  async function hydrateBios(rootEl, circle, gen) {
     if (!rootEl || !CIRCLE_RE.test(circle || '') || !isGen(gen)) return;
     const nodes = rootEl.querySelectorAll('[data-author-bio]');
     const missing = new Set();
@@ -1951,7 +1559,7 @@
     return label ? esc(label) : `<span class="mono nowrap">${esc(shortAddr(addr))}</span>`;
   }
 
-  async function hydrateAuthors(rootEl, infoMap = null, gen = navGen) {
+  async function hydrateAuthors(rootEl, infoMap, gen) {
     if (!rootEl || !isGen(gen)) return;
     const nodes = Array.from(rootEl.querySelectorAll('[data-author-id]'));
     if (!nodes.length) return;
@@ -2003,7 +1611,7 @@
     }
   }
 
-  async function hydrateBalances(rootEl, includeFunders = true, gen = navGen) {
+  async function hydrateBalances(rootEl, gen) {
     if (!rootEl || !isGen(gen)) return;
     const balNodes = Array.from(rootEl.querySelectorAll('[data-bal]'));
     const addrs = [...new Set(balNodes.map((n) => n.dataset.bal).filter((a) => CIRCLE_RE.test(a)))];
@@ -2038,7 +1646,7 @@
       if (!isGen(gen)) return;
       const chunk = addrs.slice(i, i + 4);
       await Promise.all(chunk.map(async (addr) => {
-        const info = await resolveHolderInfo(addr, false, includeFunders);
+        const info = await resolveHolderInfo(addr);
         infoMap.set(addr, info);
       }));
       applyChunk(new Set(chunk));
@@ -2146,16 +1754,14 @@
     });
   }
 
-  function focusModalContent(modal, preferBody = true) {
+  function focusModalContent(modal) {
     if (!modal || modal.classList.contains('hidden')) return;
-    if (preferBody) {
-      const bodyEl = modal.querySelector('.modal-body');
-      const bodyFocusables = getModalFocusables(bodyEl);
-      if (bodyFocusables.length) {
-        const pref = bodyFocusables.find((el) => /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName)) || bodyFocusables[0];
-        pref.focus({ preventScroll: true });
-        return;
-      }
+    const bodyEl = modal.querySelector('.modal-body');
+    const bodyFocusables = getModalFocusables(bodyEl);
+    if (bodyFocusables.length) {
+      const pref = bodyFocusables.find((el) => /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName)) || bodyFocusables[0];
+      pref.focus({ preventScroll: true });
+      return;
     }
     const all = getModalFocusables(modal);
     if (all.length) {
@@ -2207,7 +1813,7 @@
     modal.classList.remove('hidden');
     document.body.classList.add('modal-open');
     document.querySelector('.wrap')?.setAttribute('inert', '');
-    focusModalContent(modal, true);
+    focusModalContent(modal);
   }
 
   function deactivateModal(modal) {
@@ -2296,9 +1902,9 @@
 
   let runtimeCache = { ts: 0, val: null };
   const feeCache = new Map();
-  async function getRuntimeVersion(fresh = false) {
+  async function getRuntimeVersion() {
     const now = Date.now();
-    if (!fresh && runtimeCache.val && now - runtimeCache.ts < 300000) return runtimeCache.val;
+    if (runtimeCache.val && now - runtimeCache.ts < 300000) return runtimeCache.val;
     const rt = await rpcCall('octra_runtimeVersion', []);
     if (!rt || typeof rt !== 'object') throw new Error('Unable to read RPC runtimeVersion.');
     runtimeCache = { ts: now, val: rt };
@@ -2725,13 +2331,13 @@
         el.classList.toggle('is-refreshing', item.status === 'refreshing');
         el.disabled = true;
         if (item.status === 'refreshing') {
-          el.textContent = item.markerRefreshing || 'updating';
+          el.textContent = 'updating';
           el.title = 'confirmed onchain, updating view...';
         } else if (item.status === 'staged') {
-          el.textContent = item.markerPending || item.markerText || 'pending';
+          el.textContent = item.markerText || 'pending';
           el.title = 'submitted, waiting for onchain receipt...';
         } else {
-          el.textContent = item.markerSigning || 'signing';
+          el.textContent = 'signing';
           el.title = 'signing and submitting transaction...';
         }
       }
@@ -2841,7 +2447,7 @@
     }
   }
 
-  function hasBlockingDraft(skipReplyBox = false) {
+  function hasBlockingDraft() {
     const app = $('app');
     if (!app) return false;
     if (app.querySelector('[data-edit-box]:not([hidden])')) return true;
@@ -2853,12 +2459,7 @@
       if (ntT || ntB || (ntImg && !ntImg.hidden)) return true;
     }
     const rpImg = $('rp-attach-img');
-    if (rpImg && !rpImg.hidden) return true;
-    if (!skipReplyBox) {
-      const rp = $('rp-body');
-      if (rp && rp.value.trim()) return true;
-    }
-    return false;
+    return Boolean(rpImg && !rpImg.hidden);
   }
 
   function scheduleStageRefresh() {
@@ -2938,7 +2539,7 @@
           acctTask.catch(() => {});
         }
 
-        if (hasBlockingDraft(true)) {
+        if (hasBlockingDraft()) {
           st.stageRefreshPendingUi = true;
           st.liveFp = metaFingerprint(st.active?.meta);
           for (const x of settling) if (x.status === 'refreshing') x.status = 'confirmed';
@@ -3073,7 +2674,7 @@
   }
 
   function stageCircleCall(method, params, opts = {}) {
-    const cid = opts.targetCircle || st.active?.circle;
+    const cid = st.active?.circle;
     if (!cid) {
       const err = new Error('no active circle');
       flashBanner('tx-banner', err.message, 'err');
@@ -3113,9 +2714,6 @@
       actionKey,
       markerSel: str(opts.markerSel),
       markerText: str(opts.markerText),
-      markerSigning: str(opts.markerSigning),
-      markerPending: str(opts.markerPending),
-      markerRefreshing: str(opts.markerRefreshing),
       status: 'queued',
       txHash: '',
       nonce: 0,
@@ -3139,8 +2737,8 @@
     return item;
   }
 
-  async function executeCircleCall(method, params, amountRaw = '0', ou = '10000', targetCircle = null, evictAddr = '', extraOpts = {}) {
-    const item = stageCircleCall(method, params, { ...extraOpts, amountRaw, ou, targetCircle, evictAddr });
+  async function executeCircleCall(method, params) {
+    const item = stageCircleCall(method, params);
     if (!item) throw new Error('sign in or register first');
     return item.promise;
   }
@@ -3295,7 +2893,7 @@
       const key = `${cid}${p}:${st.e2eKey ? 'u' : 'l'}`;
       if (st.assetCache.has(key)) return st.assetCache.get(key);
       try {
-        const raw = await viewRaw(cid, 'get_media', [Number(kvMatch[1])]);
+        const raw = await viewMedia(cid, Number(kvMatch[1]));
         if (typeof raw !== 'string') return '';
         const nl = raw.indexOf('\n');
         if (nl < 1) return '';
@@ -3335,7 +2933,7 @@
     }
   }
 
-  async function hydrateMedia(rootEl, circle, gen = navGen) {
+  async function hydrateMedia(rootEl, circle, gen) {
     if (!rootEl || !isGen(gen)) return;
     const slots = rootEl.querySelectorAll('[data-media]');
     await Promise.all(Array.from(slots).map(async (el) => {
@@ -3534,7 +3132,7 @@
     const disc = st.cfg.disclaimer || 'Independent open-source interface provided as is with no warranty or operator liability.';
     const repoLabel = (st.cfg.source_url || '').replace(/\/+$/, '').split('/').pop() || 'forum-engine';
     const src = st.cfg.source_url ? `<a href="${esc(st.cfg.source_url)}" target="_blank" rel="noopener noreferrer">${esc(repoLabel)} (MIT)</a>` : `${esc(repoLabel)} (MIT)`;
-    const verTag = st.ver?.version ? ` <span class="mono">v${esc(st.ver.version)}${st.ver.commit ? ` (${esc(st.ver.commit)})` : ''}</span>` : '';
+    const verTag = st.ver?.build ? ` <span class="mono">v${esc(st.ver.build)}</span>` : '';
     $('forum-footer').innerHTML = `
       <div class="footer-links">
         <span>Powered by ${src}${verTag}</span>
@@ -3707,10 +3305,10 @@
     return `${tLink} <span class="muted">by ${oAuthor} | <span class="nowrap">epoch ${topic.created}</span></span>`;
   }
 
-  async function ensureUserDir(circle, force = false) {
+  async function ensureUserDir(circle) {
     if (!CIRCLE_RE.test(circle || '')) return { circle: '', ts: 0, list: [], byHandle: new Map() };
     const now = Date.now();
-    if (!force && st.userDir && st.userDir.circle === circle && now - st.userDir.ts < 60000) {
+    if (st.userDir && st.userDir.circle === circle && now - st.userDir.ts < 60000) {
       return st.userDir;
     }
     const list = [];
@@ -3881,13 +3479,13 @@
   }
 
   let feedScanInflight = null;
-  async function scanPersonalFeed(circle, m, force = false) {
+  async function scanPersonalFeed(circle, m) {
     if (!st.account.signedIn || !CIRCLE_RE.test(circle || '') || !m) return null;
     if (m.privacy_mode === 1 && !st.e2eKey) return null;
     const myAddr = st.account.address;
     const myHandle = str(st.account.handle);
     const key = `${circle}:${myAddr}:${myHandle.toLowerCase()}:${metaFingerprint(m)}`;
-    if (!force && st.feedCache && st.feedCache.key === key) {
+    if (st.feedCache && st.feedCache.key === key) {
       return recomputeFeedUnread(st.feedCache);
     }
     if (feedScanInflight && feedScanInflight.key === key) return feedScanInflight.promise;
@@ -4075,7 +3673,7 @@
     });
   }
 
-  async function renderPersonalFeed(route, gen = navGen) {
+  async function renderPersonalFeed(route, gen) {
     const app = $('app');
     const m = route.active.meta;
     const cats = m.categories || ['general'];
@@ -4100,7 +3698,7 @@
     }
     if (!isGen(gen)) return;
     app.innerHTML = '<div class="cat-bar"><span>my feed</span></div><div class="box muted pending-box">scanning recent topics for mentions and replies...</div>';
-    const feed = await scanPersonalFeed(route.active.circle, m, false);
+    const feed = await scanPersonalFeed(route.active.circle, m);
     if (!isGen(gen)) return;
     const items = feed?.items || [];
     applyFeedIndicators(app);
@@ -4298,7 +3896,7 @@
     };
   }
 
-  async function renderFeed(route, cat = -1, gen = navGen) {
+  async function renderFeed(route, cat, gen) {
     const app = $('app');
     const m = route.active.meta;
     const cats = m.categories || ['General'];
@@ -4430,7 +4028,7 @@
     hydrateListing(app, directory, batch, gen);
   }
 
-  async function renderThread(route, tid, gen = navGen) {
+  async function renderThread(route, tid, gen) {
     const app = $('app');
     const m = route.active.meta;
     const offset = route.offset > 0 ? route.offset : (route.page - 1) * 50;
@@ -4649,10 +4247,7 @@
           stageCircleCall('vote', [tt, vTid, seq, delta], {
             label: `${delta > 0 ? 'upvote' : 'downvote'} ${tt === 0 ? `topic #${vTid}` : `reply #${seq}`}`,
             actionKey: `vote:${tt}:${vTid}:${seq}:${delta}`,
-            markerSel: `button[data-act="vote"][data-tt="${tt}"][data-tid="${vTid}"][data-seq="${seq}"][data-delta="${delta}"]`,
-            markerSigning: 'signing',
-            markerPending: 'pending',
-            markerRefreshing: 'updating'
+            markerSel: `button[data-act="vote"][data-tt="${tt}"][data-tid="${vTid}"][data-seq="${seq}"][data-delta="${delta}"]`
           });
         } else if (act === 'tip-toggle') {
           const k = `${btn.getAttribute('data-tt')}:${btn.getAttribute('data-tid')}:${btn.getAttribute('data-seq')}`;
@@ -4831,14 +4426,14 @@
 
     hydrateMedia(app, route.active.circle, gen).catch(() => {});
     hydratePostAuthors(app, route.active.circle, gen);
-    hydrateBalances(app, true, gen).catch(() => {});
+    hydrateBalances(app, gen).catch(() => {});
   }
 
-  async function renderUser(addr, gen = navGen) {
+  async function renderUser(addr, gen) {
     const app = $('app');
     const [results, holder] = await Promise.all([
       Promise.all(st.shards.map((s) => view(s.circle, 'get_user', [addr]).then(normUser).catch(() => null))),
-      resolveHolderInfo(addr, false, true)
+      resolveHolderInfo(addr)
     ]);
     if (!isGen(gen)) return;
     const newestOk = Boolean(results.length && results[results.length - 1] !== null);
@@ -4918,83 +4513,6 @@
     }
   }
 
-  async function renderMod(route, gen = navGen) {
-    const app = $('app');
-    const [fl, ml] = await Promise.all([
-      view(route.active.circle, 'get_flags', [0, 30]),
-      view(route.active.circle, 'get_mod_log', [0, 30])
-    ]);
-    if (!isGen(gen)) return;
-    const eff = effectiveAddr();
-    const isAdmin = st.userRole >= 2 || (eff && eff === route.active.meta.owner);
-    const isMod = st.userRole >= 1 || isAdmin;
-    const flags = Array.isArray(fl?.flags) ? fl.flags : [];
-    const logs = Array.isArray(ml?.logs) ? ml.logs : [];
-    const flagRows = flags.length
-      ? flags.map((f) => {
-        const fid = num(f.fid);
-        const fst = num(f.status);
-        const ftt = num(f.tt);
-        const ftid = num(f.tid);
-        const fseq = num(f.seq);
-        return `<tr>
-          <td class="col-hide-sm">#${fid}</td>
-          <td class="col-hide-sm">${esc(FLAG_ST[fst] || fst)}</td>
-          <td>${ftt === 0 ? 'Topic' : 'Reply'} #${ftid}${fseq ? `:${fseq}` : ''}<div class="mod-mobile-meta">#${fid} | ${esc(FLAG_ST[fst] || fst)} | by <span class="mono nowrap">${esc(shortAddr(str(f.reporter)))}</span></div></td>
-          <td>${esc(str(f.reason))}</td>
-          <td class="mono nowrap col-hide-sm">${esc(shortAddr(str(f.reporter)))}</td>
-          ${isMod ? `<td>${fst === 0 ? `<button type="button" class="btn btn-sm" data-res-flag="${fid}">Resolve</button>` : ''}</td>` : ''}
-        </tr>`;
-      }).join('')
-      : `<tr><td colspan="${isMod ? 6 : 5}" class="muted">No flags.</td></tr>`;
-    const logRows = logs.length
-      ? logs.map((l) => {
-        const tgt = str(l.target);
-        const note = str(l.note);
-        const isAddr = CIRCLE_RE.test(tgt);
-        const tgtMob = isAddr ? shortAddr(tgt) : tgt;
-        return `<tr>
-          <td class="col-hide-sm">#${num(l.mid)}</td>
-          <td>${esc(str(l.action))}<div class="mod-mobile-meta">#${num(l.mid)}${tgtMob ? ` | <span class="mono${isAddr ? ' nowrap' : ''}">${esc(tgtMob)}</span>` : ''}${note ? ` | ${esc(note)}` : ''} | by <span class="mono nowrap">${esc(shortAddr(str(l.actor)))}</span></div></td>
-          <td class="mono col-hide-sm">${esc(tgt)}</td>
-          <td class="col-hide-sm">${esc(note)}</td>
-          <td class="mono nowrap col-hide-sm">${esc(shortAddr(str(l.actor)))}</td>
-          <td class="num col-ep">${num(l.epoch)}</td>
-        </tr>`;
-      }).join('')
-      : '<tr><td colspan="6" class="muted">No moderation actions recorded.</td></tr>';
-    app.innerHTML = `
-      ${isAdmin && !route.active.meta.archived ? `
-      <div class="box form-grid">
-        <strong>Member Allowlist (Gated Forums)</strong>
-        <div class="form-row">
-          <input id="mod-mem-addr" class="input flex-1" placeholder="member wallet address (oct...)">
-          <button type="button" id="mod-mem-add" class="btn btn-primary">Allow Member</button>
-          <button type="button" id="mod-mem-del" class="btn btn-danger">Revoke</button>
-        </div>
-      </div>` : ''}
-      <div class="cat-bar"><span>Flags (Circle #${route.active.index})</span><span>${num(fl?.total)} total</span></div>
-      <div class="table-wrap"><table class="board flags-table"><thead><tr><th class="col-hide-sm">ID</th><th class="col-hide-sm">Status</th><th>Target</th><th>Reason</th><th class="col-hide-sm">Reporter</th>${isMod ? '<th>Action</th>' : ''}</tr></thead><tbody>${flagRows}</tbody></table></div>
-      <div class="cat-bar"><span>Moderation Log</span><span>${num(ml?.total)} total</span></div>
-      <div class="table-wrap"><table class="board mod-table"><thead><tr><th class="col-hide-sm">ID</th><th>Action</th><th class="col-hide-sm">Target</th><th class="col-hide-sm">Note</th><th class="col-hide-sm">Actor</th><th class="num col-ep">Epoch</th></tr></thead><tbody>${logRows}</tbody></table></div>`;
-
-    app.onclick = (e) => {
-      const b = e.target.closest('[data-res-flag]');
-      if (!b) return;
-      const fid = num(b.getAttribute('data-res-flag'));
-      stageCircleCall('mod_action', ['resolve', fid, 0, 'resolved'], {
-        label: `resolve flag #${fid}`,
-        actionKey: `mod:resolve:${fid}:0`,
-        markerSel: `[data-res-flag="${fid}"]`,
-        markerText: 'staged'
-      });
-    };
-    const addM = $('mod-mem-add');
-    const delM = $('mod-mem-del');
-    if (addM) addM.onclick = () => stageCircleCall('set_member', [$('mod-mem-addr').value.trim(), 1], { label: 'allow member' });
-    if (delM) delM.onclick = () => stageCircleCall('set_member', [$('mod-mem-addr').value.trim(), 0], { label: 'revoke member' });
-  }
-
   function renderCircles() {
     const rows = st.shards.map((s) => {
       const pct = Math.min(100, Math.round((s.meta.kv_bytes / 33554432) * 1000) / 10);
@@ -5015,7 +4533,7 @@
       <div class="table-wrap"><table class="board circles-table"><thead><tr><th class="num col-hide-sm">#</th><th>Circle ID</th><th>Status</th><th class="num col-hide-sm">Topics</th><th class="num col-hide-sm">Replies</th><th class="num col-hide-sm">Storage</th></tr></thead><tbody>${rows}</tbody></table></div>`;
   }
 
-  async function renderSearch(route, q, gen = navGen) {
+  async function renderSearch(route, q, gen) {
     const query = (q || '').trim().toLowerCase();
     const list = [];
     const seen = new Set();
@@ -5056,7 +4574,7 @@
     hydrateListing($('app'), ensureUserDir(route.active.circle), batch, gen);
   }
 
-  async function renderUsers(route, gen = navGen) {
+  async function renderUsers(route, gen) {
     const app = $('app');
     const m = route.active.meta;
     const eff = effectiveAddr();
@@ -5136,7 +4654,7 @@
         </tr>`;
       }).join('');
       normalizeCase(tbody);
-      hydrateBalances(tbody, true, gen);
+      hydrateBalances(tbody, gen);
     };
 
     app.innerHTML = `
@@ -5194,676 +4712,62 @@
     };
   }
 
-  async function renderAdmin(route, gen = navGen) {
-    const app = $('app');
-    const m = route.active.meta;
-    const eff = effectiveAddr();
-    const isAdmin = (st.userRole >= 2 || (eff && eff === m.owner)) && !m.archived;
-    const [cad, recent] = await Promise.all([
-      fetchEpochCadence(),
-      view(route.active.circle, 'get_threads', [-1, 1, 25]).catch(() => ({ threads: [] }))
-    ]);
-    if (!isGen(gen)) return;
-    const secPerEp = cad.sec || 10;
-    const cats = [...(m.categories || ['General'])];
-    const threads = Array.isArray(recent?.threads) ? recent.threads.map(normThread).filter(Boolean) : [];
-    const pinned = threads.filter((t) => t.pinned);
-    const unpinned = threads.filter((t) => !t.pinned);
-    const dis = isAdmin ? '' : ' disabled';
-
-    const cadText = cad.sec
-      ? `Recent cadence: <strong>${cad.sec.toFixed(1)} s / epoch</strong> (median of last ${cad.sample} finalized epochs around #${cad.head})`
-      : 'Recent cadence unavailable from RPC (using 10.0 s / epoch estimate)';
-
-    const origBoardCount = cats.length;
-    const boardRowsHtml = cats.map((c, i) => `
-      <div class="board-edit-row" data-board-row="${i}">
-        <span class="board-idx">#${i}</span>
-        <input class="input flex-1" type="text" maxlength="32" data-board-in="${i}" data-board-existing="1" value="${esc(c)}"${dis}>
-      </div>`).join('');
-
-    const pinRowsHtml = pinned.length
-      ? pinned.map((t) => `<tr>
-          <td class="num col-hide-sm">#${t.tid}</td>
-          <td><a href="${esc(routeHref(`${route.prefix}/t/${t.tid}`))}">${esc(t.title)}</a></td>
-          <td class="col-hide-sm">${esc(cats[t.cat] || 'General')}</td>
-          <td>${isAdmin ? `<button type="button" class="btn btn-sm" data-adm-pin="${t.tid}" data-act="unpin">Unpin</button>` : ''}</td>
-        </tr>`).join('')
-      : '<tr><td colspan="4" class="muted">No pinned topics.</td></tr>';
-
-    const pinOpts = unpinned.map((t) => `<option value="${t.tid}">#${t.tid}: ${esc(t.title.slice(0, 72))}</option>`).join('');
-
-    app.innerHTML = `
-      ${!isAdmin ? '<div class="banner">Read-only view: sign in with an Admin or Owner account on the active circle to change onchain settings.</div>' : ''}
-      <div class="cat-bar"><span>Admin Settings &amp; Anti-Spam Policy</span><span>Enforced Onchain</span></div>
-      <div class="box form-grid">
-        <div class="cadence-box">
-          <span id="cad-summary">${cadText}</span>
-        </div>
-
-        <div class="admin-grid">
-          <div class="setting-field">
-            <label class="field-label" for="pol-reg">New-Account Cooldown (epochs)</label>
-            <input id="pol-reg" class="input" type="number" min="0" max="1000000" value="${m.reg_cooldown}"${dis}>
-            <span id="pol-reg-est" class="muted"></span>
-          </div>
-          <div class="setting-field">
-            <label class="field-label" for="pol-post">Cooldown Between Posts (epochs)</label>
-            <input id="pol-post" class="input" type="number" min="0" max="1000000" value="${m.post_cooldown}"${dis}>
-            <span id="pol-post-est" class="muted"></span>
-          </div>
-          <div class="setting-field">
-            <label class="field-label" for="pol-rep-topic">Min Reputation to Create Topics</label>
-            <input id="pol-rep-topic" class="input" type="number" min="-1000" max="100000" value="${m.min_rep_topic}"${dis}>
-            <span class="muted">Mods and Admins are exempt.</span>
-          </div>
-          <div class="setting-field">
-            <label class="field-label" for="pol-rep-media">Min Reputation to Post Images</label>
-            <input id="pol-rep-media" class="input" type="number" min="-1000" max="100000" value="${m.min_rep_media}"${dis}>
-            <span class="muted">Applies to uploads and media attachments.</span>
-          </div>
-          <div class="setting-field">
-            <label class="field-label" for="pol-rep-vote">Min Reputation to Vote</label>
-            <input id="pol-rep-vote" class="input" type="number" min="-1000" max="100000" value="${m.min_rep_vote}"${dis}>
-            <span class="muted">Protects against fresh-account vote brigading.</span>
-          </div>
-          <div class="setting-field">
-            <label class="field-label" for="pol-media-kb">Max Onchain Image Payload (KB, 8-60)</label>
-            <input id="pol-media-kb" class="input" type="number" min="8" max="60" value="${m.max_media_kb}"${dis}>
-            <span class="muted">Base64 ceiling per uploaded image.</span>
-          </div>
-        </div>
-
-        <div class="form-grid">
-          <label class="check-row"><input id="pol-media-on" type="checkbox"${m.media_enabled !== false ? ' checked' : ''}${dis}> Allow user image uploads</label>
-          <label class="check-row"><input id="pol-reg-paused" type="checkbox"${m.reg_paused ? ' checked' : ''}${dis}> Pause new account registrations (existing members stay active)</label>
-          <label class="check-row"><input id="pol-ro" type="checkbox"${m.read_only ? ' checked' : ''}${dis}> Emergency read-only mode (blocks all non-admin writes)</label>
-        </div>
-
-        ${isAdmin ? `<div class="form-row">
-          <button type="button" id="pol-save" class="btn btn-primary">Save Onchain Policy</button>
-          <span class="muted">Enforced directly by the WASM Circle program for web, CLI, and RPC callers.</span>
-        </div>` : ''}
-      </div>
-
-      <div class="cat-bar"><span>Forum Identity &amp; Boards</span><span>${cats.length} / 16 boards</span></div>
-      <div class="box form-grid">
-        <div class="admin-grid">
-          <div class="setting-field">
-            <label class="field-label" for="cfg-title">Forum Title</label>
-            <input id="cfg-title" class="input" type="text" maxlength="80" value="${esc(m.title)}"${dis}>
-          </div>
-          <div class="setting-field">
-            <label class="field-label" for="cfg-desc">Subtitle / Description</label>
-            <input id="cfg-desc" class="input" type="text" maxlength="280" value="${esc(m.description)}"${dis}>
-          </div>
-        </div>
-        <div class="field-label">Boards (existing board indices stay stable so topic links never break)</div>
-        <div id="boards-edit-list" class="form-grid">${boardRowsHtml}</div>
-        ${isAdmin ? `
-        <div class="form-row">
-          <input id="new-board-name" class="input flex-1" type="text" maxlength="32" placeholder="new board name (e.g. governance, releases)...">
-          <button type="button" id="add-board-btn" class="btn">+ Add Board</button>
-        </div>
-        <div class="form-row">
-          <button type="button" id="cfg-save" class="btn btn-primary">Save Title &amp; Boards</button>
-        </div>` : ''}
-      </div>
-
-      <div class="cat-bar"><span>Pinned Topics</span><span>${pinned.length} / 16 pinned</span></div>
-      <div class="table-wrap"><table class="board">
-        <thead><tr><th class="num col-hide-sm">ID</th><th>Topic</th><th class="col-hide-sm">Board</th><th>Action</th></tr></thead>
-        <tbody>${pinRowsHtml}</tbody>
-      </table></div>
-      ${isAdmin && unpinned.length ? `
-      <div class="box form-row">
-        <select id="adm-pin-sel" class="input flex-1">${pinOpts}</select>
-        <button type="button" id="adm-pin-go" class="btn btn-primary">Pin Topic</button>
-      </div>` : ''}`;
-
-    const syncEst = () => {
-      const rVal = Math.max(0, num($('pol-reg').value));
-      const pVal = Math.max(0, num($('pol-post').value));
-      $('pol-reg-est').textContent = rVal > 0 ? `≈ ${fmtDuration(rVal * secPerEp)} at ${secPerEp.toFixed(1)}s/epoch` : 'No wait after registering';
-      $('pol-post-est').textContent = pVal > 0 ? `≈ ${fmtDuration(pVal * secPerEp)} at ${secPerEp.toFixed(1)}s/epoch` : 'No wait between posts';
-    };
-    syncEst();
-    $('pol-reg').oninput = syncEst;
-    $('pol-post').oninput = syncEst;
-
-    app.onclick = (e) => {
-      const pBtn = e.target.closest('[data-adm-pin]');
-      if (pBtn) {
-        const tid = num(pBtn.getAttribute('data-adm-pin'));
-        const act = pBtn.getAttribute('data-act');
-        stageCircleCall('mod_action', [act, tid, 0, ''], {
-          label: `${act} topic #${tid}`,
-          actionKey: `mod:${act}:${tid}:0`,
-          markerSel: `[data-adm-pin="${tid}"]`,
-          markerText: 'staged'
-        });
-      }
-    };
-
-    const polSave = $('pol-save');
-    if (polSave) {
-      polSave.onclick = async () => {
-        const flags = ($('pol-media-on').checked ? 0 : 1) | ($('pol-reg-paused').checked ? 2 : 0) | ($('pol-ro').checked ? 4 : 0);
-        try {
-          polSave.disabled = true;
-          const item = stageCircleCall('set_policy', [
-            Math.max(0, num($('pol-reg').value)),
-            Math.max(0, num($('pol-post').value)),
-            num($('pol-rep-topic').value),
-            num($('pol-rep-media').value),
-            num($('pol-rep-vote').value),
-            flags,
-            Math.min(60, Math.max(8, num($('pol-media-kb').value, 60)))
-          ], { label: 'save policy', actionKey: 'set_policy' });
-          if (item) await item.stagedPromise;
-          polSave.disabled = false;
-        } catch (err) {
-          polSave.disabled = false;
-          flashBanner('tx-banner', err.message || String(err), 'err');
-        }
-      };
-    }
-
-    const addB = $('add-board-btn');
-    if (addB) {
-      addB.onclick = () => {
-        const name = $('new-board-name').value.trim();
-        if (!name) return;
-        if (utf8Len(name) > 32) return flashBanner('tx-banner', 'Board name must be at most 32 UTF-8 bytes.', 'err');
-        const list = $('boards-edit-list');
-        const idx = list.querySelectorAll('[data-board-in]').length;
-        if (idx >= 16) return flashBanner('tx-banner', 'Maximum of 16 boards supported per circle.', 'err');
-        const row = document.createElement('div');
-        row.className = 'board-edit-row';
-        row.setAttribute('data-board-draft', '1');
-        row.innerHTML = `<span class="board-idx">#${idx}</span><input class="input flex-1" type="text" maxlength="32" data-board-in="${idx}" value="${esc(name)}"><button type="button" class="btn btn-danger" data-board-rm>remove</button>`;
-        list.appendChild(row);
-        row.querySelector('[data-board-rm]').onclick = () => {
-          row.remove();
-          list.querySelectorAll('.board-edit-row').forEach((r, k) => {
-            const idxEl = r.querySelector('.board-idx');
-            const inp = r.querySelector('[data-board-in]');
-            if (idxEl) idxEl.textContent = `#${k}`;
-            if (inp) inp.setAttribute('data-board-in', String(k));
-          });
-        };
-        $('new-board-name').value = '';
-      };
-    }
-
-    const cfgSave = $('cfg-save');
-    if (cfgSave) {
-      cfgSave.onclick = async () => {
-        const title = $('cfg-title').value.trim();
-        const desc = $('cfg-desc').value.trim();
-        const inputs = Array.from($('boards-edit-list').querySelectorAll('[data-board-in]'));
-        const names = [];
-        const seenNames = new Set();
-        for (let i = 0; i < inputs.length; i++) {
-          const val = inputs[i].value.trim();
-          const isExisting = i < origBoardCount || inputs[i].getAttribute('data-board-existing') === '1';
-          if (!val) {
-            if (isExisting) {
-              return flashBanner('tx-banner', `Existing board #${i} cannot be left blank because removing a board shifts indices on older topics. Rename it instead.`, 'err');
-            }
-            continue;
-          }
-          if (utf8Len(val) > 32) {
-            return flashBanner('tx-banner', `Board #${i} exceeds 32 UTF-8 bytes.`, 'err');
-          }
-          const low = val.toLowerCase();
-          if (seenNames.has(low)) {
-            return flashBanner('tx-banner', `Duplicate board name "${val}" is not allowed.`, 'err');
-          }
-          seenNames.add(low);
-          names.push(val);
-        }
-        if (!title || !names.length) return flashBanner('tx-banner', 'Title and at least one board are required.', 'err');
-        try {
-          cfgSave.disabled = true;
-          const item = stageCircleCall('set_config', [title, desc, names.join('\n')], { label: 'save boards', actionKey: 'set_config' });
-          if (item) await item.stagedPromise;
-          cfgSave.disabled = false;
-        } catch (err) {
-          cfgSave.disabled = false;
-          flashBanner('tx-banner', err.message || String(err), 'err');
-        }
-      };
-    }
-
-    const pinGo = $('adm-pin-go');
-    if (pinGo) {
-      pinGo.onclick = () => {
-        const tid = num($('adm-pin-sel').value);
-        if (!tid) return;
-        stageCircleCall('mod_action', ['pin', tid, 0, ''], {
-          label: `pin topic #${tid}`,
-          actionKey: `mod:pin:${tid}:0`
-        });
-      };
-    }
+  function lazy(url, context) {
+    let pending;
+    let retries = 0;
+    return () => pending ||= import(retries ? url + '&retry=' + retries : url)
+      .then((m) => m.default(context()))
+      .catch((err) => { pending = null; retries++; throw err; });
   }
 
-  function renderFaq(route, gen = navGen) {
-    const m = route.active.meta;
-    const title = m.title || st.cfg.title || 'This Forum';
-    const unit = unitLabel();
-    const fmtCd = (ep, sec) => ep > 0 ? `${ep} epochs (≈ ${fmtDuration(ep * sec)})` : 'None';
-    const initSec = cadenceCache.sec || 10;
-    const customFaq = !st.customCircle && Array.isArray(st.cfg.faq) && st.cfg.faq.length ? st.cfg.faq : null;
-    const items = customFaq || [
-      {
-        q: `What is ${title}?`,
-        a: `${title} is an onchain community board running directly on the octra network. Every topic, reply, vote, tip, uploaded image, moderation log entry, and encrypted account vault is stored inside linked WASM Circles with no central backend or database.`
-      },
-      {
-        q: `How do I register an account, and why does it ask for 1 ${unit}?`,
-        a: `1. Click Sign In / Register and open Register New Account.\n2. Pick a username (3-32 characters) and a strong unique passphrase (click Generate for a 24-character random passphrase and save it in a password manager). Your browser generates a dedicated forum wallet and encrypts it locally before storing it onchain.\n3. Send at least 1 ${unit} from a self-custody wallet you control (never an exchange) to the generated forum address. Once confirmed onchain, registration finishes automatically.\n4. The 1 ${unit} is not a fee paid to anyone: it stays 100% yours inside your forum wallet for tiny network fees and tips, and can be withdrawn anytime.`
-      },
-      {
-        q: `How does Weight work, and how do I link a wallet?`,
-        a: `Weight signals public ${unit} holdings across the forum without ever connecting or sharing your main wallet's private key. Your Weight equals your forum wallet balance plus the live public balance of your primary linked self-custody wallet. The wallet you send your initial 1 ${unit} registration transfer from is recorded permanently onchain so it never drops off as you post, and random transfers from other users cannot inject balances onto your profile. You can update or unlink your primary wallet anytime from your top-right Account menu. Never send from or withdraw to an exchange hot wallet.`
-      },
-      {
-        q: 'What is the difference between Balance in the top right and Weight in the forum?',
-        a: `The top-right account button shows only your spendable forum wallet balance (used for posting fees and tips). Everywhere inside the forum (topic lists, posts, users directory, and author profiles), your combined Weight is shown instead.`
-      },
-      {
-        q: 'Can I sign in from another device, and how should I keep my forum wallet safe?',
-        a: `Yes. Your account key is encrypted locally in your browser (PBKDF2-SHA256 600k iterations + AES-256-GCM) and stored publicly onchain inside the forum Circle, so you can sign in from any browser with your username and passphrase. Because encrypted vaults are public forever onchain, always use a strong unique passphrase (such as the built-in 24-character generator) and keep only small spending amounts in your forum wallet for fees and tips, storing larger ${unit} balances in your linked self-custody wallet. Changing your passphrase does not erase older vault ciphertexts from chain history. If a passphrase is ever leaked, withdraw your funds to a brand-new account.`
-      },
-      {
-        q: `How do upvotes, reputation, and ${unit} tips work?`,
-        a: `Upvoting or downvoting another member updates the post score directly underneath the post and adjusts that author's onchain reputation. Tipping opens a confirmation dialog and sends ${unit} atomically to the post author through the Circle program (you cannot vote on or tip your own posts).`
-      },
-      {
-        q: 'How are images handled and what happens to my photo metadata?',
-        a: 'You can attach or paste images directly into topics and replies. Before uploading onchain, your browser re-encodes the image via HTML5 Canvas, automatically stripping EXIF, GPS, camera, and timestamp metadata.'
-      },
-      {
-        q: 'How do roles, moderation, and linked circles work?',
-        a: 'Forum owners and admins can configure onchain posting limits, create boards, pin topics, promote moderators or admins, and ban abusive accounts. Only the original author can edit a post. Every moderation action is recorded permanently in the public Moderation Log. Note that hiding a post is cosmetic in the UI, as historical chain data remains on the ledger. When a circle approaches its storage budget, the circle owner rolls over via two-phase spawn/migrate/seal so older history stays readable in the Circles tab.'
-      }
-    ];
+  const loadPages = lazy('/assets/pages.js?v=51ebca9c', () => ({
+    $, CIRCLE_RE, b58Encode, bytesToB64, effectiveAddr, esc, fetchBalance, flashBanner,
+    formatInlineMd, isGen, lowerText, normMeta, normThread, num, openAccountModal, routeHref,
+    rpcCall, sha256, shortAddr, st, stageCircleCall, str, submitSignedTx, unitLabel, utf8Len,
+    view, waitTxConfirmed
+  }));
+  const loadAccount = lazy('/assets/account.js?v=0ed090fc', () => ({
+    $, CIRCLE_RE, HANDLE_RE, b58Encode, b64ToBytes, bigStr, bytesToB64, clearStageBar,
+    closeAccountModal, currentUsdPrice, esc, executeCircleCall, fetchBalance, fetchTxDetail,
+    findAccount, flashBanner, fmtUnit, focusModalContent, importEd25519Key, isReservedName,
+    lowerText, normalizeCase, num, parseUnitRaw, refreshAccountContext, refreshOraclePrice,
+    render, renderAvatarHtml, resolveHolderInfo, routeHref, rpcCall, saveSession, sha256,
+    shortAddr, st, stopRegPoll, str, submitSignedTx, unitLabel, updateHeaderButton,
+    updateOracleDom, waitTxConfirmed, walkShards
+  }));
 
-    const renderFaqAnswer = (text) => {
-      const lines = String(text || '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-      return lines.map((line) => {
-        const cls = /^\d+[.)]\s+/.test(line) ? ' class="faq-step"' : '';
-        return `<div${cls}>${formatInlineMd(line)}</div>`;
-      }).join('');
-    };
+  const isExtraPage = (p) => /^\/(admin|mod|faq|docs|launch)$/.test(p);
+  let accountView;
 
-    const faqHtml = items.map((it) => `
-      <div class="faq-item">
-        <div class="faq-q">${esc(it.q)}</div>
-        <div class="faq-a">${renderFaqAnswer(it.a)}</div>
-      </div>`).join('');
-
-    $('app').innerHTML = `
-      <div class="cat-bar"><span>${esc(title)} FAQ</span><span>${esc(st.cfg.network || 'network')}</span></div>
-      <div class="box docs-box">${faqHtml}</div>
-      <div class="cat-bar"><span>Current Onchain Rules &amp; Posting Limits</span><span>Live Policy</span></div>
-      <div class="table-wrap"><table class="board kv-table">
-        <tbody>
-          <tr><th class="th-label">Status</th><td>${m.read_only ? '<span class="badge err">Read-Only</span>' : '<span class="badge ok">Open</span>'}${m.reg_paused ? ' <span class="badge arch">Registrations Paused</span>' : ''}</td></tr>
-          <tr><th>New-Account Cooldown</th><td data-faq-cd="reg">${esc(fmtCd(m.reg_cooldown, initSec))}</td></tr>
-          <tr><th>Post Cooldown</th><td data-faq-cd="post">${esc(fmtCd(m.post_cooldown, initSec))}</td></tr>
-          <tr><th>Min Reputation (Topics)</th><td>${m.min_rep_topic}</td></tr>
-          <tr><th>Min Reputation (Images)</th><td>${m.min_rep_media}</td></tr>
-          <tr><th>Min Reputation (Voting)</th><td>${m.min_rep_vote}</td></tr>
-          <tr><th>Image Uploads</th><td>${m.media_enabled !== false ? `enabled (max ${m.max_media_kb} KB, metadata stripped)` : 'disabled'}</td></tr>
-          <tr><th>Active Circle</th><td class="mono">${esc(route.active.circle)}</td></tr>
-        </tbody>
-      </table></div>`;
-    if (m.reg_cooldown > 0 || m.post_cooldown > 0) {
-      fetchEpochCadence().then((cad) => {
-        if (!isGen(gen) || !cad?.sec) return;
-        const rEl = $('app')?.querySelector('[data-faq-cd="reg"]');
-        const pEl = $('app')?.querySelector('[data-faq-cd="post"]');
-        if (rEl) rEl.textContent = lowerText(fmtCd(m.reg_cooldown, cad.sec));
-        if (pEl) pEl.textContent = lowerText(fmtCd(m.post_cooldown, cad.sec));
-      }).catch(() => {});
-    }
-  }
-
-  function renderDocs() {
-    const src = st.cfg.source_url || '';
-    const srcLink = src ? `<a href="${esc(src)}" target="_blank" rel="noopener noreferrer">${esc(src)}</a>` : 'the open-source repository';
-    const wasmSha = st.ver?.wasm_sha256 ? `<code>${esc(st.ver.wasm_sha256.slice(0, 16))}...</code>` : '';
-    $('app').innerHTML = `
-      <div class="cat-bar"><span>Forum Engine Documentation</span><span>Open Source (MIT)</span></div>
-      <div class="box docs-box">
-        <h3>Overview</h3>
-        <p>This discussion board runs on a general-purpose, MIT-licensed onchain forum engine. It requires no backend server, no external database, and no browser wallet extension: all program state, boards, topics, replies, votes, tips, moderation logs, encrypted user vaults, and uploaded images live inside linked WebAssembly Circles queried directly via JSON-RPC.</p>
-
-        <h3>Technologies Used</h3>
-        <div class="table-wrap"><table class="board docs-table">
-          <thead><tr><th>Layer</th><th>Technology</th><th>Role</th></tr></thead>
-          <tbody>
-            <tr><td><strong>Onchain Program</strong></td><td><code>wasm_v1</code> WebAssembly (<code>#![no_std]</code> Rust -> <code>wasm32-unknown-unknown</code>, Binaryen <code>wasm-opt -Oz</code>, zero crates)</td><td>Enforces board rules, indexed boards, anti-spam cooldowns, reputation gates, roles, hash-sharded voting, encrypted account vaults, native tipping, media storage, and staged linked-circle rollover (binary under 28 KB ${wasmSha}).</td></tr>
-            <tr><td><strong>Linked Circles</strong></td><td>Owner-triggered staged rollover (<code>spawn_next</code> -> <code>init</code> -> <code>read_only</code> -> <code>import_user</code> -> <code>seal_next</code> -> reconcile -> <code>set_policy</code>)</td><td>Freezes the child during migration, seals parent before lifting read-only, and reconciles final state so roles, bans, allowlists, handles, and vaults carry over cleanly.</td></tr>
-            <tr><td><strong>Account Vaults &amp; Signing</strong></td><td>Browser WebCrypto API (<code>Ed25519</code>, <code>PBKDF2-SHA256</code> 600k iterations <code>V2:</code>, <code>AES-256-GCM</code>)</td><td>Encrypts per-user signing keys client-side and persists ciphertext onchain so accounts work across devices without downloads.</td></tr>
-            <tr><td><strong>Native Media &amp; Privacy</strong></td><td>In-Circle KV (<code>put_media</code> / <code>get_media</code>), HTML5 <code>&lt;canvas&gt;</code> WebP/JPEG encoder, Blob URLs</td><td>Compresses uploaded or pasted images to the configured onchain ceiling and strips EXIF, GPS, and camera metadata client-side.</td></tr>
-            <tr><td><strong>Privacy Modes</strong></td><td>Public (<code>0</code>), Passphrase-Encrypted E2E (<code>1</code>, <code>E2E2:</code> AES-256-GCM with AAD), Passphrase-Sealed (<code>2</code>, native <code>sealed_read</code> <code>OCRS1</code> assets)</td><td>Note: Mode 1 enforces ciphertext onchain for posts and media, while Mode 2 encrypts Circle assets via <code>OCRS1</code> and leaves transaction call parameters visible onchain unless encrypted client-side.</td></tr>
-            <tr><td><strong>Static Web Client</strong></td><td>Zero-dependency HTML/CSS/JS SPA with strict CSP (<code>_headers</code> + <code>&lt;meta&gt;</code>)</td><td>Hostable on any root-path static CDN or Pages host and fully customizable via <code>forum.config.json</code>.</td></tr>
-            <tr><td><strong>CLI &amp; Automation</strong></td><td>Zero-dependency Node 20+ ESM CLI (<code>cli/forum.mjs</code>), <a href="/llms.txt">/llms.txt</a>, <a href="/agent.json">/agent.json</a></td><td>Supports deployment, upgrades, administration, moderation, staged rollover, and machine-readable agent discovery.</td></tr>
-          </tbody>
-        </table></div>
-
-        <h3>Deploy &amp; Customize Your Own Instance</h3>
-        <ul>
-          <li><strong>Launch a Circle:</strong> Deploy a new Public, Encrypted, or Sealed forum directly from the <a href="${esc(routeHref('/launch'))}">Launch page</a> (which also generates a ready-to-use <code>forum.config.json</code>) or via <code>node cli/forum.mjs deploy</code>.</li>
-          <li><strong>Fork &amp; brand:</strong> Clone ${srcLink}, drop in your generated <code>mirror/forum.config.json</code> (title, subtitle, theme colors, disclaimer, FAQ, RPC endpoint, and root circle), and run <code>node scripts/stamp-version.mjs</code> to sync version, cache keys, and CSP origins automatically.</li>
-          <li><strong>Administer onchain:</strong> The deploying account starts as Owner (<code>role = 2</code>) and can add boards, pin topics, promote admins/moderators, ban abusive accounts, and tune cooldowns and reputation minimums from <code>/admin</code> and <code>/users</code>.</li>
-          <li><strong>Host anywhere:</strong> Publish the static <code>mirror/</code> directory on Cloudflare Pages or any root-path static host with SPA fallback to <code>index.html</code>.</li>
-        </ul>
-
-        <h3>Trust Model &amp; Security Boundaries</h3>
-        <ul>
-          <li><strong>Owner vs. admin permissions:</strong> In <code>forum-wasm/2.8</code>, only the circle owner can change privacy gates (<code>set_gate</code>), grant or revoke role-2 admins, run staged rollover (<code>spawn_next</code> / <code>import_user</code> / <code>seal_next</code>), or <code>sweep</code> accidental direct transfers. Role-2 admins manage boards, posting policy (including <code>read_only</code> and cooldowns), the write allowlist, and moderators. Deployments still running <code>forum-wasm/2.7</code> also allow role-2 admins to call <code>set_gate</code> and promote role-2 admins. Tips pay post authors atomically, so the circle never custodies user funds.</li>
-          <li><strong>Limits of control:</strong> Owners and admins cannot edit other users' posts, cannot erase historical ledger transactions (hiding is UI-only), and cannot spend from user forum wallets or linked wallets.</li>
-          <li><strong>Deployment &amp; rollover init:</strong> Circle creation and <code>init</code> are separate transactions on Octra. Both <code>cli/forum.mjs</code> and <code>/launch</code> verify that <code>meta.owner</code> matches the deploying signer after <code>init</code> before publishing or sealing a successor.</li>
-          <li><strong>Allowlist &amp; privacy:</strong> The member allowlist (<code>gated</code>) restricts writes only. All <code>circle_view</code> reads and encrypted account vaults stay publicly readable onchain, so combine gating with Mode 1 (<code>E2E2:</code>) if post bodies must stay private.</li>
-          <li><strong>Voting vs. weight:</strong> Voting is 1 account = 1 vote. Linked wallet metadata (<code>main_addr</code> / <code>proof_tx</code>) is verified client-side (confirmed standard transfer of at least 1 unit) for display-only holder weight and does not multiply vote counts.</li>
-          <li><strong>Mirror trust &amp; vaults:</strong> Any public web mirror serves frontend JS you can audit or self-host via <code>mirror/</code>, <code>cli/forum.mjs</code>, or <code>oct://&lt;circle&gt;/index.html</code>. Encrypted account vaults live permanently onchain (<code>PBKDF2-SHA256</code> 600k + <code>AES-256-GCM</code>), so use a strong generated passphrase and keep only small spending amounts in your forum wallet.</li>
-        </ul>
-      </div>`;
-  }
-
-  function renderLaunch() {
-    const app = $('app');
-    const eff = effectiveAddr();
-    const unit = unitLabel();
-    const th = st.cfg.theme || {};
-    app.innerHTML = `
-      <div class="cat-bar"><span>Launch Your Own Forum</span><span>wasm_v1 Circle</span></div>
-      <div class="box form-grid">
-        <div class="muted">Deploy a brand-new independent forum Circle onchain owned by your signed-in account. You get an instant live link plus a customizable <code>forum.config.json</code> for hosting on your own domain.</div>
-        <div class="setting-field">
-          <label class="field-label" for="ln-mode">Privacy Mode</label>
-          <select id="ln-mode" class="input">
-            <option value="public">public forum</option>
-            <option value="encrypted">private group (passphrase)</option>
-            <option value="sealed">sealed circle (webcli)</option>
-          </select>
-          <div id="ln-mode-desc" class="muted"></div>
-          <div id="ln-mode-warn" class="banner hidden"></div>
-        </div>
-        <div class="admin-grid">
-          <div class="setting-field">
-            <label class="field-label" for="ln-title">Forum Title</label>
-            <input id="ln-title" class="input" type="text" maxlength="80" value="Community Forum">
-          </div>
-          <div class="setting-field">
-            <label class="field-label" for="ln-desc">Subtitle / Description</label>
-            <input id="ln-desc" class="input" type="text" maxlength="280" value="Independent onchain discussion board">
-          </div>
-        </div>
-        <div>
-          <label class="field-label" for="ln-cats">Initial Boards (comma separated, up to 16)</label>
-          <input id="ln-cats" class="input" type="text" maxlength="512" value="General, Announcements, Off-Topic">
-        </div>
-        <div id="ln-pass-wrap" class="form-grid" hidden>
-          <div>
-            <label class="field-label" for="ln-pass">Shared Passphrase (stays strictly on your device)</label>
-            <input id="ln-pass" class="input" type="password" placeholder="enter strong passphrase" autocomplete="off">
-          </div>
-          <label class="check-row" id="ln-gate-wrap"><input id="ln-gated" type="checkbox" checked> Require member allowlist for posting (restricts writes only, views and vaults remain public onchain)</label>
-          <div id="ln-seal-opts" class="form-row" hidden>
-            <label for="ln-keyid">Key ID:</label>
-            <input id="ln-keyid" class="input input-inline" type="text" value="k1">
-            <label for="ln-pad">Padding:</label>
-            <select id="ln-pad" class="input input-inline">
-              <option value="4k" selected>4k</option>
-              <option value="16k">16k</option>
-              <option value="32k">32k</option>
-              <option value="none">none</option>
-            </select>
-          </div>
-        </div>
-        <details>
-          <summary class="field-label">Optional: Initial Anti-Spam Policy (enforced onchain)</summary>
-          <div class="admin-grid mt-8">
-            <div class="setting-field">
-              <label class="field-label" for="ln-reg-cd">New-Account Cooldown (epochs)</label>
-              <input id="ln-reg-cd" class="input" type="number" min="0" value="0">
-            </div>
-            <div class="setting-field">
-              <label class="field-label" for="ln-post-cd">Cooldown Between Posts (epochs)</label>
-              <input id="ln-post-cd" class="input" type="number" min="0" value="0">
-            </div>
-            <div class="setting-field">
-              <label class="field-label" for="ln-rep-topic">Min Rep for Topics</label>
-              <input id="ln-rep-topic" class="input" type="number" min="-1000" value="0">
-            </div>
-            <div class="setting-field">
-              <label class="field-label" for="ln-rep-media">Min Rep for Images</label>
-              <input id="ln-rep-media" class="input" type="number" min="-1000" value="0">
-            </div>
-          </div>
-          <label class="check-row mt-8"><input id="ln-media-on" type="checkbox" checked> Allow user image uploads</label>
-        </details>
-        <details>
-          <summary class="field-label">Optional: Self-Hosting Appearance &amp; Config (forum.config.json)</summary>
-          <div class="form-grid mt-8">
-            <div class="form-row">
-              <label class="check-row">Header <input id="ln-c-hdr" class="color-in" type="color" value="${esc(th.header_bg || '#243f6b')}"></label>
-              <label class="check-row">Accent <input id="ln-c-acc" class="color-in" type="color" value="${esc(th.accent || '#1d4e89')}"></label>
-              <label class="check-row">Background <input id="ln-c-bg" class="color-in" type="color" value="${esc(th.page_bg || '#eef2f7')}"></label>
-            </div>
-            <div class="setting-field">
-              <label class="field-label" for="ln-disc">Footer Disclaimer</label>
-              <input id="ln-disc" class="input" type="text" value="Independent open-source interface provided as is, with no warranty or operator liability.">
-            </div>
-            <div class="setting-field">
-              <label class="field-label" for="ln-rpc">RPC Endpoint URL</label>
-              <input id="ln-rpc" class="input" type="text" value="${esc(st.cfg.rpc_url || '')}">
-            </div>
-          </div>
-        </details>
-        <label class="check-row" id="ln-ui-wrap"><input id="ln-ui" type="checkbox" checked> Upload built-in onchain Circle UI (/index.html)</label>
-        <div class="form-row">
-          <button type="button" id="ln-go" class="btn btn-primary">${eff ? 'Deploy Forum Onchain' : 'Sign In to Deploy'}</button>
-          <span class="muted">Deploys the wasm_v1 program onchain (under 28 KB).</span>
-        </div>
-        <div id="ln-out" class="code-box" hidden></div>
-        <div id="ln-cfg-wrap" class="form-grid" hidden>
-          <div class="form-row">
-            <strong>Generated forum.config.json (for self-hosting your own domain)</strong>
-            <button type="button" id="ln-cfg-copy" class="btn btn-sm">Copy JSON</button>
-            <button type="button" id="ln-cfg-dl" class="btn btn-sm">Download forum.config.json</button>
-          </div>
-          <pre id="ln-cfg-json" class="code-box"></pre>
-        </div>
-        <details>
-          <summary class="muted">Or deploy from terminal via zero-dependency CLI (cli/forum.mjs)</summary>
-          <div id="ln-cli" class="code-box mt-8"></div>
-        </details>
-      </div>`;
-
-    const buildConfigObj = (cid) => {
-      const title = $('ln-title').value.trim() || 'Community Forum';
-      const desc = $('ln-desc').value.trim() || 'Independent onchain discussion board';
-      const rpcUrl = $('ln-rpc').value.trim() || st.cfg.rpc_url;
-      return {
-        title,
-        subtitle: desc,
-        description: desc,
-        disclaimer: $('ln-disc').value.trim() || 'Independent open-source interface provided as is, with no warranty or operator liability.',
-        source_url: st.cfg.source_url || '',
-        network: st.cfg.network || 'mainnet',
-        unit: unitLabel(),
-        unit_decimals: num(st.cfg.unit_decimals, 6),
-        rpc_url: rpcUrl,
-        rpc_urls: [rpcUrl],
-        root_circle: cid,
-        max_shards_walk: 64,
-        cache_ttl_ms: 15000,
-        theme: {
-          header_bg: $('ln-c-hdr').value || '#243f6b',
-          header_border: '#172b4d',
-          accent: $('ln-c-acc').value || '#1d4e89',
-          page_bg: $('ln-c-bg').value || '#eef2f7'
-        },
-        faq: [
-          { q: `What is ${title}?`, a: `${title} is an independent onchain discussion board running on linked WASM Circles.` },
-          { q: 'How do accounts work?', a: `Register a username and strong passphrase to create a locally encrypted onchain vault and fund it with 1 ${unitLabel()} for posting fees and tips.` }
-        ]
-      };
-    };
-
-    const modeDescs = {
-      public: 'open read, mirrorable at /?c=<id>, public_resources.',
-      encrypted: 'onchain-enforced E2E2 AES-256-GCM posts and media with optional write allowlist (views and vaults remain public). shared group passphrase: removing a member does not revoke access to past posts.',
-      sealed: 'native sealed_read OCRS1 encrypted circle assets.'
-    };
-    const syncUi = () => {
-      const m = $('ln-mode').value;
-      $('ln-mode-desc').textContent = modeDescs[m] || '';
-      const warn = $('ln-mode-warn');
-      if (warn) {
-        if (m === 'sealed') {
-          warn.textContent = 'warning: sealed mode encrypts only OCRS1 circle assets. topic titles, replies, votes, and flags sent via circle_call remain publicly visible onchain unless encrypted client-side. choose private encrypted group (E2E2) if post contents must stay private.';
-          warn.className = 'banner';
-        } else {
-          warn.textContent = '';
-          warn.className = 'banner hidden';
+  async function openAccountModal(initialTab = null, openerEl = null) {
+    const modal = $('wallet-modal');
+    if (!accountView) {
+      const trigger = openerEl || $('wallet-btn');
+      if (trigger.hasAttribute('aria-busy')) return;
+      const gen = navGen;
+      let canceled = false;
+      const cancel = (e) => {
+        if (e.key === 'Escape') {
+          canceled = true;
+          trigger.removeAttribute('aria-busy');
         }
-      }
-      $('ln-pass-wrap').hidden = m === 'public';
-      $('ln-gate-wrap').hidden = m !== 'encrypted';
-      $('ln-seal-opts').hidden = m !== 'sealed';
-      $('ln-ui-wrap').hidden = m === 'encrypted';
-      const flag = m === 'sealed' ? 'deploy-sealed'
-        : (m === 'encrypted' ? 'deploy --encrypted --gated' : 'deploy');
-      const envPref = m === 'public' ? '' : 'OCTRA_FORUM_PASSPHRASE="<passphrase>" ';
-      $('ln-cli').textContent = `${envPref}node cli/forum.mjs ${flag} --rpc ${$('ln-rpc').value.trim() || st.cfg.rpc_url} --wallet ./wallet.json --title "${$('ln-title').value}" --cats "${$('ln-cats').value}"`;
-    };
-    $('ln-mode').onchange = syncUi;
-    $('ln-title').oninput = syncUi;
-    $('ln-cats').oninput = syncUi;
-    $('ln-rpc').oninput = syncUi;
-    syncUi();
-
-    $('ln-go').onclick = async () => {
-      if (!st.account.signedIn) return openAccountModal('signin', $('ln-go'));
-      const mode = $('ln-mode').value;
-      const title = $('ln-title').value.trim();
-      const desc = $('ln-desc').value.trim();
-      const cats = $('ln-cats').value.trim();
-      const pass = $('ln-pass').value;
-      const isSealed = mode === 'sealed';
-      const isEnc = mode === 'encrypted';
-      const withUi = !isEnc && $('ln-ui').checked;
-      const regCd = Math.max(0, num($('ln-reg-cd').value));
-      const postCd = Math.max(0, num($('ln-post-cd').value));
-      const repTop = num($('ln-rep-topic').value);
-      const repMed = num($('ln-rep-media').value);
-      const medOn = $('ln-media-on').checked;
-      const hasCustomPolicy = Boolean(regCd || postCd || repTop || repMed || !medOn);
-      if (!title) return flashBanner('tx-banner', 'Forum title is required.', 'err');
-      if ((isSealed || isEnc) && !pass) return flashBanner('tx-banner', 'Passphrase is required for private/sealed mode.', 'err');
-
-      const btn = $('ln-go');
-      const out = $('ln-out');
-      btn.disabled = true;
-      out.hidden = false;
+      };
+      trigger.setAttribute('aria-busy', 'true');
+      document.addEventListener('keydown', cancel);
       try {
-        out.textContent = 'Loading bundled forum.wasm...';
-        const wasmRes = await fetch('/assets/forum.wasm');
-        if (!wasmRes.ok) throw new Error('failed to load /assets/forum.wasm');
-        const codeB64 = bytesToB64(new Uint8Array(await wasmRes.arrayBuffer()));
-        const deployOu = Math.max(200000, codeB64.length * 16 + 4096);
-        let uiBytes = null;
-        if (withUi) {
-          const uiRes = await fetch('/assets/circle-index.html');
-          if (uiRes.ok) uiBytes = new Uint8Array(await uiRes.arrayBuffer());
-        }
-        const pmode = isSealed ? 2 : (isEnc ? 1 : 0);
-        const gated = isSealed ? true : (isEnc && $('ln-gated').checked);
-        const salt = isEnc ? randHex(16) : '';
-        const keyId = $('ln-keyid').value.trim() || 'k1';
-        const pad = $('ln-pad').value || '4k';
-
-        out.textContent = 'Step 1: deploying wasm_v1 circle...';
-        const body = JSON.stringify({
-          runtime: 'wasm_v1',
-          privacy_class: isSealed ? 'sealed' : 'public',
-          browser_mode: isSealed ? 'native_sealed' : 'gateway_allowed',
-          resource_mode: isSealed ? 'sealed_read' : 'public_resources',
-          code_b64: codeB64,
-          policy_hash: null, members_root: null, export_policy: null,
-          limits: { max_stable_bytes: '33554432', max_assets_bytes: '33554432', max_inline_value: '65536', max_wasm_bytes: '33554432' }
-        });
-        const bal = await fetchBalance(st.account.address, true);
-        if (!bal) throw new Error('Unable to fetch current nonce from RPC.');
-        const nonce = bal.nonce + 1;
-        const cid = await deriveCircleId(st.account.address, nonce, body);
-        const depTx = await submitSignedTx(st.account, cid, '0', deployOu, 'deploy_circle', null, body, nonce);
-        out.textContent = `Step 1 confirming ${cid} (${depTx.slice(0, 12)}...)...`;
-        await waitTxConfirmed(depTx, 'deploy_circle');
-
-        out.textContent = 'Step 2: initializing forum metadata...';
-        const initTx = await submitSignedTx(st.account, cid, '0', 10000, 'circle_call', 'init', JSON.stringify([title, desc, cats, '', 1, pmode, gated ? 1 : 0, salt]));
-        await waitTxConfirmed(initTx, 'circle_call');
-
-        const verifyMeta = normMeta(await view(cid, 'get_meta', [], true));
-        if (!verifyMeta.initialized || verifyMeta.owner !== st.account.address) {
-          throw new Error(`Circle init ownership verification failed (owner=${verifyMeta.owner}). Do not publish this Circle ID.`);
-        }
-
-        if (hasCustomPolicy) {
-          out.textContent = 'Applying initial anti-spam policy onchain...';
-          const pTx = await submitSignedTx(st.account, cid, '0', 10000, 'circle_call', 'set_policy', JSON.stringify([regCd, postCd, repTop, repMed, 0, medOn ? 0 : 1, 60]));
-          await waitTxConfirmed(pTx, 'circle_call');
-        }
-
-        if (uiBytes) {
-          out.textContent = isSealed ? 'Encrypting & uploading sealed UI (OCRS1)...' : 'Uploading onchain circle UI...';
-          if (isSealed) {
-            const enc = await encryptSealedBytes(cid, keyId, pass, uiBytes, pad);
-            const meta = JSON.stringify({ path: '/index.html', content_type: 'text/html', encoding: 'identity', key_id: keyId, plaintext_hash: enc.plaintext_hash, padding_class: pad, metadata_mode: 'reveal' });
-            const uTx = await submitSignedTx(st.account, cid, '0', assetOu(enc.ciphertext_b64.length), 'circle_asset_put_encrypted', enc.ciphertext_b64, meta);
-            await waitTxConfirmed(uTx, 'circle_asset_put_encrypted');
-          } else {
-            const b64 = bytesToB64(uiBytes);
-            const meta = JSON.stringify({ path: '/index.html', content_type: 'text/html', encoding: 'identity' });
-            const uTx = await submitSignedTx(st.account, cid, '0', assetOu(b64.length), 'circle_asset_put', b64, meta);
-            await waitTxConfirmed(uTx, 'circle_asset_put');
-          }
-        }
-        out.innerHTML = `Forum deployed: <strong>${esc(cid)}</strong>\n` +
-          (isSealed
-            ? `Open in Circles: oct://${esc(cid)}/index.html (with your passphrase)`
-            : `Open now: <a href="/?c=${esc(cid)}">${esc(location.origin)}/?c=${esc(cid)}</a>\nCircle URI: oct://${esc(cid)}/index.html`);
-
-        const cfgText = JSON.stringify(buildConfigObj(cid), null, 2);
-        $('ln-cfg-json').textContent = cfgText;
-        $('ln-cfg-wrap').hidden = false;
-        $('ln-cfg-copy').onclick = async () => {
-          try { await navigator.clipboard.writeText(cfgText); } catch (_) {}
-          $('ln-cfg-copy').textContent = 'copied';
-        };
-        $('ln-cfg-dl').onclick = () => {
-          const blob = new Blob([cfgText], { type: 'application/json' });
-          const a = document.createElement('a');
-          a.href = URL.createObjectURL(blob);
-          a.download = 'forum.config.json';
-          a.click();
-          URL.revokeObjectURL(a.href);
-        };
-      } catch (err) {
-        out.textContent = `Error: ${err.message || err}`;
-      } finally {
-        btn.disabled = false;
+        accountView = await loadAccount();
+      } catch (_) {} finally {
+        document.removeEventListener('keydown', cancel);
+        trigger.removeAttribute('aria-busy');
       }
-    };
+      if (canceled || !isGen(gen) || !trigger.isConnected || !modal.classList.contains('hidden')) return;
+    }
+    stopRegPoll();
+    activateModal(modal, closeAccountModal, openerEl);
+    if (accountView) return accountView(initialTab);
+    $('wm-body').innerHTML = '<div role="alert">could not load account. <button type="button" id="wm-retry" class="btn">retry</button></div>';
+    $('wm-retry').onclick = () => { closeAccountModal(); openAccountModal(initialTab, openerEl); };
+    focusModalContent(modal);
   }
 
   function stopRegPoll() {
@@ -5875,666 +4779,6 @@
     deactivateModal($('wallet-modal'));
   }
 
-  function openAccountModal(initialTab = null, openerEl = null) {
-    stopRegPoll();
-    const modal = $('wallet-modal');
-    activateModal(modal, closeAccountModal, openerEl);
-    let pending = loadPendingReg();
-    let tab = st.account.signedIn ? 'account' : (initialTab || (pending ? 'register' : 'signin'));
-    const unit = unitLabel();
-
-    const setMsg = (txt, cls = 'status-wait') => {
-      const el = $('wm-msg');
-      if (!el) return;
-      el.className = txt ? cls : '';
-      el.textContent = lowerText(txt);
-    };
-
-    const draw = async (refocus = false) => {
-      stopRegPoll();
-      const body = $('wm-body');
-      if (st.account.signedIn) {
-        $('wm-title').textContent = st.account.handle ? `account @${st.account.handle}` : 'forum account';
-        body.innerHTML = '<div class="muted">loading account details...</div>';
-        const holder = await resolveHolderInfo(st.account.address, true, true);
-        if (modal.classList.contains('hidden')) return;
-        const funderHtml = holder.funders.length
-          ? holder.funders.map((f) => `<div class="linked-card">
-              <div class="linked-addr-row"><span class="mono">${esc(f.addr)}</span><strong>${esc(fmtUnit(f.raw, true))}</strong></div>
-              <div class="form-row">
-                <button type="button" class="btn" data-use-wd="${esc(f.addr)}">withdraw here</button>
-                ${st.account.handle ? '<button type="button" class="btn" id="ac-scan-funders">change wallet</button><button type="button" class="btn btn-danger" id="ac-unlink-main">unlink</button>' : ''}
-              </div>
-            </div>`).join('')
-          : `<div class="muted">no linked wallet yet. deposit 1+ ${esc(unit)} from your wallet above, then click link wallet.</div>
-             ${st.account.handle ? '<div class="form-row"><button type="button" class="btn" id="ac-scan-funders">link wallet</button></div>' : ''}`;
-        body.innerHTML = `
-          <div class="acct-summary">
-            <a href="${esc(routeHref(`/u/${st.account.address}`))}" id="ac-prof-avatar" aria-label="my profile">${renderAvatarHtml(st.account.address, 'md')}</a>
-            <div class="acct-summary-body">
-              <div class="acct-summary-row"><span class="acct-summary-label">balance</span><span class="acct-summary-val">${esc(fmtUnit(holder.posterRaw))}</span><span class="muted hidden" data-usd-raw="${esc(holder.posterRaw.toString())}" data-usd-mode="parens" data-usd-nospace></span><span class="muted">for fees and tips</span></div>
-              <div class="acct-summary-row"><span class="acct-summary-label">weight</span><span class="acct-summary-val">${esc(fmtUnit(holder.totalRaw))}</span><span class="muted hidden" data-usd-raw="${esc(holder.totalRaw.toString())}" data-usd-mode="parens" data-usd-nospace></span><span class="muted">${holder.hasFunders ? 'balance + linked wallet' : 'forum balance'}</span></div>
-              <div class="acct-summary-row"><a href="${esc(routeHref(`/u/${st.account.address}`))}" id="ac-prof-link">view public profile</a></div>
-            </div>
-          </div>
-          <div class="acct-section">
-            <strong>deposit ${esc(unit)}</strong>
-            <div class="muted">funding this address with 1+ ${esc(unit)} links the sending wallet for forum weight and covers fees and tips.</div>
-            <div class="copy-row">
-              <span class="copy-val">${esc(st.account.address)}</span>
-              <button type="button" id="ac-copy-addr" class="btn btn-sm">copy</button>
-            </div>
-            <div class="form-row">
-              <button type="button" id="ac-check-topup" class="btn btn-primary">refresh balance</button>
-            </div>
-          </div>
-          <div class="acct-section">
-            <strong>linked wallets</strong>
-            <div class="muted">adds your linked wallet's public balance to your forum weight without sharing its private key.</div>
-            ${funderHtml}
-            <div id="ac-link-cands" class="form-grid" hidden></div>
-          </div>
-          <div class="acct-section">
-            <strong>withdraw ${esc(unit)}</strong>
-            <div class="muted">send ${esc(unit)} from your forum balance to another wallet.</div>
-            <div class="form-row">
-              <input id="wd-to" class="input flex-1 wd-addr-in" type="text" placeholder="destination wallet address (oct...)" value="">
-              <input id="wd-amt" class="input input-inline" type="text" placeholder="amount in ${esc(unit)} (e.g. 0.5)">
-              <button type="button" id="wd-go" class="btn">withdraw</button>
-            </div>
-          </div>
-          ${st.account.handle ? `
-          <div class="acct-section">
-            <details>
-              <summary class="muted">change passphrase</summary>
-              <div class="form-grid mt-8">
-                <div class="muted">re-encrypts your onchain vault. if your old passphrase was leaked, withdraw to a new account instead.</div>
-                <div class="form-row">
-                  <input id="cp-pass1" class="input flex-1" type="password" placeholder="new passphrase" autocomplete="new-password">
-                  <button type="button" id="cp-gen" class="btn">generate</button>
-                </div>
-                <div id="cp-meter" class="pw-meter"></div>
-                <input id="cp-pass2" class="input" type="password" placeholder="confirm new passphrase" autocomplete="new-password">
-                <div id="cp-gen-show" class="code-box" hidden></div>
-                <div class="form-row"><button type="button" id="cp-go" class="btn">save passphrase</button></div>
-              </div>
-            </details>
-          </div>` : ''}
-          <div class="acct-section">
-            <div class="form-row">
-              <button type="button" id="ac-export" class="btn">export backup JSON</button>
-              <button type="button" id="ac-logout" class="btn btn-danger">sign out</button>
-            </div>
-          </div>
-          <div id="wm-msg"></div>`;
-
-        const closeOnProf = () => closeAccountModal();
-        const pa = $('ac-prof-avatar');
-        const pl = $('ac-prof-link');
-        if (pa) pa.onclick = closeOnProf;
-        if (pl) pl.onclick = closeOnProf;
-        normalizeCase($('wallet-modal'));
-        updateOracleDom();
-        if (!currentUsdPrice()) refreshOraclePrice().catch(() => {});
-        wirePassMeter('cp-pass1', 'cp-meter', () => st.account.handle);
-        const updateLinkedWallet = async (newMain, newProof) => {
-          const acc = await findAccount(st.account.address, true);
-          if (!acc || !acc.exists || !acc.vault) throw new Error('Onchain account record not found.');
-          setMsg(newMain ? `Linking ${shortAddr(newMain)} permanently onchain...` : 'Unlinking primary wallet onchain...', 'status-wait');
-          await executeCircleCall('register_account', [acc.handle || st.account.handle, acc.vault, newMain, newProof]);
-          st.acctCache.clear();
-          await refreshAccountContext();
-          await draw();
-        };
-        body.onclick = async (e) => {
-          const chip = e.target.closest('[data-use-wd]');
-          if (chip) {
-            $('wd-to').value = chip.getAttribute('data-use-wd');
-            setMsg('Filled withdrawal destination. Double-check this is your self-custody wallet, not an exchange.', 'status-wait');
-            return;
-          }
-          const linkBtn = e.target.closest('[data-link-addr]');
-          if (linkBtn) {
-            try {
-              linkBtn.disabled = true;
-              await updateLinkedWallet(linkBtn.getAttribute('data-link-addr'), linkBtn.getAttribute('data-link-tx'));
-            } catch (err) {
-              linkBtn.disabled = false;
-              setMsg(err.message || String(err), 'status-err');
-            }
-          }
-        };
-        const unlinkBtn = $('ac-unlink-main');
-        if (unlinkBtn) {
-          unlinkBtn.onclick = async () => {
-            try {
-              unlinkBtn.disabled = true;
-              await updateLinkedWallet('', '');
-            } catch (err) {
-              unlinkBtn.disabled = false;
-              setMsg(err.message || String(err), 'status-err');
-            }
-          };
-        }
-        const scanBtn = $('ac-scan-funders');
-        if (scanBtn) {
-          scanBtn.onclick = async () => {
-            try {
-              scanBtn.disabled = true;
-              setMsg('Scanning your recent confirmed incoming transfers...', 'status-wait');
-              const cands = await scanMyFundingCandidates(st.account.address);
-              const box = $('ac-link-cands');
-              if (!cands.length) {
-                box.hidden = true;
-                setMsg(`no recent confirmed deposits of 1+ ${unit} found. deposit at least 1 ${unit} from your wallet first.`, 'status-wait');
-              } else {
-                box.innerHTML = `<div class="field-label">recent senders (pick your wallet to link)</div><div class="form-grid">${cands.map((c) => `<div class="linked-card"><div class="linked-addr-row"><span class="mono">${esc(c.addr)}</span><strong>${esc(fmtUnit(c.balRaw, true))}</strong></div><div class="form-row">${c.addr === holder.mainAddr ? '<span class="badge ok">linked</span>' : `<button type="button" class="btn btn-primary" data-link-addr="${esc(c.addr)}" data-link-tx="${esc(c.txHash)}">link wallet</button>`}</div></div>`).join('')}</div>`;
-                box.hidden = false;
-                normalizeCase(box);
-                setMsg(`Found ${cands.length} recent sender${cands.length > 1 ? 's' : ''}. Select your own self-custody wallet to save permanently onchain.`, 'status-ok');
-              }
-            } catch (err) {
-              setMsg(err.message || String(err), 'status-err');
-            } finally {
-              scanBtn.disabled = false;
-            }
-          };
-        }
-        $('ac-copy-addr').onclick = async () => {
-          try { await navigator.clipboard.writeText(st.account.address); } catch (_) {}
-          setMsg(`Copied account address. Send ${unit} from any self-custody wallet to top up.`, 'status-ok');
-        };
-        $('ac-check-topup').onclick = async () => {
-          $('ac-check-topup').disabled = true;
-          setMsg('Checking onchain balance...', 'status-wait');
-          st.balCache.clear();
-          st.acctCache.clear();
-          await refreshAccountContext();
-          await draw(false);
-          render({ preserveScroll: true });
-        };
-        $('wd-go').onclick = async () => {
-          const to = $('wd-to').value.trim();
-          const raw = parseUnitRaw($('wd-amt').value.trim());
-          if (!CIRCLE_RE.test(to)) return setMsg('Invalid recipient wallet address.', 'status-err');
-          if (!raw || BigInt(raw) <= 0n) return setMsg(`Enter a valid ${unit} amount.`, 'status-err');
-          try {
-            $('wd-go').disabled = true;
-            setMsg('Submitting withdrawal...', 'status-wait');
-            const h = await submitSignedTx(st.account, to, raw, 1000, 'standard');
-            setMsg(`Submitted (${h.slice(0, 12)}...), confirming...`, 'status-wait');
-            await waitTxConfirmed(h, 'standard');
-            st.balCache.clear();
-            await updateHeaderButton();
-            setMsg('Withdrawal confirmed onchain.', 'status-ok');
-            draw();
-          } catch (err) { setMsg(err.message || String(err), 'status-err'); $('wd-go').disabled = false; }
-        };
-        const cpGen = $('cp-gen');
-        if (cpGen) cpGen.onclick = () => {
-          const g = genStrongPassphrase();
-          $('cp-pass1').value = g;
-          $('cp-pass2').value = g;
-          $('cp-pass1').dispatchEvent(new Event('input'));
-          $('cp-gen-show').textContent = `Generated passphrase (save in your password manager): ${g}`;
-          $('cp-gen-show').hidden = false;
-        };
-        const cpGo = $('cp-go');
-        if (cpGo) cpGo.onclick = async () => {
-          const p1 = $('cp-pass1').value;
-          const p2 = $('cp-pass2').value;
-          const ev = evaluatePassphrase(p1, st.account.handle);
-          if (!ev.ok) return setMsg(ev.reason, 'status-err');
-          if (p1 !== p2) return setMsg('Passphrases do not match.', 'status-err');
-          try {
-            cpGo.disabled = true;
-            setMsg('Re-encrypting V2 vault (600k PBKDF2) and updating onchain...', 'status-wait');
-            const newVault = await encryptVault(b64ToBytes(st.account.privB64), b64ToBytes(st.account.pubB64), p1);
-            await executeCircleCall('register_account', [st.account.handle, newVault, st.account.mainAddr || '', st.account.proofTx || '']);
-            setMsg('Passphrase updated onchain (V2 vault).', 'status-ok');
-          } catch (err) { setMsg(err.message || String(err), 'status-err'); }
-          finally { cpGo.disabled = false; }
-        };
-        $('ac-export').onclick = () => {
-          const blob = new Blob([JSON.stringify({
-            handle: st.account.handle,
-            address: st.account.address,
-            private_key: st.account.privB64,
-            public_key: st.account.pubB64
-          }, null, 2)], { type: 'application/json' });
-          const a = document.createElement('a');
-          a.href = URL.createObjectURL(blob);
-          a.download = `forum-account-${st.account.handle || st.account.address.slice(0, 10)}.json`;
-          a.click();
-          URL.revokeObjectURL(a.href);
-        };
-        $('ac-logout').onclick = async () => {
-          st.account = { signedIn: false, handle: '', address: '', mainAddr: '', proofTx: '', verifiedMain: false, privB64: '', pubB64: '', cryptoKey: null, persist: false };
-          st.localNonce.clear();
-          st.feedCache = null;
-          clearStageBar(false);
-          saveSession();
-          await refreshAccountContext();
-          closeAccountModal();
-          render({ preserveScroll: true });
-        };
-        if (refocus || !modal.contains(document.activeElement)) focusModalContent(modal, true);
-        return;
-      }
-
-      $('wm-title').textContent = 'sign in or register';
-      body.innerHTML = `
-        <div class="tab-bar">
-          <button type="button" class="tab-btn${tab === 'signin' ? ' active' : ''}" id="wm-tab-in">sign in</button>
-          <button type="button" class="tab-btn${tab === 'register' ? ' active' : ''}" id="wm-tab-reg">register new account</button>
-        </div>
-        <div id="wm-pane"></div>
-        <div id="wm-msg"></div>`;
-
-      $('wm-tab-in').onclick = () => { tab = 'signin'; draw(true); };
-      $('wm-tab-reg').onclick = () => { tab = 'register'; draw(true); };
-      const pane = $('wm-pane');
-
-      if (tab === 'signin') {
-        pane.innerHTML = `
-          <div class="form-grid">
-            <div class="muted">sign in from any browser with your forum username and passphrase.</div>
-            <div>
-              <label class="field-label" for="si-user">username or address</label>
-              <input id="si-user" class="input" type="text" placeholder="username or address" autocomplete="username">
-            </div>
-            <div>
-              <label class="field-label" for="si-pass">passphrase</label>
-              <input id="si-pass" class="input" type="password" placeholder="your forum passphrase" autocomplete="current-password">
-            </div>
-            <label class="check-row"><input type="checkbox" id="si-persist"> stay signed in on this browser</label>
-            <div class="form-row">
-              <button type="button" id="si-go" class="btn btn-primary">Sign In</button>
-            </div>
-            <details>
-              <summary class="muted">Advanced: sign in with raw wallet.json</summary>
-              <div class="form-grid mt-8">
-                <textarea id="si-raw" class="input" rows="3" placeholder='{"private_key":"...","public_key":"...","address":"oct..."}'></textarea>
-                <div class="form-row"><button type="button" id="si-raw-go" class="btn">Import Key</button></div>
-              </div>
-            </details>
-          </div>`;
-
-        const doSignIn = async () => {
-          const q = $('si-user').value.trim();
-          const pw = $('si-pass').value;
-          if (!q || !pw) return setMsg('Enter username and passphrase.', 'status-err');
-          try {
-            $('si-go').disabled = true;
-            setMsg('Fetching encrypted account from Circle...', 'status-wait');
-            const acc = await findAccount(q, true);
-            if (!acc || !acc.exists || !acc.vault) throw new Error('Account not found onchain.');
-            setMsg('Decrypting account key locally...', 'status-wait');
-            const k = await decryptVault(acc.vault, pw);
-            if (k.address !== acc.poster) throw new Error('Account key mismatch.');
-            st.account = {
-              signedIn: true,
-              handle: str(acc.handle),
-              address: k.address,
-              mainAddr: str(acc.main_addr),
-              proofTx: str(acc.proof_tx),
-              verifiedMain: false,
-              privB64: k.privB64,
-              pubB64: k.pubB64,
-              cryptoKey: k.cryptoKey,
-              persist: $('si-persist').checked
-            };
-            saveSession();
-            await refreshAccountContext();
-            closeAccountModal();
-            flashBanner('tx-banner', `Signed in as @${st.account.handle}.`, 'ok');
-            setTimeout(() => flashBanner('tx-banner', ''), 4000);
-            render({ preserveScroll: true });
-          } catch (err) {
-            setMsg(err?.name === 'OperationError' ? 'Wrong passphrase.' : (err.message || String(err)), 'status-err');
-            $('si-go').disabled = false;
-          }
-        };
-        $('si-go').onclick = doSignIn;
-        $('si-pass').onkeydown = (e) => { if (e.key === 'Enter') doSignIn(); };
-        $('si-raw-go').onclick = async () => {
-          try {
-            const j = JSON.parse($('si-raw').value.trim());
-            const cryptoKey = await importEd25519Key(j.private_key);
-            const pubBytes = b64ToBytes(j.public_key);
-            await verifyKeypairMatch(cryptoKey, pubBytes);
-            const derived = await deriveAddressFromPub(pubBytes);
-            if (j.address && j.address !== derived) throw new Error('address does not match public key');
-            st.account = {
-              signedIn: true, handle: str(j.handle), address: derived,
-              mainAddr: '', proofTx: '', verifiedMain: false,
-              privB64: j.private_key, pubB64: j.public_key, cryptoKey,
-              persist: $('si-persist').checked
-            };
-            saveSession();
-            await refreshAccountContext();
-            closeAccountModal();
-            render({ preserveScroll: true });
-          } catch (err) { setMsg(`Invalid wallet JSON: ${err.message}`, 'status-err'); }
-        };
-      } else {
-        if (!pending) {
-          pane.innerHTML = `
-            <div class="form-grid">
-              <div class="muted"><strong>how registration works:</strong></div>
-              <ol class="help-list">
-                <li>pick a username and strong passphrase to create an encrypted forum wallet.</li>
-                <li>send <strong>1 ${esc(unit)}</strong> from your own wallet (never an exchange) to activate your account and link your forum weight.</li>
-                <li>your 1 ${esc(unit)} stays yours for fees and tips and can be withdrawn anytime.</li>
-              </ol>
-              <div>
-                <label class="field-label" for="rg-handle">username (3-32 chars: letters, numbers, _ or -)</label>
-                <input id="rg-handle" class="input" type="text" maxlength="32" placeholder="choose a username" autocomplete="username">
-              </div>
-              <div>
-                <label class="field-label" for="rg-p1">passphrase (save in a password manager)</label>
-                <div class="form-row">
-                  <input id="rg-p1" class="input flex-1" type="password" placeholder="strong passphrase" autocomplete="new-password">
-                  <button type="button" id="rg-gen" class="btn">generate</button>
-                </div>
-                <div id="rg-meter" class="pw-meter"></div>
-              </div>
-              <div>
-                <label class="field-label" for="rg-p2">confirm passphrase</label>
-                <input id="rg-p2" class="input" type="password" placeholder="repeat passphrase" autocomplete="new-password">
-              </div>
-              <div id="rg-gen-show" class="code-box" hidden></div>
-              <label class="check-row"><input type="checkbox" id="rg-persist"> stay signed in on this browser</label>
-              <div class="form-row">
-                <button type="button" id="rg-next" class="btn btn-primary">continue</button>
-              </div>
-            </div>`;
-
-          wirePassMeter('rg-p1', 'rg-meter', () => $('rg-handle')?.value || '');
-          $('rg-handle').oninput = () => $('rg-p1')?.dispatchEvent(new Event('input'));
-
-          $('rg-gen').onclick = () => {
-            const g = genStrongPassphrase();
-            $('rg-p1').value = g;
-            $('rg-p2').value = g;
-            $('rg-p1').dispatchEvent(new Event('input'));
-            $('rg-gen-show').textContent = `Generated passphrase (copy to your password manager): ${g}`;
-            $('rg-gen-show').hidden = false;
-          };
-
-          $('rg-next').onclick = async () => {
-            const handle = $('rg-handle').value.trim();
-            const p1 = $('rg-p1').value;
-            const p2 = $('rg-p2').value;
-            if (!HANDLE_RE.test(handle)) return setMsg('Username must be 3-32 chars (letters, numbers, _ or -).', 'status-err');
-            if (isReservedName(handle)) return setMsg('This username is reserved and cannot be used.', 'status-err');
-            const ev = evaluatePassphrase(p1, handle);
-            if (!ev.ok) return setMsg(ev.reason, 'status-err');
-            if (p1 !== p2) return setMsg('Passphrases do not match.', 'status-err');
-            try {
-              $('rg-next').disabled = true;
-              setMsg('Checking username availability...', 'status-wait');
-              const existing = await findAccount(handle, true);
-              if (existing && existing.exists) throw new Error(`Username "${handle}" is already taken.`);
-              setMsg('Generating and encrypting your in-circle V2 account vault...', 'status-wait');
-              const kp = await generateKeypair();
-              const vault = await encryptVault(kp.privRaw, kp.pubRaw, p1);
-              pending = {
-                handle,
-                address: kp.address,
-                privB64: kp.privB64,
-                pubB64: kp.pubB64,
-                vault,
-                persist: $('rg-persist').checked,
-                backedUp: false,
-                persisted: false
-              };
-              pending.persisted = savePendingReg(pending);
-              draw();
-            } catch (err) {
-              setMsg(err.message || String(err), 'status-err');
-              $('rg-next').disabled = false;
-            }
-          };
-        } else if (!pending.privB64 && pending.vault) {
-          pane.innerHTML = `
-            <div class="form-grid">
-              <div class="muted">pending registration for <strong>@${esc(pending.handle)}</strong> (<span class="mono nowrap">${esc(shortAddr(pending.address))}</span>) was saved as an encrypted backup without keeping your private key on disk.</div>
-              <div>
-                <label class="field-label" for="rg-unlock-pw">registration passphrase</label>
-                <input id="rg-unlock-pw" class="input" type="password" placeholder="enter your registration passphrase" autocomplete="current-password">
-              </div>
-              <div class="form-row">
-                <button type="button" id="rg-unlock-go" class="btn btn-primary">unlock pending registration</button>
-                <button type="button" id="rg-forget" class="btn">forget pending registration</button>
-              </div>
-            </div>`;
-          const doUnlockPending = async () => {
-            const pw = $('rg-unlock-pw').value;
-            if (!pw) return setMsg('Enter your registration passphrase.', 'status-err');
-            try {
-              $('rg-unlock-go').disabled = true;
-              setMsg('Decrypting pending key locally...', 'status-wait');
-              const k = await decryptVault(pending.vault, pw);
-              if (k.address !== pending.address) throw new Error('Account key mismatch.');
-              pending = { ...pending, privB64: k.privB64, pubB64: k.pubB64, persisted: true };
-              pending.persisted = savePendingReg(pending);
-              setMsg('', '');
-              draw();
-            } catch (err) {
-              setMsg(err?.name === 'OperationError' ? 'Wrong passphrase.' : (err.message || String(err)), 'status-err');
-              $('rg-unlock-go').disabled = false;
-            }
-          };
-          $('rg-unlock-go').onclick = doUnlockPending;
-          $('rg-unlock-pw').onkeydown = (e) => { if (e.key === 'Enter') doUnlockPending(); };
-          $('rg-forget').onclick = async () => {
-            const liveBal = await fetchBalance(pending.address, true).catch(() => null);
-            if (liveBal && liveBal.raw > 0n && !pending.backedUp) {
-              return setMsg(`This pending address holds ${fmtUnit(liveBal.raw)}. Unlock with your passphrase first so you do not lose access to your funds.`, 'status-err');
-            }
-            savePendingReg(null);
-            pending = null;
-            setMsg('', '');
-            draw();
-          };
-        } else {
-          let lastBalKnown = false;
-          let lastBalRaw = 0n;
-          const canRevealFunding = Boolean(pending.persisted || pending.backedUp);
-          pane.innerHTML = `
-            <div class="form-grid">
-              ${!pending.persisted ? `<div class="banner err">Browser storage is blocked or unavailable. Download your Key Backup JSON first before sending any ${esc(unit)} so you cannot lose your funds if this tab closes.</div>` : ''}
-              <div class="muted">${pending.persisted ? `send <strong>1 ${esc(unit)}</strong> from your own wallet (never an exchange). registration completes automatically once confirmed (10-20s).` : `click <strong>export key backup</strong> below to reveal your funding address.`}</div>
-              ${canRevealFunding ? `
-              <div>
-                <div class="field-label">1. send 1 ${esc(unit)} to your new forum address</div>
-                <div class="copy-row">
-                  <span class="copy-val">${esc(pending.address)}</span>
-                  <button type="button" id="rg-cp-addr" class="btn btn-sm">copy</button>
-                </div>
-              </div>
-              <div class="muted">your sending wallet will be linked for forum weight (changeable anytime in account settings), and your 1 ${esc(unit)} stays spendable for fees and tips.</div>` : ''}
-              <div class="form-row">
-                <input id="rg-new-handle" class="input flex-1" type="text" maxlength="32" value="${esc(pending.handle)}" placeholder="change username">
-                <button type="button" id="rg-chg-handle" class="btn">change username</button>
-              </div>
-              <div id="rg-status" class="status-wait">${canRevealFunding ? `Waiting for 1 ${esc(unit)} transfer to confirm onchain...` : 'Download your Key Backup first to reveal your funding address.'}</div>
-              <div class="form-row">
-                ${canRevealFunding ? '<button type="button" id="rg-check" class="btn btn-primary">Check Now</button>' : ''}
-                <button type="button" id="rg-export" class="btn${canRevealFunding ? '' : ' btn-primary'}">Export Key Backup</button>
-                <button type="button" id="rg-reset" class="btn">forget pending registration</button>
-              </div>
-            </div>`;
-
-          const cpBtn = $('rg-cp-addr');
-          if (cpBtn) cpBtn.onclick = async () => { try { await navigator.clipboard.writeText(pending.address); } catch (_) {} cpBtn.textContent = 'copied'; };
-          $('rg-export').onclick = () => {
-            const blob = new Blob([JSON.stringify({
-              handle: pending.handle,
-              address: pending.address,
-              private_key: pending.privB64,
-              public_key: pending.pubB64
-            }, null, 2)], { type: 'application/json' });
-            const a = document.createElement('a');
-            a.href = URL.createObjectURL(blob);
-            a.download = `forum-pending-${pending.handle || pending.address.slice(0, 10)}.json`;
-            a.click();
-            URL.revokeObjectURL(a.href);
-            pending.backedUp = true;
-            pending.persisted = savePendingReg(pending) || pending.persisted;
-            setMsg('Key backup downloaded. Keep it safe until registration completes.', 'status-ok');
-            if (!canRevealFunding) draw();
-          };
-          $('rg-chg-handle').onclick = async () => {
-            const nh = $('rg-new-handle').value.trim();
-            if (!HANDLE_RE.test(nh)) return setMsg('Username must be 3-32 chars (letters, numbers, _ or -).', 'status-err');
-            if (isReservedName(nh)) return setMsg('This username is reserved and cannot be used.', 'status-err');
-            const ex = await findAccount(nh, true).catch(() => null);
-            if (ex && ex.exists) return setMsg(`Username "${nh}" is already taken.`, 'status-err');
-            pending.handle = nh;
-            pending.persisted = savePendingReg(pending);
-            setMsg(`Username updated to @${nh} (keeping the same funded keypair). Click Check Now to register.`, 'status-ok');
-            draw();
-          };
-          $('rg-reset').onclick = async () => {
-            if (canRevealFunding && !pending.backedUp) {
-              return setMsg('Click "Export Key Backup" before starting over so any in-flight or confirmed transfer to this address cannot be lost.', 'status-err');
-            }
-            const liveBal = await fetchBalance(pending.address, true).catch(() => null);
-            if (!liveBal) {
-              if (!pending.backedUp) {
-                return setMsg('Cannot verify zero balance because RPC is currently unavailable. Click "Export Key Backup" first so you cannot lose any funded balance.', 'status-err');
-              }
-            } else {
-              lastBalKnown = true;
-              lastBalRaw = liveBal.raw;
-              if (liveBal.raw > 0n && !pending.backedUp) {
-                return setMsg(`This pending address already holds ${fmtUnit(liveBal.raw)}! Click "Export Key Backup" first (or change username above) so you do not lose access to your funds.`, 'status-err');
-              }
-            }
-            if (!lastBalKnown && !pending.backedUp) {
-              return setMsg('Balance has not been confirmed as zero yet. Click "Export Key Backup" first.', 'status-err');
-            }
-            stopRegPoll();
-            savePendingReg(null);
-            pending = null;
-            draw();
-          };
-
-          let busy = false;
-          const pollFunding = async () => {
-            if (busy || !pending || !canRevealFunding) return;
-            busy = true;
-            try {
-              let acctInfo = null;
-              let notFound = false;
-              try {
-                acctInfo = await rpcCall('octra_account', [pending.address, 10]);
-              } catch (err) {
-                if (err?.rpcCode === 100 || /sender not found|account not found/i.test(err?.message || '')) {
-                  notFound = true;
-                }
-              }
-              let balRaw = 0n;
-              if (!notFound) {
-                const rawBalStr = typeof acctInfo?.balance_raw === 'string' || typeof acctInfo?.balance_raw === 'number'
-                  ? String(acctInfo.balance_raw).trim() : '';
-                if (!acctInfo || typeof acctInfo !== 'object' || !/^\d+$/.test(rawBalStr)) {
-                  const sEl = $('rg-status');
-                  if (sEl) sEl.textContent = lowerText('Checking balance (RPC temporarily unavailable, retrying)...');
-                  busy = false;
-                  return;
-                }
-                balRaw = BigInt(rawBalStr);
-              }
-              lastBalKnown = true;
-              lastBalRaw = balRaw;
-              const reqRaw = 10n ** BigInt(Math.max(0, num(st.cfg?.unit_decimals, 6)));
-              if (balRaw < reqRaw) {
-                const sEl = $('rg-status');
-                if (sEl) {
-                  sEl.textContent = lowerText(balRaw > 0n
-                    ? `Received ${fmtUnit(balRaw)}, send ${fmtUnit(reqRaw - balRaw)} more to reach 1 ${unit}.`
-                    : `Waiting for 1 ${unit} transfer to ${shortAddr(pending.address)}...`);
-                }
-                busy = false;
-                return;
-              }
-              stopRegPoll();
-              const sEl = $('rg-status');
-              if (sEl) sEl.textContent = lowerText(`Received ${fmtUnit(balRaw)}! Registering @${pending.handle} onchain...`);
-
-              let mainAddr = '';
-              let proofTx = '';
-              const shardSet = new Set(st.shards.map((s) => s.circle));
-              const txs = [...(acctInfo?.recent_txs || [])].sort((a, b) => num(a.epoch) - num(b.epoch));
-              for (const t of txs) {
-                const full = await rpcCall('octra_transaction', [t.hash]).catch(() => null);
-                if (full && full.status === 'confirmed' && full.op_type === 'standard' && full.to === pending.address && CIRCLE_RE.test(full.from || '') && full.from !== pending.address && !shardSet.has(full.from) && BigInt(bigStr(full.amount_raw)) >= reqRaw) {
-                  mainAddr = full.from;
-                  proofTx = full.tx_hash || t.hash;
-                  break;
-                }
-              }
-
-              const cryptoKey = await importEd25519Key(pending.privB64);
-              const signer = { address: pending.address, pubB64: pending.pubB64, cryptoKey };
-              const txHash = await submitSignedTx(signer, st.active.circle, '0', 10000, 'circle_call', 'register_account', JSON.stringify([pending.handle, pending.vault, mainAddr, proofTx]));
-              if (sEl) sEl.textContent = `Registering @${pending.handle} (${txHash.slice(0, 12)}...), waiting for execution receipt...`;
-              await waitTxConfirmed(txHash, 'circle_call');
-
-              const verifyAcc = await findAccount(pending.address, true);
-              if (!verifyAcc || !verifyAcc.exists) {
-                throw new Error('Registration receipt confirmed, but account record not yet visible. Click Check Now to verify.');
-              }
-
-              st.account = {
-                signedIn: true,
-                handle: pending.handle,
-                address: pending.address,
-                mainAddr,
-                proofTx,
-                verifiedMain: Boolean(mainAddr && proofTx),
-                privB64: pending.privB64,
-                pubB64: pending.pubB64,
-                cryptoKey,
-                persist: pending.persist
-              };
-              savePendingReg(null);
-              pending = null;
-              saveSession();
-              st.viewCache.clear();
-              st.balCache.clear();
-              st.acctCache.clear();
-              await walkShards();
-              await refreshAccountContext();
-              closeAccountModal();
-              flashBanner('tx-banner', `Account @${st.account.handle} registered onchain!`, 'ok');
-              setTimeout(() => flashBanner('tx-banner', ''), 6000);
-              render({ preserveScroll: true });
-            } catch (err) {
-              const sEl = $('rg-status');
-              if (sEl) { sEl.className = 'status-err'; sEl.textContent = lowerText(`registration status: ${err.message || err}`); }
-            } finally {
-              busy = false;
-            }
-          };
-
-          const chkBtn = $('rg-check');
-          if (chkBtn) chkBtn.onclick = pollFunding;
-          if (canRevealFunding) {
-            pollFunding();
-            st.regPollTimer = setInterval(pollFunding, 3500);
-          }
-        }
-      }
-      normalizeCase($('wallet-modal'));
-      if (refocus || !modal.contains(document.activeElement)) focusModalContent(modal, true);
-    };
-    draw(true);
-  }
-
   function routePendingLabel(route) {
     const p = route.p;
     if (p === '/mod') return 'moderation';
@@ -6542,6 +4786,8 @@
     if (p === '/feed') return 'my feed';
     if (p === '/admin') return 'admin settings';
     if (p === '/faq') return 'FAQ';
+    if (p === '/docs') return 'documentation';
+    if (p === '/launch') return 'launch';
     if (p === '/search') {
       const q = (route.sp.get('q') || '').trim();
       return q ? `search: ${q}` : 'search';
@@ -6584,7 +4830,7 @@
       if (!isGen(gen)) return;
     }
     renderChrome(route);
-    const isSyncRoute = route.p === '/circles' || route.p === '/shards' || route.p === '/docs' || route.p === '/faq' || route.p === '/launch';
+    const isSyncRoute = route.p === '/circles' || route.p === '/shards';
     if (!preserveScroll) {
       app.onclick = null;
       app.oninput = null;
@@ -6604,28 +4850,26 @@
         app.onclick = null;
         app.oninput = null;
         renderCircles();
-      } else if (route.p === '/docs') {
+      } else if (isExtraPage(route.p)) {
+        let pages;
+        try {
+          pages = await loadPages();
+        } catch (_) {
+          if (!isGen(gen)) return;
+          app.innerHTML = '<div class="box" role="alert">could not load page. <button type="button" id="page-retry" class="btn">retry</button></div>';
+          $('page-retry').onclick = () => render({ isNewNav: true });
+          return;
+        }
+        if (!isGen(gen)) return;
         app.onclick = null;
         app.oninput = null;
-        renderDocs();
-      } else if (route.p === '/faq') {
-        app.onclick = null;
-        app.oninput = null;
-        renderFaq(route, gen);
-      } else if (route.p === '/launch') {
-        app.onclick = null;
-        app.oninput = null;
-        renderLaunch();
+        await pages[route.p](route, gen);
       } else if (route.p === '/users') {
         await renderUsers(route, gen);
       } else if (route.p === '/feed') {
         await renderPersonalFeed(route, gen);
-      } else if (route.p === '/admin') {
-        await renderAdmin(route, gen);
       } else if (route.p === '/recent') {
         await renderFeed(route, -1, gen);
-      } else if (route.p === '/mod') {
-        await renderMod(route, gen);
       } else if (route.p === '/search') {
         await renderSearch(route, route.sp.get('q') || '', gen);
       } else if (mCat) {
@@ -6652,7 +4896,7 @@
         focusRouteHeading();
       }
       if (st.account.signedIn && route.p !== '/feed') {
-        scanPersonalFeed(route.active.circle, route.active.meta, false)
+        scanPersonalFeed(route.active.circle, route.active.meta)
           .then(() => { if (isGen(gen)) applyFeedIndicators(app); })
           .catch(() => {});
       }
@@ -6827,58 +5071,28 @@
           st.rootCircle = st.cfg.root_circle;
         }
       };
-      const loadPublicSnap = () => {
-        try {
-          const snap = JSON.parse(localStorage.getItem(snapStoreKey()) || 'null');
-          if (
-            snap &&
-            Array.isArray(snap.shards) &&
-            snap.shards.length &&
-            snap.shards[0]?.circle === st.rootCircle &&
-            snap.shards.every((s) => num(s?.meta?.privacy_mode) === 0)
-          ) {
-            st.shards = snap.shards;
-            for (const s of st.shards) st.circleFp.set(s.circle, metaFingerprint(s.meta));
-            parseRoute();
-            st.liveFp = metaFingerprint(st.active?.meta);
-            st.usingSnapshot = true;
-            return true;
-          }
-        } catch (_) {}
-        return false;
-      };
-
       let usedBootCache = false;
       if (!isManual) {
         const cachedBoot = loadBootCache();
         if (cachedBoot) {
           st.cfg = cachedBoot.cfg;
-          st.ver = cachedBoot.ver;
           applyTheme();
           applyRoot();
-          if (loadPublicSnap()) {
-            loadPersistentCaches();
-            usedBootCache = true;
-          }
+          usedBootCache = restorePublicSnapshot();
         }
       }
 
       if (!usedBootCache) {
-        const [res, vRes] = await Promise.all([
-          fetch('/forum.config.json'),
-          fetch('/version.json').catch(() => null)
-        ]);
+        const res = await fetch(CONFIG_URL);
         if (!res.ok) throw new Error(`config http ${res.status}`);
         st.cfg = await res.json();
-        if (vRes && vRes.ok) st.ver = await vRes.json().catch(() => null);
         saveBootCache();
         applyTheme();
         applyRoot();
-        loadPersistentCaches();
-        loadPublicSnap();
+        restorePublicSnapshot();
       }
 
-      if (hasStoredSession()) await restoreSession();
+      await restoreSession();
 
       const consumePending = () => {
         const pNav = st.pendingNav;
@@ -6900,10 +5114,7 @@
           st.liveBusy = true;
           try {
             if (usedBootCache) {
-              const [res, vRes] = await Promise.all([
-                fetch('/forum.config.json').catch(() => null),
-                fetch('/version.json').catch(() => null)
-              ]);
+              const res = await fetch(CONFIG_URL).catch(() => null);
               if (res && res.ok) {
                 const freshCfg = await res.json().catch(() => null);
                 if (freshCfg && typeof freshCfg === 'object' && CIRCLE_RE.test(freshCfg.root_circle || '')) {
@@ -6914,7 +5125,6 @@
                   if (st.rootCircle !== prevRoot) evictCircleViews();
                 }
               }
-              if (vRes && vRes.ok) st.ver = await vRes.json().catch(() => st.ver);
               saveBootCache();
             }
             const prevFp = st.liveFp;
@@ -6989,5 +5199,6 @@
     }
   }
 
+  if (isExtraPage(location.pathname.replace(/^\/s\/\d+\//, '/'))) loadPages().catch(() => {});
   bootClient(false);
 })();

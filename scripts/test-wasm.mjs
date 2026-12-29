@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { createHash } from 'node:crypto';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -753,11 +754,25 @@ test('CSP origins in mirror/_headers and mirror/index.html match mirror/forum.co
   assert.ok(css.includes('.toast-dock') && css.includes('button[data-act="vote"] { min-width:'), 'style.css must render status toasts without shifting layout and stabilize vote button width');
   assert.ok(!/\/\*[\s\S]*?\*\//.test(css), 'style.css must not contain CSS comments');
   const appJs = fs.readFileSync(path.join(ROOT, 'mirror', 'assets', 'app.js'), 'utf8');
+  const release = JSON.parse(fs.readFileSync(path.join(ROOT, 'mirror', 'version.json'), 'utf8'));
+  const build = release.commit ? `${release.version} (${release.commit})` : release.version;
+  assert.ok(html.includes(`data-build="${build}" data-wasm="${release.wasm_sha256.slice(0, 16)}"`));
+  assert.ok(!appJs.includes("fetch('/version.json')"), 'reader should use the stamped build');
   assert.ok(appJs.includes('let navGen = 0;') && appJs.includes('if (!isGen(gen)) return;'), 'app.js must guard async renders with monotonic navGen');
   assert.ok(!appJs.includes('sortTopicRows(') && !appJs.includes('sortBoardRows('), 'app.js must not reorder visible rows during background hydration');
   assert.ok(appJs.includes('Number.isFinite(quote.price) && quote.price > 0') && appJs.includes('history.state?.scrollY'), 'app.js must preserve fractional oracle prices and restore scroll on reload');
   assert.ok(appJs.includes('BOOT_STORE_KEY') && appJs.includes('flushSnapSave()') && appJs.includes("item.status = 'refreshing'"), 'app.js must warm-boot without loading flash and distinguish receipt confirmation from score repaint');
-  assert.ok(appJs.includes('rg-unlock-pw') && appJs.includes("tx.op_type === 'standard'") && appJs.includes('BigInt(bigStr(tx.amount_raw)) >= minRaw'), 'app.js must isolate non-persistent pending keys and enforce standard minimum funding proofs');
+  const accountJs = fs.readFileSync(path.join(ROOT, 'mirror', 'assets', 'account.js'), 'utf8');
+  assert.ok(accountJs.includes('rg-unlock-pw') && appJs.includes("tx.op_type === 'standard'") && appJs.includes('BigInt(bigStr(tx.amount_raw)) >= minRaw'), 'account and reader must isolate non-persistent pending keys and enforce standard minimum funding proofs');
+  const stamps = release.assets;
+  for (const file of ['app', 'pages', 'account']) {
+    const body = fs.readFileSync(path.join(ROOT, 'mirror', 'assets', file + '.js'));
+    const hash = createHash('sha256').update(body).digest('hex').slice(0, 8);
+    const url = '/assets/' + file + '.js?v=' + hash;
+    assert.equal(stamps[file + '_js'], hash);
+    assert.ok((file === 'app' ? html : appJs).includes(url), 'missing stamp for ' + file);
+    if (file !== 'app') assert.ok(!html.includes('/assets/' + file + '.js'), 'unexpected eager script');
+  }
   assert.ok(appJs.includes('bootClient(') && appJs.includes('boot-retry-btn'), 'app.js must provide retryable boot recovery');
   assert.ok(appJs.includes('activateModal(') && appJs.includes("e.key === 'Escape'") && appJs.includes("setAttribute('inert', '')") && appJs.includes('details:not([open])'), 'app.js must trap modal focus across closed details, mark background inert, and handle Escape');
 });

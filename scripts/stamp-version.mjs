@@ -99,10 +99,17 @@ if (!fs.existsSync(ogPath) || process.argv.includes('--card')) {
 }
 
 const cssHash = fs.existsSync(cssPath) ? sha8(cssPath) : version;
+const pagesHash = sha8(path.join(ROOT, 'mirror', 'assets', 'pages.js'));
+const accountHash = sha8(path.join(ROOT, 'mirror', 'assets', 'account.js'));
+const before = fs.readFileSync(jsPath, 'utf8');
+const after = before
+  .replace(/(\/assets\/pages\.js\?v=)[0-9a-f]+/, (_, p) => p + pagesHash)
+  .replace(/(\/assets\/account\.js\?v=)[0-9a-f]+/, (_, p) => p + accountHash);
+if (before !== after) fs.writeFileSync(jsPath, after);
 const jsHash = fs.existsSync(jsPath) ? sha8(jsPath) : version;
 const ogHash = fs.existsSync(ogPath) ? sha8(ogPath) : version;
 const iconHash = fs.existsSync(iconSvgPath) ? sha8(iconSvgPath) : version;
-out.assets = { style_css: cssHash, app_js: jsHash, og_card: ogHash, icon: iconHash };
+out.assets = { style_css: cssHash, app_js: jsHash, pages_js: pagesHash, account_js: accountHash, og_card: ogHash, icon: iconHash };
 
 fs.writeFileSync(path.join(ROOT, 'mirror', 'version.json'), JSON.stringify(out, null, 2) + '\n');
 const connectSrc = ["'self'", ...connectOrigins].join(' ');
@@ -124,6 +131,10 @@ if (fs.existsSync(idxPath)) {
   let html = fs.readFileSync(idxPath, 'utf8');
   html = html.replace(/(\/assets\/style\.css)\?v=[^"']+/g, `$1?v=${cssHash}`);
   html = html.replace(/(\/assets\/app\.js)\?v=[^"']+/g, `$1?v=${jsHash}`);
+  const build = escAttr(commit ? `${version} (${commit})` : version);
+  const wasm = (out.wasm_sha256 || '').slice(0, 16);
+  html = html.replace(/(<script src="\/assets\/app\.js\?v=[^"]+")(?: data-build="[^"]*" data-wasm="[^"]*")?/,
+    (_, tag) => `${tag} data-build="${build}" data-wasm="${wasm}"`);
   html = html.replace(/(\/assets\/icon\.(?:svg|png))\?v=[^"']+/g, `$1?v=${iconHash}`);
   html = html.replace(
     /(<meta\s+http-equiv="Content-Security-Policy"\s+content=")[^"]*(")/i,
