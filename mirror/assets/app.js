@@ -729,7 +729,7 @@
   const TX_STORE_KEY = 'octra_forum_tx_v1';
   const MEDIA_STORE_KEY = 'octra_forum_media_v1';
   const BOOT_STORE_KEY = 'octra_forum_boot_v2';
-  const CONFIG_URL = '/forum.config.json?v=2';
+  const CONFIG_URL = '/forum.config.json?v=3';
   const snapStoreKey = () => `octra_forum_snap_v2:${st.rootCircle}`;
   let snapSaveTimer = null;
 
@@ -927,37 +927,39 @@
   async function rpcCall(method, params = [], opts = null) {
     const urls = st.cfg.rpc_urls?.length ? st.cfg.rpc_urls : [st.cfg.rpc_url];
     const isWrite = method === 'octra_submit' || method === 'octra_submitBatch';
-    const defaultMax = isWrite ? 1 : Math.min(6, Math.max(urls.length * 2, 4));
+    const defaultMax = isWrite ? Math.max(1, urls.length) : Math.min(6, Math.max(urls.length * 2, 4));
     const maxAttempts = opts?.maxAttempts ? Math.max(1, num(opts.maxAttempts, 1)) : defaultMax;
     const timeoutMs = isWrite ? 15000 : 6000;
-    const headers = { 'Content-Type': 'application/json' };
-    if (opts?.fresh) headers['X-Fresh'] = '1';
     let lastErr;
     await acquireRpcSlot();
     try {
       for (let i = 0; i < maxAttempts; i++) {
-        const idx = urls.length > 1
-          ? (i < 2 ? 0 : ((i - 1) % urls.length))
-          : 0;
+        const idx = urls.length > 1 ? (i % urls.length) : 0;
+        const url = urls[idx];
+        const headers = { 'Content-Type': 'application/json' };
+        if (opts?.fresh && (url.startsWith('/') || /:\/\/rpc\.octra\.forum(\/|$)/i.test(url))) {
+          headers['X-Fresh'] = '1';
+        }
         try {
           const ctrl = new AbortController();
           const timer = setTimeout(() => ctrl.abort(), timeoutMs);
           let res;
           let data;
           try {
-            res = await fetch(urls[idx], {
+            res = await fetch(url, {
               method: 'POST',
               headers,
               body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
               signal: ctrl.signal
             });
-            if ((res.status === 404 || res.status === 405) && urls.length > 1 && i + 1 < maxAttempts) {
+            if ((res.status === 403 || res.status === 404 || res.status === 405) && urls.length > 1 && i + 1 < maxAttempts) {
               lastErr = new Error(`rpc http ${res.status}`);
               continue;
             }
             if (res.status === 429 || res.status >= 500) {
               lastErr = new Error(`rpc http ${res.status}`);
               if (i + 1 < maxAttempts) {
+                if (urls.length > 1 && i + 1 < urls.length) continue;
                 const ra = Number(res.headers.get('retry-after') || 0);
                 const delay = ra > 0 ? Math.min(ra * 1000, 6000) : Math.min(3500, (250 * (2 ** Math.min(i, 4))) + Math.floor(Math.random() * 200));
                 await wait(delay);
@@ -976,9 +978,11 @@
           }
           if (data.error) {
             const code = data.error.code;
-            if ((code === -32012 || code === -32005) && i + 1 < maxAttempts) {
+            if ((code === -32012 || code === -32005 || code === 110) && i + 1 < maxAttempts) {
               lastErr = new Error(formatRpcError(data.error, 'rpc busy'));
-              await wait(Math.min(3000, 220 * (2 ** Math.min(i, 4))) + Math.floor(Math.random() * 140));
+              if (!(urls.length > 1 && i + 1 < urls.length)) {
+                await wait(Math.min(3000, 220 * (2 ** Math.min(i, 4))) + Math.floor(Math.random() * 140));
+              }
               continue;
             }
             const perm = new Error(formatRpcError(data.error, 'rpc error'));
@@ -993,7 +997,7 @@
         } catch (err) {
           if (err?.permanent) throw err;
           lastErr = err?.name === 'AbortError' ? new Error('rpc request timed out') : err;
-          if (i + 1 < maxAttempts) {
+          if (i + 1 < maxAttempts && !(urls.length > 1 && i + 1 < urls.length)) {
             await wait(Math.min(3000, 250 * (2 ** Math.min(i, 4))) + Math.floor(Math.random() * 150));
           }
         }

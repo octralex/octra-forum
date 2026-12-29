@@ -11,7 +11,7 @@
   "unit_decimals": 6,
   "rpc_url": "https://octra.network/rpc",
   "rpc_urls": [
-    "/rpc",
+    "https://rpc.octra.forum/rpc",
     "https://octra.network/rpc"
   ],
   "upstream_rpc_urls": [

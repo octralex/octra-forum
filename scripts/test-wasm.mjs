@@ -774,6 +774,7 @@ test('CSP origins in mirror/_headers and mirror/index.html match mirror/forum.co
     if (file !== 'app') assert.ok(!html.includes('/assets/' + file + '.js'), 'unexpected eager script');
   }
   assert.ok(appJs.includes('bootClient(') && appJs.includes('boot-retry-btn'), 'app.js must provide retryable boot recovery');
+  assert.ok(appJs.includes('isWrite ? Math.max(1, urls.length)') && appJs.includes("headers['X-Fresh'] = '1'"), 'app.js must fail over writes across RPC endpoints and scope X-Fresh to caching proxies');
   assert.ok(appJs.includes('activateModal(') && appJs.includes("e.key === 'Escape'") && appJs.includes("setAttribute('inert', '')") && appJs.includes('details:not([open])'), 'app.js must trap modal focus across closed details, mark background inert, and handle Escape');
 });
 
