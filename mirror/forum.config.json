@@ -1,7 +1,7 @@
 {
   "title": "octra forum",
-  "subtitle": "community discussion",
-  "description": "community discussions stored directly onchain on the octra network.",
+  "subtitle": "onchain community board",
+  "description": "onchain community board stored directly on the octra network.",
   "site_url": "https://octra.forum",
   "og_image": "/assets/og-card.png",
   "disclaimer": "independent open-source interface provided as is, with no warranty, endorsement, or operator liability. all transactions are signed locally in your browser.",
@@ -35,7 +35,7 @@
   "faq": [
     {
       "q": "what is octra forum?",
-      "a": "octra forum is a community discussion board running directly on the octra network. every topic, reply, vote, tip, uploaded image, moderation log entry, and encrypted account vault lives onchain inside linked octra circles with no central backend or database."
+      "a": "octra forum is an onchain community board running directly on the octra network. every topic, reply, vote, tip, uploaded image, moderation log entry, and encrypted account vault lives onchain inside linked octra circles with no central backend or database."
     },
     {
       "q": "how do i register an account, and why does it ask for 1 OCT?",

@@ -643,7 +643,7 @@ function buildCardOpts(kind, arg, active, data, cfg, host) {
       siteName: forumName,
       tag: 'board',
       title: bName,
-      excerpt: `community discussions in ${bName}.`,
+      excerpt: `onchain topics in ${bName}.`,
       author: '',
       metaItems: [`${tc} topics`, `${pc} replies`, shortAddr(active.circle)],
       host: lowHost

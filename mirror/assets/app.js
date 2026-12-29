@@ -3560,7 +3560,15 @@
     return bTime - aTime || num(b?.tid) - num(a?.tid);
   }
 
-  let pendingOrder = '';
+  let activityVisit = null;
+
+  function saveActivity(batch, cached = false) {
+    const { ready } = batch;
+    batch.visit.known = new Map(batch.keys.map((key, i) => [key, ready[i]]));
+    if (cached) return;
+    st.viewCache.set(batch.key, { ts: Date.now(), fp: batch.fp, val: ready });
+    scheduleSnapSave();
+  }
 
   function prepareActivity(route, threads, boards = []) {
     const { circle, meta } = route.active;
@@ -3576,17 +3584,46 @@
       }
     }
     const missing = Array.from(all.values()).filter((t) => !t.last_activity && t.replies !== 0);
-    if (missing.length) {
-      const fp = metaFingerprint(meta);
-      const key = `${circle}:activity:${route.page}:${missing.map((t) => t.tid + '/' + t.replies).join(',')}`;
-      const hit = st.viewCache.get(key);
-      if (hit?.fp !== fp || !Array.isArray(hit.val) || hit.val.length !== missing.length) {
-        pendingOrder = key;
-        return { circle, key, fp, missing };
-      }
-      missing.forEach((t, i) => { t.last_activity = normReply(hit.val[i]); });
-      if (pendingOrder === key) return null;
+    if (!missing.length) {
+      activityVisit = null;
+      sortActivity(threads, boards);
+      return null;
     }
+    const fp = metaFingerprint(meta);
+    const keys = missing.map((t) => t.tid + '/' + (t.replies < 0 ? 'p' + meta.post_count : t.replies));
+    const key = `${circle}:activity:${route.page}:${keys.join(',')}`;
+    const scope = JSON.stringify([circle, meta.version, meta.privacy_mode, route.p, route.page,
+      threads.map((t) => [t.tid, t.cat, t.pinned]), boards.map((b) => [b.cat, b.latest?.tid])]);
+    const previous = activityVisit?.scope === scope ? activityVisit : null;
+    const visit = { scope, mods: meta.mod_count };
+    const known = previous?.mods === visit.mods && /^forum-wasm\/2\.[78]$/.test(meta.version) ? previous.known : null;
+    const hit = st.viewCache.get(key);
+    const cached = hit?.fp === fp && Array.isArray(hit.val) && hit.val.length === keys.length;
+    const ready = cached ? hit.val : keys.map((k) => known?.get(k));
+    const batch = { circle, key, keys, fp, missing, visit, ready };
+    const pending = ready.includes(undefined);
+    missing.forEach((t, i) => { t.last_activity = normReply(ready[i]); });
+    if (!pending) saveActivity(batch, cached);
+    if (previous) {
+      previous.ids.forEach((id, i) => { threads[i] = all.get(id); });
+      const byCat = new Map(boards.map((b) => [b.cat, b]));
+      previous.boards.forEach(([cat, id, last], i) => {
+        const b = byCat.get(cat);
+        boards[i] = b;
+        if (!id) return;
+        b.latest = all.get(id);
+        if (pending && known) b.latest.last_activity = last;
+      });
+    } else if (!pending) {
+      sortActivity(threads, boards);
+    }
+    visit.ids = threads.map((t) => t.tid);
+    visit.boards = boards.map((b) => [b.cat, b.latest?.tid, b.latest?.last_activity]);
+    activityVisit = visit;
+    return pending ? batch : null;
+  }
+
+  function sortActivity(threads, boards) {
     threads.sort((a, b) => a.pinned && b.pinned ? 0 : Number(b.pinned) - Number(a.pinned) || activityOrder(a, b));
     for (const b of boards) {
       for (const t of threads) {
@@ -3594,7 +3631,6 @@
       }
     }
     boards.sort((a, b) => activityOrder(a.latest, b.latest) || a.cat - b.cat);
-    return null;
   }
 
   async function fetchLastReply(circle, t, gen) {
@@ -3630,15 +3666,21 @@
   }
 
   async function hydrateLastReplies(root, batch, gen) {
-    const { circle, key, fp, missing } = batch;
-    const ready = [];
-    for (let i = 0; i < missing.length; i += 4) {
-      if (!isGen(gen) || st.circleFp.get(circle) !== fp) return;
-      ready.push(...await Promise.all(missing.slice(i, i + 4).map((t) => fetchLastReply(circle, t, gen))));
+    const { circle, fp, missing, ready } = batch;
+    let next = 0;
+    const load = async () => {
+      while (next < missing.length && isGen(gen) && st.circleFp.get(circle) === fp) {
+        const i = next++;
+        if (ready[i] === undefined) ready[i] = await fetchLastReply(circle, missing[i], gen);
+      }
+    };
+    try {
+      await Promise.all(Array.from({ length: Math.min(missing.length, MAX_CIRCLE_VIEW_CONC) }, load));
+    } finally {
+      next = missing.length;
     }
     if (!isGen(gen) || st.circleFp.get(circle) !== fp) return;
-    st.viewCache.set(key, { ts: Date.now(), fp, val: ready });
-    scheduleSnapSave();
+    saveActivity(batch);
     missing.forEach((t, i) => {
       const cell = root.querySelector(`[data-topic-last="${t.tid}"]`);
       if (cell && ready[i]) cell.innerHTML = formatTopicLastCell(t, ready[i]);
@@ -4260,12 +4302,13 @@
     const app = $('app');
     const m = route.active.meta;
     const cats = m.categories || ['General'];
-    const directory = ensureUserDir(route.active.circle);
     const whole = cat >= 0 && route.page === 1 && m.thread_count <= 20 && /^forum-wasm\/2\.[78]$/.test(m.version);
-    const [data, boardsRes] = await Promise.all([
+    const listing = Promise.all([
       view(route.active.circle, 'get_threads', [whole ? -1 : cat, route.page, 20]),
       view(route.active.circle, 'get_boards', []).catch(() => null)
     ]);
+    const directory = ensureUserDir(route.active.circle);
+    const [data, boardsRes] = await listing;
     if (!isGen(gen)) return;
     const all = Array.isArray(data?.threads) ? data.threads.map(normThread).filter(Boolean) : [];
     let rawBoards = boardsRes?.boards;
@@ -5416,7 +5459,7 @@
     const items = customFaq || [
       {
         q: `What is ${title}?`,
-        a: `${title} is a community discussion board running directly onchain. Every topic, reply, vote, tip, uploaded image, moderation log entry, and encrypted account vault is stored inside linked WASM Circles with no central backend or database.`
+        a: `${title} is an onchain community board running directly on the octra network. Every topic, reply, vote, tip, uploaded image, moderation log entry, and encrypted account vault is stored inside linked WASM Circles with no central backend or database.`
       },
       {
         q: `How do I register an account, and why does it ask for 1 ${unit}?`,
@@ -6529,11 +6572,12 @@
     const gen = ++navGen;
     const app = $('app');
     const preserveScroll = Boolean(opts.preserveScroll);
-    if (!preserveScroll) pendingOrder = '';
+    if (!preserveScroll) activityVisit = null;
     const isNewNav = Boolean(opts.isNewNav);
     const restoreScrollY = typeof opts.restoreScrollY === 'number' ? opts.restoreScrollY : null;
     const hasHashTarget = Boolean(location.hash && /^#(?:r|op)-\d+$/.test(location.hash));
     const savedScrollY = preserveScroll ? window.scrollY : 0;
+    const topicsY = activityVisit ? $('recent-topics')?.getBoundingClientRect().top : null;
 
     if (restoreRole() && roleScope && !opts.isBoot) {
       await refreshRole();
@@ -6598,7 +6642,8 @@
       updateOracleDom();
       applyStagedMarkers(app);
       if (preserveScroll) {
-        window.scrollTo(0, savedScrollY);
+        const anchor = activityVisit && topicsY != null && topicsY <= 1 && $('recent-topics');
+        window.scrollTo(0, anchor ? window.scrollY + anchor.getBoundingClientRect().top - topicsY : savedScrollY);
       } else if (restoreScrollY !== null && !hasHashTarget) {
         window.scrollTo(0, restoreScrollY);
         requestAnimationFrame(() => { if (isGen(gen)) window.scrollTo(0, restoreScrollY); });
