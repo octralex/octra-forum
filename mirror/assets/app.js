@@ -126,6 +126,7 @@
     stagePumping: false,
     stageClearTimer: null,
     stageRefreshTimer: null,
+    stageRefreshing: false,
     stageNeedRefresh: false,
     stageRefreshEpoch: 0,
     stageNeedAcctRefresh: false,
@@ -1032,8 +1033,36 @@
   let modalKeysBound = false;
   const TX_STORE_KEY = 'octra_forum_tx_v1';
   const MEDIA_STORE_KEY = 'octra_forum_media_v1';
+  const BOOT_STORE_KEY = 'octra_forum_boot_v1';
   const snapStoreKey = () => `octra_forum_snap_v2:${st.rootCircle}`;
   let snapSaveTimer = null;
+
+  function saveBootCache() {
+    try {
+      if (st.cfg && typeof st.cfg === 'object' && CIRCLE_RE.test(st.cfg.root_circle || '')) {
+        localStorage.setItem(BOOT_STORE_KEY, JSON.stringify({ cfg: st.cfg, ver: st.ver || null, ts: Date.now() }));
+      }
+    } catch (_) {}
+  }
+
+  function loadBootCache() {
+    try {
+      const obj = JSON.parse(localStorage.getItem(BOOT_STORE_KEY) || 'null');
+      if (obj && obj.cfg && typeof obj.cfg === 'object' && CIRCLE_RE.test(obj.cfg.root_circle || '')) {
+        return obj;
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  function hasStoredSession() {
+    try {
+      const k = sessionKey();
+      if (localStorage.getItem(k) || sessionStorage.getItem(k)) return true;
+      if (!st.customCircle && (localStorage.getItem(LEGACY_SESSION_KEY) || sessionStorage.getItem(LEGACY_SESSION_KEY))) return true;
+    } catch (_) {}
+    return false;
+  }
 
   function loadPersistentCaches() {
     try {
@@ -1100,9 +1129,11 @@
             }
           }
         }
-        if (snap.priceOracle && typeof snap.priceOracle === 'object' && num(snap.priceOracle.price) > 0 && now - num(snap.priceOracle.ts) < 300000) {
-          st.priceOracle = snap.priceOracle;
-        }
+        const quote = snap.priceOracle;
+        const source = oracleConfig();
+        if (source && quote?.program === source.program && quote.pair === source.pair &&
+            Number.isFinite(quote.price) && quote.price > 0 && Number.isFinite(quote.ts) &&
+            quote.ts <= now && now - quote.ts < 300000) st.priceOracle = quote;
       }
     } catch (_) {}
   }
@@ -1129,42 +1160,47 @@
     } catch (_) {}
   }
 
+  function flushSnapSave() {
+    if (snapSaveTimer) {
+      clearTimeout(snapSaveTimer);
+      snapSaveTimer = null;
+    }
+    try {
+      if (!st.rootCircle || !st.shards.length) return;
+      if (st.shards.some((s) => num(s.meta?.privacy_mode) !== 0)) return;
+      const views = {};
+      let bytes = 0;
+      const entries = Array.from(st.viewCache.entries()).reverse();
+      for (const [k, entry] of entries) {
+        if (k.startsWith('raw:') || !entry) continue;
+        const serialized = JSON.stringify(entry);
+        if (serialized.length > 64000 || bytes + serialized.length > 200000) continue;
+        views[k] = { ts: entry.ts, fp: entry.fp || '', val: entry.val };
+        bytes += serialized.length;
+      }
+      const holders = {};
+      for (const [addr, h] of Array.from(st.holderCache.entries()).slice(-200)) {
+        holders[addr] = h;
+      }
+      const lastReplies = {};
+      for (const [k, lr] of Array.from(st.lastReplyCache.entries()).slice(-120)) {
+        lastReplies[k] = lr ? { seq: lr.seq, author: lr.author, author_name: lr.author_name, created: lr.created } : null;
+      }
+      const bios = {};
+      for (const [addr, bio] of Array.from(st.bioCache.entries()).slice(-300)) {
+        bios[addr] = bio;
+      }
+      const handles = {};
+      for (const [addr, h] of Array.from(st.handleCache.entries()).slice(-300)) {
+        handles[addr] = h;
+      }
+      localStorage.setItem(snapStoreKey(), JSON.stringify({ ts: Date.now(), shards: st.shards, views, holders, lastReplies, bios, handles, priceOracle: st.priceOracle }));
+    } catch (_) {}
+  }
+
   function scheduleSnapSave() {
     if (snapSaveTimer) return;
-    snapSaveTimer = setTimeout(() => {
-      snapSaveTimer = null;
-      try {
-        if (!st.rootCircle || !st.shards.length) return;
-        if (st.shards.some((s) => num(s.meta?.privacy_mode) !== 0)) return;
-        const views = {};
-        let bytes = 0;
-        const entries = Array.from(st.viewCache.entries()).reverse();
-        for (const [k, entry] of entries) {
-          if (k.startsWith('raw:') || !entry) continue;
-          const serialized = JSON.stringify(entry);
-          if (serialized.length > 64000 || bytes + serialized.length > 200000) continue;
-          views[k] = { ts: entry.ts, fp: entry.fp || '', val: entry.val };
-          bytes += serialized.length;
-        }
-        const holders = {};
-        for (const [addr, h] of Array.from(st.holderCache.entries()).slice(-200)) {
-          holders[addr] = h;
-        }
-        const lastReplies = {};
-        for (const [k, lr] of Array.from(st.lastReplyCache.entries()).slice(-120)) {
-          lastReplies[k] = lr ? { seq: lr.seq, author: lr.author, author_name: lr.author_name, created: lr.created } : null;
-        }
-        const bios = {};
-        for (const [addr, bio] of Array.from(st.bioCache.entries()).slice(-300)) {
-          bios[addr] = bio;
-        }
-        const handles = {};
-        for (const [addr, h] of Array.from(st.handleCache.entries()).slice(-300)) {
-          handles[addr] = h;
-        }
-        localStorage.setItem(snapStoreKey(), JSON.stringify({ ts: Date.now(), shards: st.shards, views, holders, lastReplies, bios, handles, priceOracle: st.priceOracle }));
-      } catch (_) {}
-    }, 500);
+    snapSaveTimer = setTimeout(flushSnapSave, 500);
   }
 
   function evictCircleViews(circle = '', clearLastReplies = false) {
@@ -1761,7 +1797,7 @@
     if (el) {
       const p = fmtUnitPrice();
       if (p && o) {
-        el.innerHTML = `<span class="nowrap">${esc(unitLabel())} ${esc(p)}</span><span class="stats-sep">|</span>`;
+        el.innerHTML = `<span class="stats-sep">|</span><span class="nowrap">${esc(unitLabel())} ${esc(p)}</span>`;
         el.classList.remove('hidden');
         el.title = `live onchain ${o.pair} oracle (${shortAddr(o.program)})`;
       } else {
@@ -1807,6 +1843,7 @@
         if (Number.isFinite(price) && price > 0) {
           st.priceOracle = { raw: rawStr, price, ts: now, program: o.program, pair: o.pair };
           updateOracleDom();
+          scheduleSnapSave();
           return st.priceOracle;
         }
       }
@@ -1983,10 +2020,7 @@
   async function hydrateBalances(rootEl, includeFunders = true, gen = navGen) {
     if (!rootEl || !isGen(gen)) return;
     const balNodes = Array.from(rootEl.querySelectorAll('[data-bal]'));
-    const authNodes = Array.from(rootEl.querySelectorAll('[data-author-id]'));
-    const balAddrs = balNodes.map((n) => n.getAttribute('data-bal')).filter((a) => CIRCLE_RE.test(a));
-    const authAddrs = authNodes.map((n) => n.getAttribute('data-author-id')).filter((a) => CIRCLE_RE.test(a));
-    const addrs = [...new Set([...balAddrs, ...authAddrs])];
+    const addrs = [...new Set(balNodes.map((n) => n.dataset.bal).filter((a) => CIRCLE_RE.test(a)))];
     const infoMap = new Map();
     const applyChunk = (chunkSet) => {
       if (!isGen(gen)) return;
@@ -2045,6 +2079,7 @@
         st.account.proofTx = str(acc.proof_tx);
         st.account.verifiedMain = await verifyFundingProof(acc);
       }
+      getRuntimeVersion().then(() => resolveFee('circle_call', 10000)).catch(() => {});
     }
     await updateHeaderButton();
   }
@@ -2323,20 +2358,29 @@
     let lastTx = null;
     let headElapsed = 0;
     let totalElapsed = 0;
+    let polls = 0;
     while (headElapsed < 90000 && totalElapsed < 360000) {
       const behind = typeof waitBehind === 'function' && waitBehind();
-      const stepMs = behind ? 1000 : (headElapsed === 0 ? 450 : 450);
-      await wait(stepMs);
-      totalElapsed += stepMs;
-      if (behind) continue;
-      headElapsed += stepMs;
+      if (behind) {
+        await wait(250);
+        totalElapsed += 250;
+        continue;
+      }
+      if (polls === 0) {
+        await wait(250);
+        headElapsed += 250;
+        totalElapsed += 250;
+      }
+      const targetCadence = headElapsed < 12000 ? 300 : (headElapsed < 30000 ? 600 : 1000);
+      const t0 = Date.now();
+      polls++;
       if (opType === 'circle_call') {
         const rcpt = await rpcCall('contract_receipt', [txHash]).catch(() => null);
         if (rcpt && typeof rcpt === 'object' && typeof rcpt.success === 'boolean') {
           if (rcpt.success === false) throw new Error(formatRpcError(rcpt.error, 'program execution failed'));
           return { tx: lastTx || { status: 'confirmed', epoch: rcpt.epoch }, receipt: rcpt };
         }
-        if (headElapsed >= 2250 && Math.floor(headElapsed / 450) % 6 === 0) {
+        if (headElapsed >= 2000 && polls % 6 === 0) {
           const tx = await rpcCall('octra_transaction', [txHash]).catch(() => null);
           if (tx && tx.status) lastTx = tx;
           if (tx && tx.status && tx.status !== 'pending' && tx.status !== 'confirmed') {
@@ -2351,6 +2395,11 @@
           return { tx, receipt: null };
         }
       }
+      const reqDur = Date.now() - t0;
+      const sleepMs = Math.max(100, targetCadence - reqDur);
+      await wait(sleepMs);
+      headElapsed += reqDur + sleepMs;
+      totalElapsed += reqDur + sleepMs;
     }
     if (opType === 'circle_call' && lastTx?.status === 'confirmed') {
       throw new Error(`Execution receipt unavailable for ${txHash.slice(0, 12)}... (confirmation status unknown, check transaction before retrying).`);
@@ -2622,20 +2671,21 @@
     const activeBySel = new Map();
     for (const item of st.stageItems) {
       if (!item.markerSel) continue;
-      if (item.status === 'queued' || item.status === 'submitting' || item.status === 'staged') {
+      if (item.status === 'queued' || item.status === 'submitting' || item.status === 'staged' || item.status === 'refreshing') {
         activeBySel.set(item.markerSel, item);
       }
     }
     root.querySelectorAll('.btn-staged').forEach((el) => {
       const sel = el.getAttribute('data-stage-sel') || '';
       if (!sel || !activeBySel.has(sel)) {
-        el.classList.remove('btn-staged');
+        el.classList.remove('btn-staged', 'is-refreshing');
         const orig = el.getAttribute('data-orig-label');
         if (orig !== null) {
           el.textContent = orig;
           el.removeAttribute('data-orig-label');
         }
         el.removeAttribute('data-stage-sel');
+        el.removeAttribute('title');
         el.disabled = false;
       }
     });
@@ -2648,8 +2698,18 @@
         }
         el.setAttribute('data-stage-sel', sel);
         el.classList.add('btn-staged');
+        el.classList.toggle('is-refreshing', item.status === 'refreshing');
         el.disabled = true;
-        el.textContent = item.markerText || (item.status === 'staged' ? 'staged' : 'staging...');
+        if (item.status === 'refreshing') {
+          el.textContent = item.markerRefreshing || 'updating';
+          el.title = 'confirmed onchain, updating view...';
+        } else if (item.status === 'staged') {
+          el.textContent = item.markerPending || item.markerText || 'pending';
+          el.title = 'submitted, waiting for onchain receipt...';
+        } else {
+          el.textContent = item.markerSigning || 'signing';
+          el.title = 'signing and submitting transaction...';
+        }
       }
     }
   }
@@ -2657,7 +2717,7 @@
   function clearStageBar(onlySettled = false) {
     if (st.stageClearTimer) { clearTimeout(st.stageClearTimer); st.stageClearTimer = null; }
     if (onlySettled) {
-      st.stageItems = st.stageItems.filter((x) => x.status === 'queued' || x.status === 'submitting' || x.status === 'staged');
+      st.stageItems = st.stageItems.filter((x) => x.status === 'queued' || x.status === 'submitting' || x.status === 'staged' || x.status === 'refreshing');
     } else {
       st.stageItems = [];
       st.stageRefreshPendingUi = false;
@@ -2677,27 +2737,33 @@
     }
     let queued = 0;
     let staged = 0;
+    let refreshing = 0;
     let confirmed = 0;
     let failed = 0;
     for (const x of st.stageItems) {
       if (x.status === 'queued' || x.status === 'submitting') queued++;
       else if (x.status === 'staged') staged++;
+      else if (x.status === 'refreshing') refreshing++;
       else if (x.status === 'confirmed') confirmed++;
       else if (x.status === 'failed') failed++;
     }
     const active = queued + staged;
+    const inFlight = active + refreshing;
     let cls = 'stage-bar sticky-banner';
     let summary = '';
     if (active > 0) {
       const parts = [];
-      if (staged > 0) parts.push(`${staged} staged onchain`);
+      if (staged > 0) parts.push(`${staged} pending onchain`);
       if (queued > 0) parts.push(`${queued} signing`);
-      if (confirmed > 0) parts.push(`${confirmed} confirmed`);
+      if (refreshing > 0) parts.push(`${refreshing} updating`);
+      if (confirmed > 0) parts.push(`${confirmed} updated`);
       if (failed > 0) parts.push(`${failed} failed`);
-      summary = `staged actions: ${parts.join(', ')} (confirming onchain...)`;
+      summary = `actions: ${parts.join(', ')} (confirming onchain...)`;
+    } else if (refreshing > 0) {
+      summary = `${refreshing} ${refreshing === 1 ? 'action' : 'actions'} confirmed onchain, updating view...`;
     } else if (failed > 0) {
       cls += ' err';
-      summary = confirmed > 0 ? `${confirmed} confirmed, ${failed} failed` : `${failed} ${failed === 1 ? 'action' : 'actions'} failed`;
+      summary = confirmed > 0 ? `${confirmed} updated, ${failed} failed` : `${failed} ${failed === 1 ? 'action' : 'actions'} failed`;
     } else if (confirmed > 0) {
       cls += ' ok';
       summary = `${confirmed} ${confirmed === 1 ? 'action' : 'actions'} confirmed onchain`;
@@ -2710,17 +2776,19 @@
       const tag = x.status === 'queued' || x.status === 'submitting'
         ? 'signing'
         : (x.status === 'staged'
-          ? 'staged'
-          : (x.status === 'confirmed'
-            ? 'confirmed'
-            : `failed: ${(x.error || 'error').slice(0, 64)}`));
+          ? 'pending'
+          : (x.status === 'refreshing'
+            ? 'confirmed · updating'
+            : (x.status === 'confirmed'
+              ? 'confirmed'
+              : `failed: ${(x.error || 'error').slice(0, 64)}`)));
       const tip = x.txHash ? `tx ${x.txHash.slice(0, 12)}... (nonce #${x.nonce})` : (x.error || x.label);
       return `<span class="stage-chip ${esc(x.status)}" title="${esc(tip)}">${esc(lowerText(x.label))} · ${esc(lowerText(tag))}</span>`;
     }).join('');
 
     const actionsHtml = [
       st.stageRefreshPendingUi ? '<button type="button" id="stage-refresh-btn" class="btn btn-sm btn-primary">refresh view</button>' : '',
-      active === 0 ? '<button type="button" id="stage-clear-btn" class="btn btn-sm">dismiss</button>' : ''
+      inFlight === 0 ? '<button type="button" id="stage-clear-btn" class="btn btn-sm">dismiss</button>' : ''
     ].filter(Boolean).join('');
 
     bar.className = cls;
@@ -2744,8 +2812,8 @@
       };
     }
 
-    if (active === 0 && failed === 0 && !st.stageRefreshPendingUi && confirmed > 0) {
-      st.stageClearTimer = setTimeout(() => clearStageBar(true), 4500);
+    if (inFlight === 0 && failed === 0 && !st.stageRefreshPendingUi && confirmed > 0) {
+      st.stageClearTimer = setTimeout(() => clearStageBar(true), 2500);
     }
   }
 
@@ -2770,87 +2838,138 @@
   }
 
   function scheduleStageRefresh() {
-    if (st.stageRefreshTimer) clearTimeout(st.stageRefreshTimer);
+    if (st.stageRefreshTimer) {
+      clearTimeout(st.stageRefreshTimer);
+      st.stageRefreshTimer = null;
+    }
+    if (!hasActiveStage()) {
+      flushStageRefresh().catch(() => {});
+      return;
+    }
     st.stageRefreshTimer = setTimeout(() => {
       st.stageRefreshTimer = null;
       flushStageRefresh().catch(() => {});
-    }, 350);
+    }, 200);
   }
 
   async function flushStageRefresh() {
-    if (!st.stageNeedRefresh) return;
-    st.stageNeedRefresh = false;
-    const circles = Array.from(st.stageCircles);
-    st.stageCircles.clear();
-    const targetEpoch = st.stageRefreshEpoch;
-    st.stageRefreshEpoch = 0;
-    const needAcct = st.stageNeedAcctRefresh;
-    st.stageNeedAcctRefresh = false;
-    const skipScroll = st.stageSkipScroll;
-    st.stageSkipScroll = false;
+    if (st.stageRefreshing) return;
+    st.stageRefreshing = true;
+    try {
+      while (st.stageNeedRefresh) {
+        st.stageNeedRefresh = false;
+        const settling = st.stageItems.filter((x) => x.status === 'refreshing');
+        const circles = Array.from(st.stageCircles);
+        st.stageCircles.clear();
+        const targetEpoch = st.stageRefreshEpoch;
+        st.stageRefreshEpoch = 0;
+        const needAcct = st.stageNeedAcctRefresh;
+        st.stageNeedAcctRefresh = false;
+        const skipScroll = st.stageSkipScroll;
+        st.stageSkipScroll = false;
 
-    const prevFp = metaFingerprint(st.active?.meta);
-    for (let attempt = 0; attempt < 4; attempt++) {
-      for (const c of circles) evictCircleViews(c);
-      await walkShards(true).catch(() => {});
-      const cur = st.shards.find((s) => s.circle === st.active?.circle) || st.shards[st.shards.length - 1];
-      if (cur && ((targetEpoch > 0 && cur.meta.epoch >= targetEpoch) || metaFingerprint(cur.meta) !== prevFp)) break;
-      if (targetEpoch === 0 && attempt === 0) break;
-      await wait(300);
-    }
-    if (st.account.signedIn) {
-      st.balCache.delete(st.account.address);
-      const acctTask = needAcct ? refreshAccountContext() : updateHeaderButton();
-      acctTask.catch(() => {});
-    }
-
-    if (hasBlockingDraft(true)) {
-      st.stageRefreshPendingUi = true;
-      st.liveFp = metaFingerprint(st.active?.meta);
-      renderStageBar();
-      return;
-    }
-
-    let replySnap = null;
-    const rpEl = $('rp-body');
-    if (rpEl && rpEl.value) {
-      replySnap = {
-        val: rpEl.value,
-        selStart: rpEl.selectionStart,
-        selEnd: rpEl.selectionEnd,
-        focused: document.activeElement === rpEl,
-        parent: st.replyParent || 0
-      };
-    }
-
-    const scrollY = window.scrollY;
-    await render({ preserveScroll: true });
-    st.liveFp = metaFingerprint(st.active?.meta);
-    if (replySnap) {
-      const nextRp = $('rp-body');
-      if (nextRp) {
-        nextRp.value = replySnap.val;
-        if (replySnap.parent > 0) {
-          st.replyParent = replySnap.parent;
-          const tag = $('reply-parent-tag');
-          const clr = $('reply-parent-clear');
-          if (tag) { tag.textContent = `replying to #${replySnap.parent}`; tag.hidden = false; }
-          if (clr) clr.hidden = false;
+        const prevFp = metaFingerprint(st.active?.meta);
+        const curRoute = parseRoute();
+        const mThr = curRoute?.p?.match(/^\/t\/(\d+)$/);
+        const canPrefetchThread = Boolean(mThr && curRoute?.active?.circle && circles.includes(curRoute.active.circle));
+        for (let attempt = 0; attempt < 4; attempt++) {
+          for (const c of circles) evictCircleViews(c);
+          let prefTh = null;
+          let prefRp = null;
+          let prefCircle = '';
+          let prefTid = 0;
+          let prefOff = 0;
+          if (attempt === 0 && canPrefetchThread) {
+            prefCircle = curRoute.active.circle;
+            prefTid = num(mThr[1]);
+            prefOff = curRoute.offset > 0 ? curRoute.offset : (curRoute.page - 1) * 50;
+            const [, thRes, rpRes] = await Promise.all([
+              walkShards(true).catch(() => null),
+              view(prefCircle, 'get_thread', [prefTid], true).catch(() => null),
+              view(prefCircle, 'get_replies', [prefTid, prefOff, 50], true).catch(() => null)
+            ]);
+            prefTh = thRes;
+            prefRp = rpRes;
+          } else {
+            await walkShards(true).catch(() => {});
+          }
+          const cur = st.shards.find((s) => s.circle === st.active?.circle) || st.shards[st.shards.length - 1];
+          const caughtUp = Boolean(cur && (targetEpoch > 0 && cur.meta.epoch > 0 ? cur.meta.epoch >= targetEpoch : (metaFingerprint(cur.meta) !== prevFp || attempt === 0)));
+          if (caughtUp) {
+            if (prefCircle && prefTh) {
+              const fp = st.circleFp.get(prefCircle) || '';
+              const now = Date.now();
+              st.viewCache.set(`${prefCircle}:get_thread:${JSON.stringify([prefTid])}`, { ts: now, fp, val: prefTh });
+              if (prefRp) {
+                st.viewCache.set(`${prefCircle}:get_replies:${JSON.stringify([prefTid, prefOff, 50])}`, { ts: now, fp, val: prefRp });
+              }
+            }
+            break;
+          }
+          if (attempt < 3) await wait(200);
         }
-        if (replySnap.focused) {
-          nextRp.focus();
-          try { nextRp.setSelectionRange(replySnap.selStart, replySnap.selEnd); } catch (_) {}
+        if (st.account.signedIn) {
+          st.balCache.delete(st.account.address);
+          const acctTask = needAcct ? refreshAccountContext() : updateHeaderButton();
+          acctTask.catch(() => {});
         }
+
+        if (hasBlockingDraft(true)) {
+          st.stageRefreshPendingUi = true;
+          st.liveFp = metaFingerprint(st.active?.meta);
+          for (const x of settling) if (x.status === 'refreshing') x.status = 'confirmed';
+          renderStageBar();
+          applyStagedMarkers($('app'));
+          continue;
+        }
+
+        let replySnap = null;
+        const rpEl = $('rp-body');
+        if (rpEl && rpEl.value) {
+          replySnap = {
+            val: rpEl.value,
+            selStart: rpEl.selectionStart,
+            selEnd: rpEl.selectionEnd,
+            focused: document.activeElement === rpEl,
+            parent: st.replyParent || 0
+          };
+        }
+
+        const scrollY = window.scrollY;
+        await render({ preserveScroll: true });
+        st.liveFp = metaFingerprint(st.active?.meta);
+        if (replySnap) {
+          const nextRp = $('rp-body');
+          if (nextRp) {
+            nextRp.value = replySnap.val;
+            if (replySnap.parent > 0) {
+              st.replyParent = replySnap.parent;
+              const tag = $('reply-parent-tag');
+              const clr = $('reply-parent-clear');
+              if (tag) { tag.textContent = `replying to #${replySnap.parent}`; tag.hidden = false; }
+              if (clr) clr.hidden = false;
+            }
+            if (replySnap.focused) {
+              nextRp.focus();
+              try { nextRp.setSelectionRange(replySnap.selStart, replySnap.selEnd); } catch (_) {}
+            }
+          }
+        }
+        if (!skipScroll) window.scrollTo(0, scrollY);
+        for (const x of settling) if (x.status === 'refreshing') x.status = 'confirmed';
+        renderStageBar();
+        applyStagedMarkers($('app'));
       }
+    } finally {
+      st.stageRefreshing = false;
     }
-    if (!skipScroll) window.scrollTo(0, scrollY);
   }
 
   async function watchStagedItem(item) {
     try {
       const waitBehind = () => st.stageItems.some((x) => x.addr === item.addr && x.status === 'staged' && x.nonce > 0 && x.nonce < item.nonce);
       const res = await waitTxConfirmed(item.txHash, 'circle_call', waitBehind);
-      item.status = 'confirmed';
+      item.status = 'refreshing';
       item.targetEpoch = num(res?.receipt?.epoch);
       evictCircleViews(item.circle, item.method === 'mod_action');
       st.balCache.delete(item.addr);
@@ -2942,10 +3061,10 @@
     }
     const actionKey = str(opts.actionKey);
     if (actionKey) {
-      const dup = st.stageItems.find((x) => x.actionKey === actionKey && x.circle === cid && (x.status === 'queued' || x.status === 'submitting' || x.status === 'staged'));
+      const dup = st.stageItems.find((x) => x.actionKey === actionKey && x.circle === cid && (x.status === 'queued' || x.status === 'submitting' || x.status === 'staged' || x.status === 'refreshing'));
       if (dup) return dup;
     }
-    if (!hasActiveStage() && st.stageItems.length) {
+    if (!hasActiveStage() && !st.stageItems.some((x) => x.status === 'refreshing') && st.stageItems.length) {
       st.stageItems = [];
     }
     let resolve;
@@ -2970,6 +3089,9 @@
       actionKey,
       markerSel: str(opts.markerSel),
       markerText: str(opts.markerText),
+      markerSigning: str(opts.markerSigning),
+      markerPending: str(opts.markerPending),
+      markerRefreshing: str(opts.markerRefreshing),
       status: 'queued',
       txHash: '',
       nonce: 0,
@@ -3370,7 +3492,7 @@
     const modeBadge = m.privacy_mode === 1 ? '<span class="stats-sep">|</span><span class="nowrap">Private E2E</span>' : (m.privacy_mode === 2 ? '<span class="stats-sep">|</span><span class="nowrap">Sealed</span>' : '');
     $('stats-strip').innerHTML =
       `<span class="stats-left"><span class="nowrap">Circle #${route.active.index}/${st.shards.length}</span><span class="stats-sep">|</span><span class="nowrap">${totalThreads} topics</span><span class="stats-sep">|</span><span class="nowrap">${totalPosts} replies</span><span class="stats-sep">|</span><span class="nowrap">${m.user_count} users</span><span class="stats-sep">|</span><span class="nowrap">epoch ${m.epoch}</span>${modeBadge}</span>` +
-      `<span class="stats-right"><span id="oracle-price" class="stats-right hidden"></span><span class="mono nowrap">${esc(st.cfg.network || 'network')} | ${esc(shortAddr(route.active.circle))}</span></span>`;
+      `<span class="stats-right"><span class="mono nowrap">${esc(st.cfg.network || 'network')} | ${esc(shortAddr(route.active.circle))}</span><span id="oracle-price" class="stats-right hidden"></span></span>`;
 
     updateOracleDom();
     renderE2eBanner(route);
@@ -3438,9 +3560,10 @@
   function formatTopicLastCell(t, lastReply) {
     if (lastReply) {
       const rName = renderAuthorLabelSync(lastReply.author, lastReply.author_name, false);
-      return `<div class="last-act"><a class="author-link" href="${esc(routeHref(`/u/${lastReply.author}`))}" data-author-id="${esc(lastReply.author)}" data-author-raw="${esc(lastReply.author_name)}">${rName}</a><div class="muted">epoch ${lastReply.created}</div></div>`;
+      return `<div class="last-act has-replies"><a class="author-link" href="${esc(routeHref(`/u/${lastReply.author}`))}" data-author-id="${esc(lastReply.author)}" data-author-raw="${esc(lastReply.author_name)}">${rName}</a><div class="muted">epoch ${lastReply.created}</div></div>`;
     }
-    return `<div class="last-act muted">epoch ${t.created}</div>`;
+    const cls = t.replies > 0 ? 'last-act has-replies muted' : 'last-act muted';
+    return `<div class="${cls}">epoch ${t.created}</div>`;
   }
 
   function formatBoardLatestHtml(prefix, topic, titleText, lastReply) {
@@ -3500,8 +3623,6 @@
           const cell = rootEl.querySelector(`[data-topic-last="${t.tid}"]`);
           if (cell && cell.isConnected) {
             cell.innerHTML = formatTopicLastCell(t, lr);
-            const tr = cell.closest('tr[data-topic-row]');
-            if (tr) tr.setAttribute('data-topic-epoch', String(lr.created));
             hydrateAuthors(cell, null, gen).catch(() => {});
           }
         }
@@ -3516,44 +3637,27 @@
         if (!isGen(gen)) return;
         const cell = rootEl.querySelector(`[data-board-latest="${i}"]`);
         if (!cell || !cell.isConnected) continue;
+        const anchorTid = num(cell.getAttribute('data-board-tid'));
+        if (!anchorTid) continue;
+        const bestReply = replyMap.get(anchorTid) || null;
+        if (!bestReply) continue;
         const b = boardList[i];
-        const cands = [];
-        for (const t of normList) {
-          if (t.cat === i) cands.push(t);
-        }
         const bl = b?.latest && typeof b.latest === 'object' ? b.latest : null;
-        const blTid = Math.max(0, num(bl?.tid));
-        if (blTid && !cands.some((x) => x.tid === blTid)) {
-          cands.push({
-            tid: blTid,
-            cat: i,
-            author: str(bl.author),
-            author_name: str(bl.author_name),
-            created: Math.max(0, num(bl.created)),
-            title: str(bl.title),
-            hidden: Boolean(bl.hidden),
-            replies: -1
-          });
-        }
-        if (!cands.length) continue;
-        let best = cands[0];
-        let bestReply = replyMap.get(best.tid) || null;
-        let bestEpoch = bestReply ? bestReply.created : best.created;
-        for (let k = 1; k < cands.length; k++) {
-          const c = cands[k];
-          const r = replyMap.get(c.tid) || null;
-          const ep = r ? r.created : c.created;
-          if (ep > bestEpoch || (ep === bestEpoch && c.tid > best.tid)) {
-            best = c;
-            bestReply = r;
-            bestEpoch = ep;
-          }
-        }
+        const fromList = byTid.get(anchorTid);
+        const best = fromList || (bl && num(bl.tid) === anchorTid ? {
+          tid: anchorTid,
+          cat: i,
+          author: str(bl.author),
+          author_name: str(bl.author_name),
+          created: Math.max(0, num(bl.created)),
+          title: str(bl.title),
+          hidden: Boolean(bl.hidden),
+          replies: -1
+        } : null);
+        if (!best) continue;
         const dec = best.hidden ? { text: '[hidden]' } : await e2eDecrypt(best.title, circle, best.author, 'title');
         if (!isGen(gen) || !cell.isConnected) return;
         cell.innerHTML = formatBoardLatestHtml(route.prefix, best, dec.text, bestReply);
-        const tr = cell.closest('tr[data-board-row]');
-        if (tr) tr.setAttribute('data-board-epoch', String(bestEpoch));
         hydrateAuthors(cell, null, gen).catch(() => {});
       }
     }
@@ -4060,12 +4164,7 @@
       const authorLabel = renderAuthorLabelSync(t.author, t.author_name, true);
       const pinBtn = showModPin ? `<button type="button" class="btn btn-pin-quick" data-quick-pin="${t.tid}" data-pinned="${t.pinned ? '1' : '0'}">${t.pinned ? 'unpin' : 'pin'}</button>` : '';
       const cachedLast = t.replies > 0 ? (st.lastReplyCache.get(`${circle}:${t.tid}:${t.replies}`) || null) : null;
-      const actEpoch = cachedLast ? cachedLast.created : t.created;
-      items.push({
-        pinned: t.pinned ? 1 : 0,
-        actEpoch,
-        tid: t.tid,
-        html: `<tr data-topic-row="${t.tid}" data-pinned="${t.pinned ? '1' : '0'}" data-topic-epoch="${actEpoch}">
+      items.push(`<tr data-topic-row="${t.tid}" data-pinned="${t.pinned ? '1' : '0'}">
         <td class="num muted">#${t.tid}</td>
         <td>
           <div class="topic-title"><a href="${esc(routeHref(`${prefix}/t/${t.tid}`))}">${esc(dec.text)}</a><span data-topic-notif="${t.tid}">${renderTopicNotifHtml(circle, t.tid)}</span>${badges}${pinBtn}</div>
@@ -4075,11 +4174,9 @@
         <td class="num">${t.replies}</td>
         <td class="num">${t.score}</td>
         <td class="num" data-topic-last="${t.tid}">${formatTopicLastCell(t, cachedLast)}</td>
-      </tr>`
-      });
+      </tr>`);
     }
-    items.sort((a, b) => (b.pinned - a.pinned) || (b.actEpoch - a.actEpoch) || (b.tid - a.tid));
-    return items.map((x) => x.html).join('');
+    return items.join('');
   }
 
   function renderBoardFilterBar(cats, activeCat, prefix) {
@@ -4163,11 +4260,18 @@
     const app = $('app');
     const m = route.active.meta;
     const cats = m.categories || ['General'];
+    const dirTask = (!st.userDir || st.userDir.circle !== route.active.circle)
+      ? ensureUserDir(route.active.circle).catch(() => null)
+      : null;
     const [data, boardsRes] = await Promise.all([
       view(route.active.circle, 'get_threads', [cat, route.page, 20]),
       view(route.active.circle, 'get_boards', []).catch(() => null)
     ]);
     if (!isGen(gen)) return;
+    if (dirTask && !st.usingSnapshot && !st.bioCache.size) {
+      await Promise.race([dirTask, wait(250)]);
+      if (!isGen(gen)) return;
+    }
     const total = Math.max(0, num(data?.total));
     const threads = Array.isArray(data?.threads) ? data.threads : [];
     const heading = cat < 0 ? 'Recent Topics' : (cats[cat] || `Board #${cat}`);
@@ -4193,57 +4297,39 @@
       if (!isGen(gen)) return;
     }
 
+    const byTid = new Map();
+    for (const nt of normThreads) byTid.set(nt.tid, nt);
     const bItems = [];
     for (let i = 0; i < cats.length; i++) {
       const b = boardList[i] || { cat: i, name: cats[i], count: 0, latest: null };
       const cnt = Math.max(0, num(b.count));
-      const cands = normThreads.filter((x) => x.cat === i);
       const latest = b.latest && typeof b.latest === 'object' ? b.latest : null;
       const blTid = Math.max(0, num(latest?.tid));
-      if (blTid && !cands.some((x) => x.tid === blTid)) {
-        cands.push({
-          tid: blTid,
-          cat: i,
-          author: str(latest.author),
-          author_name: str(latest.author_name),
-          created: Math.max(0, num(latest.created)),
-          title: str(latest.title),
-          hidden: Boolean(latest.hidden),
-          replies: -1
-        });
-      }
+      let best = blTid ? (byTid.get(blTid) || {
+        tid: blTid,
+        cat: i,
+        author: str(latest.author),
+        author_name: str(latest.author_name),
+        created: Math.max(0, num(latest.created)),
+        title: str(latest.title),
+        hidden: Boolean(latest.hidden),
+        replies: -1
+      }) : (normThreads.find((x) => x.cat === i) || null);
       let lastHtml = '<span class="muted">no topics yet</span>';
-      let ep = 0;
-      if (cands.length) {
-        let best = cands[0];
-        let bestReply = best.replies > 0 ? (st.lastReplyCache.get(`${route.active.circle}:${best.tid}:${best.replies}`) || null) : null;
-        let bestEpoch = bestReply ? bestReply.created : best.created;
-        for (let k = 1; k < cands.length; k++) {
-          const c = cands[k];
-          const r = c.replies > 0 ? (st.lastReplyCache.get(`${route.active.circle}:${c.tid}:${c.replies}`) || null) : null;
-          const cep = r ? r.created : c.created;
-          if (cep > bestEpoch || (cep === bestEpoch && c.tid > best.tid)) {
-            best = c;
-            bestReply = r;
-            bestEpoch = cep;
-          }
-        }
-        ep = bestEpoch;
+      let bestTid = 0;
+      if (best) {
+        bestTid = best.tid;
+        const bestReply = best.replies > 0 ? (st.lastReplyCache.get(`${route.active.circle}:${best.tid}:${best.replies}`) || null) : null;
         const dec = best.hidden ? { text: '[hidden]' } : await e2eDecrypt(str(best.title), route.active.circle, best.author, 'title');
         if (!isGen(gen)) return;
         lastHtml = formatBoardLatestHtml(route.prefix, best, dec.text, bestReply);
       }
-      bItems.push({
-        idx: i,
-        ep,
-        html: `<tr class="${cat === i ? 'active-board' : ''}" data-board-row="${i}" data-board-epoch="${ep}">
+      bItems.push(`<tr class="${cat === i ? 'active-board' : ''}" data-board-row="${i}">
         <td class="board-name"><a href="${esc(routeHref(`${route.prefix}/c/${i}`))}">${esc(cats[i])}</a><div class="board-mobile-count">${cnt} ${cnt === 1 ? 'topic' : 'topics'}</div></td>
         <td class="num col-hide-sm">${cnt}</td>
-        <td data-board-latest="${i}">${lastHtml}</td>
-      </tr>`
-      });
+        <td data-board-latest="${i}"${bestTid ? ` data-board-tid="${bestTid}"` : ''}>${lastHtml}</td>
+      </tr>`);
     }
-    bItems.sort((a, b) => (b.ep - a.ep) || (a.idx - b.idx));
     const boardsBlock = `
       <div class="cat-bar">
         <span>Boards</span>
@@ -4254,7 +4340,7 @@
       </div>
       <div class="table-wrap"><table class="board boards-table">
         <thead><tr><th>Board</th><th class="num col-hide-sm">Topics</th><th>Latest Activity</th></tr></thead>
-        <tbody id="boards-tbody">${bItems.map((x) => x.html).join('')}</tbody>
+        <tbody id="boards-tbody">${bItems.join('')}</tbody>
       </table></div>`;
 
     const crumbs = cat >= 0
@@ -4317,12 +4403,14 @@
   async function renderThread(route, tid, gen = navGen) {
     const app = $('app');
     const m = route.active.meta;
-    const th = normThread(await view(route.active.circle, 'get_thread', [tid]));
-    if (!isGen(gen)) return;
-    if (!th) { app.innerHTML = '<div class="box">Topic not found in this circle.</div>'; return; }
     const offset = route.offset > 0 ? route.offset : (route.page - 1) * 50;
-    const rpRaw = await view(route.active.circle, 'get_replies', [tid, offset, 50]);
+    const [thRaw, rpRaw] = await Promise.all([
+      view(route.active.circle, 'get_thread', [tid]),
+      view(route.active.circle, 'get_replies', [tid, offset, 50]).catch(() => null)
+    ]);
     if (!isGen(gen)) return;
+    const th = normThread(thRaw);
+    if (!th) { app.innerHTML = '<div class="box">Topic not found in this circle.</div>'; return; }
     const rpTotal = Math.max(0, num(rpRaw?.total));
     const rpNext = Math.max(0, num(rpRaw?.next_offset));
     const replies = Array.isArray(rpRaw?.replies) ? rpRaw.replies.map(normReply).filter(Boolean) : [];
@@ -4532,7 +4620,9 @@
             label: `${delta > 0 ? 'upvote' : 'downvote'} ${tt === 0 ? `topic #${vTid}` : `reply #${seq}`}`,
             actionKey: `vote:${tt}:${vTid}:${seq}:${delta}`,
             markerSel: `button[data-act="vote"][data-tt="${tt}"][data-tid="${vTid}"][data-seq="${seq}"][data-delta="${delta}"]`,
-            markerText: delta > 0 ? 'staged ▲' : 'staged ▼'
+            markerSigning: 'signing',
+            markerPending: 'pending',
+            markerRefreshing: 'updating'
           });
         } else if (act === 'tip-toggle') {
           const k = `${btn.getAttribute('data-tt')}:${btn.getAttribute('data-tid')}:${btn.getAttribute('data-seq')}`;
@@ -5468,7 +5558,7 @@
           <label class="field-label" for="ln-mode">Privacy Mode</label>
           <select id="ln-mode" class="input">
             <option value="public">public forum</option>
-            <option value="encrypted">private encrypted group (passphrase)</option>
+            <option value="encrypted">private group (passphrase)</option>
             <option value="sealed">sealed circle (webcli)</option>
           </select>
           <div id="ln-mode-desc" class="muted"></div>
@@ -6419,7 +6509,7 @@
       app.onclick = null;
       app.oninput = null;
       if (isNewNav && !hasHashTarget) window.scrollTo(0, 0);
-      if (!isSyncRoute && (!st.usingSnapshot || isNewNav || restoreScrollY !== null)) {
+      if (!isSyncRoute && (!st.usingSnapshot || isNewNav || (restoreScrollY !== null && !opts.isBoot))) {
         const lbl = routePendingLabel(route);
         app.innerHTML = `<div class="cat-bar"><span>${esc(lbl)}</span><span>loading</span></div><div class="box muted pending-box">loading ${esc(lbl)}...</div>`;
         normalizeCase(app);
@@ -6498,20 +6588,22 @@
   }
 
   let scrollSaveTimer = null;
+  function saveScroll() {
+    clearTimeout(scrollSaveTimer);
+    scrollSaveTimer = null;
+    if (!st.bootReady || document.body.classList.contains('modal-open') || document.querySelector('#app .pending-box')) return;
+    try { history.replaceState({ ...(history.state || {}), scrollY: window.scrollY }, ''); } catch (_) {}
+  }
   window.addEventListener('scroll', () => {
-    if (scrollSaveTimer) return;
-    scrollSaveTimer = setTimeout(() => {
-      scrollSaveTimer = null;
-      try {
-        history.replaceState({ ...(history.state || {}), scrollY: window.scrollY }, '');
-      } catch (_) {}
-    }, 200);
+    if (!scrollSaveTimer) scrollSaveTimer = setTimeout(saveScroll, 200);
   }, { passive: true });
+  window.addEventListener('pagehide', () => {
+    saveScroll();
+    if (snapSaveTimer) flushSnapSave();
+  });
 
   function navTo(href) {
-    try {
-      history.replaceState({ ...(history.state || {}), scrollY: window.scrollY }, '');
-    } catch (_) {}
+    saveScroll();
     history.pushState({ scrollY: 0 }, '', href);
     if (!st.bootReady) {
       st.pendingNav = { href, isNewNav: true, restoreScrollY: null };
@@ -6543,7 +6635,6 @@
     const q = $('search-input').value.trim();
     const href = routeHref('/search', { q });
     if (!st.bootReady) {
-      try { history.replaceState({ ...(history.state || {}), scrollY: window.scrollY }, ''); } catch (_) {}
       history.pushState({ scrollY: 0 }, '', href);
       st.pendingNav = { href, isNewNav: true, restoreScrollY: null };
       $('app').innerHTML = `<div class="cat-bar"><span>search: ${esc(q)}</span><span>queued</span></div><div class="box muted pending-box">connecting to RPC, search queued...</div>`;
@@ -6645,44 +6736,73 @@
     }
     bootInFlight = true;
     try {
-      const [res, vRes] = await Promise.all([
-        fetch('/forum.config.json'),
-        fetch('/version.json').catch(() => null)
-      ]);
-      if (!res.ok) throw new Error(`config http ${res.status}`);
-      st.cfg = await res.json();
-      if (vRes && vRes.ok) st.ver = await vRes.json().catch(() => null);
-      applyTheme();
       const qCircle = new URLSearchParams(location.search).get('c') || '';
-      if (qCircle && CIRCLE_RE.test(qCircle)) {
-        st.customCircle = qCircle;
-        st.rootCircle = qCircle;
-      } else {
-        st.rootCircle = st.cfg.root_circle;
-      }
-      loadPersistentCaches();
-      await restoreSession();
-      try {
-        const snap = JSON.parse(localStorage.getItem(snapStoreKey()) || 'null');
-        if (
-          snap &&
-          Array.isArray(snap.shards) &&
-          snap.shards.length &&
-          snap.shards[0]?.circle === st.rootCircle &&
-          snap.shards.every((s) => num(s?.meta?.privacy_mode) === 0)
-        ) {
-          st.shards = snap.shards;
-          for (const s of st.shards) st.circleFp.set(s.circle, metaFingerprint(s.meta));
-          st.active = st.shards[st.shards.length - 1];
-          st.liveFp = metaFingerprint(st.active?.meta);
-          st.usingSnapshot = true;
+      const applyRoot = () => {
+        if (qCircle && CIRCLE_RE.test(qCircle)) {
+          st.customCircle = qCircle;
+          st.rootCircle = qCircle;
+        } else {
+          st.customCircle = '';
+          st.rootCircle = st.cfg.root_circle;
         }
-      } catch (_) {}
+      };
+      const loadPublicSnap = () => {
+        try {
+          const snap = JSON.parse(localStorage.getItem(snapStoreKey()) || 'null');
+          if (
+            snap &&
+            Array.isArray(snap.shards) &&
+            snap.shards.length &&
+            snap.shards[0]?.circle === st.rootCircle &&
+            snap.shards.every((s) => num(s?.meta?.privacy_mode) === 0)
+          ) {
+            st.shards = snap.shards;
+            for (const s of st.shards) st.circleFp.set(s.circle, metaFingerprint(s.meta));
+            st.active = st.shards[st.shards.length - 1];
+            st.liveFp = metaFingerprint(st.active?.meta);
+            st.usingSnapshot = true;
+            return true;
+          }
+        } catch (_) {}
+        return false;
+      };
+
+      let usedBootCache = false;
+      if (!isManual) {
+        const cachedBoot = loadBootCache();
+        if (cachedBoot) {
+          st.cfg = cachedBoot.cfg;
+          st.ver = cachedBoot.ver;
+          applyTheme();
+          applyRoot();
+          if (loadPublicSnap()) {
+            loadPersistentCaches();
+            usedBootCache = true;
+          }
+        }
+      }
+
+      if (!usedBootCache) {
+        const [res, vRes] = await Promise.all([
+          fetch('/forum.config.json'),
+          fetch('/version.json').catch(() => null)
+        ]);
+        if (!res.ok) throw new Error(`config http ${res.status}`);
+        st.cfg = await res.json();
+        if (vRes && vRes.ok) st.ver = await vRes.json().catch(() => null);
+        saveBootCache();
+        applyTheme();
+        applyRoot();
+        loadPersistentCaches();
+        loadPublicSnap();
+      }
+
+      if (hasStoredSession()) await restoreSession();
 
       const consumePending = () => {
         const pNav = st.pendingNav;
         st.pendingNav = null;
-        return pNav ? { isNewNav: pNav.isNewNav, restoreScrollY: pNav.restoreScrollY } : {};
+        return { ...(pNav || { restoreScrollY: history.state?.scrollY || null }), isBoot: true };
       };
 
       if (st.usingSnapshot) {
@@ -6698,6 +6818,24 @@
         (async () => {
           st.liveBusy = true;
           try {
+            if (usedBootCache) {
+              const [res, vRes] = await Promise.all([
+                fetch('/forum.config.json').catch(() => null),
+                fetch('/version.json').catch(() => null)
+              ]);
+              if (res && res.ok) {
+                const freshCfg = await res.json().catch(() => null);
+                if (freshCfg && typeof freshCfg === 'object' && CIRCLE_RE.test(freshCfg.root_circle || '')) {
+                  const prevRoot = st.rootCircle;
+                  st.cfg = freshCfg;
+                  applyTheme();
+                  applyRoot();
+                  if (st.rootCircle !== prevRoot) evictCircleViews();
+                }
+              }
+              if (vRes && vRes.ok) st.ver = await vRes.json().catch(() => st.ver);
+              saveBootCache();
+            }
             const prevFp = st.liveFp;
             await walkShards(true);
             st.active = st.shards[st.shards.length - 1];
@@ -6711,9 +6849,6 @@
             } else {
               const curRoute = parseRoute();
               if (curRoute) renderChrome(curRoute);
-            }
-            if (st.account.signedIn) {
-              getRuntimeVersion().then(() => resolveFee('circle_call', 10000)).catch(() => {});
             }
           } catch (_) {
             flashBanner('tx-banner', 'RPC busy, showing cached snapshot while reconnecting in background...');
@@ -6734,9 +6869,6 @@
           const pm = st.pendingModal;
           st.pendingModal = null;
           openAccountModal(pm);
-        }
-        if (st.account.signedIn) {
-          getRuntimeVersion().then(() => resolveFee('circle_call', 10000)).catch(() => {});
         }
       }
     } catch (err) {

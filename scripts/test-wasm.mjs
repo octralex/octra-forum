@@ -674,10 +674,14 @@ test('CSP origins in mirror/_headers and mirror/index.html match mirror/forum.co
   assert.ok(css.includes('summary.field-label { display: list-item;'), 'style.css must preserve native disclosure arrows on details summaries');
   assert.ok(css.includes('.board-filters'), 'style.css must define equal-width mobile board filter grid');
   assert.ok(css.includes('.acct-btn-name') && css.includes('.acct-btn-bal'), 'style.css must keep signed-in header balance visible and truncate long handles without overflow');
+  assert.ok(css.includes('text-wrap: balance') && css.includes('.post-actions-mod:has(> :nth-child(2):last-child)') && css.includes('table.users-table-mod, .users-table-mod thead'), 'style.css must include narrow-screen nav, post-action, and admin users rules');
+  assert.ok(css.includes('.toast-dock') && css.includes('button[data-act="vote"] { min-width:'), 'style.css must render status toasts without shifting layout and stabilize vote button width');
   assert.ok(!/\/\*[\s\S]*?\*\//.test(css), 'style.css must not contain CSS comments');
   const appJs = fs.readFileSync(path.join(ROOT, 'mirror', 'assets', 'app.js'), 'utf8');
   assert.ok(appJs.includes('let navGen = 0;') && appJs.includes('if (!isGen(gen)) return;'), 'app.js must guard async renders with monotonic navGen');
   assert.ok(!appJs.includes('sortTopicRows(') && !appJs.includes('sortBoardRows('), 'app.js must not reorder visible rows during background hydration');
+  assert.ok(appJs.includes('Number.isFinite(quote.price) && quote.price > 0') && appJs.includes('history.state?.scrollY'), 'app.js must preserve fractional oracle prices and restore scroll on reload');
+  assert.ok(appJs.includes('BOOT_STORE_KEY') && appJs.includes('flushSnapSave()') && appJs.includes("item.status = 'refreshing'"), 'app.js must warm-boot without loading flash and distinguish receipt confirmation from score repaint');
   assert.ok(appJs.includes('bootClient(') && appJs.includes('boot-retry-btn'), 'app.js must provide retryable boot recovery');
   assert.ok(appJs.includes('activateModal(') && appJs.includes("e.key === 'Escape'") && appJs.includes("setAttribute('inert', '')") && appJs.includes('details:not([open])'), 'app.js must trap modal focus across closed details, mark background inert, and handle Escape');
 });

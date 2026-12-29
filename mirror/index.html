@@ -6,8 +6,8 @@
   <meta name="color-scheme" content="light dark">
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; connect-src 'self' https://octra.network; object-src 'none'; base-uri 'none'; form-action 'self'">
   <title>octra forum</title>
-  <link rel="stylesheet" href="/assets/style.css?v=a0291859">
-  <link rel="preload" as="script" href="/assets/app.js?v=27ba7776">
+  <link rel="stylesheet" href="/assets/style.css?v=e4e5de05">
+  <link rel="preload" as="script" href="/assets/app.js?v=33a40e13">
   <meta name="description" content="community discussions stored directly onchain on the octra network.">
   <meta name="theme-color" content="#243f6b">
   <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#16263f">
@@ -46,13 +46,15 @@
       </div>
       <nav id="forum-nav" class="forum-nav"><div class="nav-links"><a href="/" class="active">board index</a><a href="/users">users</a><a href="/mod">moderation</a><a href="/circles">circles</a><a href="/faq">FAQ</a></div></nav>
     </header>
-    <div id="stats-strip" class="stats-strip"><span class="stats-left">loading onchain state...</span><span class="stats-right"><span class="mono nowrap">mainnet</span></span></div>
+    <div id="stats-strip" class="stats-strip"><span class="stats-left pending-boot">loading onchain state...</span><span class="stats-right"><span class="mono nowrap">mainnet</span></span></div>
     <div id="e2e-banner" class="banner hidden"></div>
     <div id="shard-banner" class="banner hidden"></div>
-    <div id="tx-banner" class="banner sticky-banner hidden"></div>
-    <div id="stage-bar" class="stage-bar sticky-banner hidden" aria-live="polite"></div>
-    <main id="app"><div class="cat-bar"><span>loading forum</span><span>connecting</span></div><div class="box muted pending-box">connecting to RPC...</div></main>
+    <main id="app"><div class="pending-boot"><div class="cat-bar"><span>loading forum</span><span>connecting</span></div><div class="box muted pending-box">connecting to RPC...</div></div></main>
     <footer id="forum-footer" class="forum-footer"></footer>
+    <div class="toast-dock">
+      <div id="tx-banner" class="banner sticky-banner hidden" role="status" aria-live="polite"></div>
+      <div id="stage-bar" class="stage-bar sticky-banner hidden" role="status" aria-live="polite"></div>
+    </div>
   </div>
 
   <div id="wallet-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="wm-title">
@@ -75,6 +77,6 @@
     </div>
   </div>
 
-  <script src="/assets/app.js?v=27ba7776"></script>
+  <script src="/assets/app.js?v=33a40e13"></script>
 </body>
 </html>
