@@ -466,6 +466,7 @@ table.post-table.nested-reply { margin-left: 24px; width: calc(100% - 24px); bor
   table.topics-table th:nth-child(4), table.topics-table td:nth-child(4):not([colspan]) { display: none; }
   table.topics-table th:nth-child(5), table.topics-table td:nth-child(5) { width: 108px; }
   table.topics-table td[colspan] { width: auto; text-align: left; }
+  table.topics-table.is-empty thead { display: none; }
   table.users-table:not(.users-table-mod) { table-layout: fixed; }
   table.users-table:not(.users-table-mod) th.col-weight,
   table.users-table:not(.users-table-mod) td.col-weight { width: 102px; text-align: right; }

@@ -4285,7 +4285,7 @@
           <span class="muted">${eff ? `posting as ${st.account.handle ? '@' + esc(st.account.handle) : esc(shortAddr(eff))}` : 'sign in or register to publish'}</span>
         </div>
       </div>
-      <div class="table-wrap"><table class="board topics-table">
+      <div class="table-wrap"><table class="board topics-table${threads.length ? '' : ' is-empty'}">
         <thead><tr><th class="num">ID</th><th>Topic</th><th class="num">Replies</th><th class="num">Score</th><th class="num">Last Activity</th></tr></thead>
         <tbody id="topics-tbody">${rowsHtml}</tbody>
       </table></div>
@@ -4943,7 +4943,7 @@
     if (!isGen(gen)) return;
     $('app').innerHTML = `
       <div class="cat-bar"><span>Search: ${esc(q)}</span><span>${hits.length} matches (${scope} in Circle #${route.active.index})</span></div>
-      <div class="table-wrap"><table class="board topics-table"><thead><tr><th class="num">ID</th><th>Topic</th><th class="num">Replies</th><th class="num">Score</th><th class="num">Last Activity</th></tr></thead>
+      <div class="table-wrap"><table class="board topics-table${hits.length ? '' : ' is-empty'}"><thead><tr><th class="num">ID</th><th>Topic</th><th class="num">Replies</th><th class="num">Score</th><th class="num">Last Activity</th></tr></thead>
       <tbody id="topics-tbody">${rowsHtml}</tbody></table></div>`;
     ensureUserDir(route.active.circle).then(() => {
       if (!isGen(gen)) return;
