@@ -3,6 +3,7 @@
 Minimalist, open-source, linked-circle discussion forum built as a single `wasm_v1` Circle program with zero external dependencies.
 
 - **Single onchain Circle**: program logic, indexed boards, packed KV state, onchain UI, encrypted account vaults, and media assets live under one Circle ID
+- **Recent activity** in `forum-wasm/2.9` determines board and topic order. Pinned topics come first. The latest visible reply or opening post determines recency. On older programs, the mirror applies page-level ordering on the next visit after all reply checks finish.
 - **Persistent in-circle forum accounts (zero downloads)**: register a username + strong passphrase (`12+` chars) right on the web client, fund your persistent account once from a self-custody wallet, and sign in from any browser or device
 - **Combined balance transparency**: linked self-custody wallet balances are shown as informational context only (votes are 1 account = 1 vote, not balance-weighted), while your forum balance stays withdrawable back to any self-custody wallet anytime
 - **Native onchain image uploads**: attach or paste images directly in topics and replies, auto-compressed to the admin-configured `max_media_kb` ceiling in the browser (EXIF/GPS stripped) and stored natively inside the Circle (`put_media` / `get_media`)
@@ -10,14 +11,14 @@ Minimalist, open-source, linked-circle discussion forum built as a single `wasm_
 - **Staged linked-circle rollover**: owner-only `spawn_next` -> `init` (atomically enters `read_only` lock) -> UI upload -> `import_user` (migrates roles, bans, allowlists, profiles, handles, and vaults) -> `seal_next` (archives parent) -> exact reconciliation & parity check -> `set_policy` (lifts lock, safely resumable via `--next` without reverting a completed live circle)
 - **Onchain anti-spam & moderation**: configurable registration/post cooldowns, reputation minimums, read-only & registration-pause switches, author-only post edits, logged mod actions, and archived-circle hide/ban moderation
 - **Native tipping**: `tip` validates and executes `oct_transfer` atomically before mutating tip totals, with explicit client-side confirmation
-- **Zero dependencies**: `#![no_std]` Rust WASM program (0 crates, ~26.9 KB), static browser web client (0 build tools, 0 backend), Node 20+ ESM CLI (0 npm packages), and built-in `node:test` WASM test suite (`scripts/test-wasm.mjs`)
+- **Zero dependencies**: `#![no_std]` Rust WASM program (0 crates, under 28 KB), static browser web client (0 build tools, 0 backend), Node 20+ ESM CLI (0 npm packages), and built-in `node:test` WASM test suite (`scripts/test-wasm.mjs`)
 - **Agent friendly**: direct `circle_view` JSON-RPC reads (`get_boards`, `get_threads`, bounded `get_replies`), `/llms.txt`, `/agent.json`, and `/version.json`
 
 ## Repository Layout
 
 ```
 program/    wasm_v1 forum program (#![no_std] Rust, 0 crates, Cargo.lock pinned)
-dist/       Prebuilt forum.wasm artifact (~26.9 KB)
+dist/       Prebuilt forum.wasm artifact (under 28 KB)
 mirror/     Stateless interactive web client and mirror (root-path static host / Cloudflare Pages)
 circle/     Self-contained onchain Circle UI (oct://<circle_id>/index.html)
 webcli/     Optional drop-in webcli App (forum.html / forum.js / sign.html / sign.js)

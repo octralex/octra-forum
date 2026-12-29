@@ -1,6 +1,6 @@
 {
   "name": "octra-forum",
-  "version": "2.8.0",
+  "version": "2.9.0",
   "runtime": "wasm_v1",
   "license": "MIT",
   "config_url": "/forum.config.json",

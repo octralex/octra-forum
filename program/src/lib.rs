@@ -835,15 +835,6 @@ fn append_cat_index(cat: u32, tid: u32) -> bool {
     k_num(b'C', cat); k_put_u32(idx + 1)
 }
 
-#[inline(never)]
-fn cat_tid_at(cat: u32, idx: u32) -> u32 {
-    k_pair(b'c', cat, idx / CAT_BUCKET);
-    let mut ok_k = false;
-    let raw = k_get_sl(&mut ok_k);
-    let off = (idx % CAT_BUCKET) as usize * 4;
-    if ok_k && off + 4 <= sl_len(raw) { unsafe { ptr::read_unaligned(sl_ptr(raw).add(off) as *const u32) } } else { 0 }
-}
-
 #[derive(Copy, Clone)]
 struct Policy {
     reg_cd: u32, post_cd: u32, min_rep_topic: i32, min_rep_media: i32,
@@ -1243,20 +1234,33 @@ fn w_user_json(addr: Sl, u: &User) {
 }
 
 #[inline(never)]
-fn w_thread_json(preview: bool) {
+fn w_thread_json(preview: bool, board: bool) {
     let t = thr_mut();
     let au = unsafe { &mut *ptr::addr_of_mut!(USR2) };
     load_user_into(t.author, au);
-    let body = if preview {
-        if meta_mut().privacy_mode == 1 { EMPTY } else { utf8_prefix(t.body, 256) }
-    } else { t.body };
     w_u8(b'{');
-    w_j32(c"tid".as_ptr(), t.tid); w_j32(c"cat".as_ptr(), t.cat as u32);
-    w_js(c"author".as_ptr(), t.author); w_js(c"author_name".as_ptr(), au.name); w_j32(c"author_role".as_ptr(), au.role as u32);
-    w_ju(c"created".as_ptr(), t.created); w_ju(c"edited".as_ptr(), t.edited);
-    w_jb(c"locked".as_ptr(), (t.flags & 1) != 0); w_jb(c"pinned".as_ptr(), (t.flags & 2) != 0); w_jb(c"hidden".as_ptr(), (t.flags & 4) != 0);
-    w_ji(c"score".as_ptr(), t.score); w_ju(c"tips".as_ptr(), t.tips); w_j32(c"replies".as_ptr(), t.replies);
-    w_js(c"title".as_ptr(), t.title); w_js(c"body".as_ptr(), body); w_js(c"media".as_ptr(), t.media);
+    w_j32(c"tid".as_ptr(), t.tid); w_js(c"title".as_ptr(), t.title);
+    w_js(c"author".as_ptr(), t.author); w_js(c"author_name".as_ptr(), au.name);
+    w_ju(c"created".as_ptr(), t.created); w_jb(c"hidden".as_ptr(), (t.flags & 4) != 0);
+    w_j32(c"replies".as_ptr(), t.replies);
+    if !board {
+        let body = if preview {
+            if meta_mut().privacy_mode == 1 { EMPTY } else { utf8_prefix(t.body, 256) }
+        } else { t.body };
+        w_j32(c"cat".as_ptr(), t.cat as u32); w_j32(c"author_role".as_ptr(), au.role as u32);
+        w_ju(c"edited".as_ptr(), t.edited);
+        w_jb(c"locked".as_ptr(), (t.flags & 1) != 0); w_jb(c"pinned".as_ptr(), (t.flags & 2) != 0);
+        w_ji(c"score".as_ptr(), t.score); w_ju(c"tips".as_ptr(), t.tips);
+        w_js(c"body".as_ptr(), body); w_js(c"media".as_ptr(), t.media);
+    }
+    if preview {
+        let (created, author, seq) = last_activity(t);
+        if seq > 0 { load_user_into(author, au); }
+        w_jk(c"last_activity".as_ptr()); w_u8(b'{');
+        w_ju(c"created".as_ptr(), created); w_j32(c"seq".as_ptr(), seq);
+        w_js(c"author".as_ptr(), author); w_js(c"author_name".as_ptr(), au.name);
+        w_u8(b'}');
+    }
     w_u8(b'}');
 }
 
@@ -1971,7 +1975,7 @@ fn handle_query() {
             load_policy();
             let p = pol_mut();
             w_jopen();
-            w_js(c"version".as_ptr(), c_sl(c"forum-wasm/2.8".as_ptr()));
+            w_js(c"version".as_ptr(), c_sl(c"forum-wasm/2.9".as_ptr()));
             w_jb(c"initialized".as_ptr(), m.initialized); w_jb(c"archived".as_ptr(), m.archived);
             w_j32(c"shard_index".as_ptr(), m.shard_index);
             w_js(c"owner".as_ptr(), m.owner); w_js(c"title".as_ptr(), m.title); w_js(c"description".as_ptr(), m.desc);
@@ -2028,7 +2032,7 @@ fn handle_query() {
         3 => {
             let tid = p_u32(0); if !ok() { return; }
             if !load_thread(tid) { write_s(c_sl(c"null".as_ptr())); return; }
-            w_new(); w_thread_json(false); write_w();
+            w_new(); w_thread_json(false, false); write_w();
         }
 
         4 => query_threads(),
@@ -2142,65 +2146,123 @@ fn handle_query() {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Rank {
+    epoch: u64, tid: u32, pin: u16, cat: u16,
+}
+
+const EMPTY_RANK: Rank = Rank { epoch: 0, tid: 0, pin: 0, cat: 0 };
+
+#[inline(never)]
+fn last_activity(t: &Thread) -> (u64, Sl, u32) {
+    let mut end = t.replies;
+    while end > 0 {
+        let b = (end - 1) / REPLY_BUCKET;
+        let n = load_replies_bucket(t.tid, b);
+        if n < 0 { break; }
+        for r in replies_slice(n as usize).iter().rev() {
+            if !r.hidden && r.seq <= end { return (r.created, r.author, r.seq); }
+        }
+        end = b * REPLY_BUCKET;
+    }
+    (t.created, t.author, 0)
+}
+
+#[inline(never)]
+fn newer(a: &Rank, b: &Rank) -> bool {
+    if a.pin != b.pin { return a.pin > b.pin; }
+    if a.epoch != b.epoch { return a.epoch > b.epoch; }
+    if a.tid != b.tid { return a.tid > b.tid; }
+    a.cat < b.cat
+}
+
+#[inline(never)]
+fn sift(rows: &mut [Rank], mut i: usize) {
+    while i < rows.len() / 2 {
+        let mut j = 2 * i + 1;
+        if j + 1 < rows.len() && newer(&rows[j + 1], &rows[j]) { j += 1; }
+        if !newer(&rows[j], &rows[i]) { break; }
+        rows.swap(i, j);
+        i = j;
+    }
+}
+
+#[inline(never)]
+fn heap(rows: &mut [Rank]) {
+    for i in (0..rows.len() / 2).rev() { sift(rows, i); }
+}
+
+#[inline(never)]
+fn pop(rows: &mut [Rank]) -> Rank {
+    let last = rows.len() - 1;
+    let top = rows[0];
+    rows[0] = rows[last];
+    sift(&mut rows[..last], 0);
+    top
+}
+
+#[inline(never)]
+fn ranked(cat: i64, total: u32, board: bool) -> &'static mut [Rank] {
+    let mut pins = [0u32; 16];
+    let pcnt = if board { 0 } else { load_pins(&mut pins) };
+    let cap = if board { 1 } else { total as usize };
+    let rows = bump_alloc(cap.checked_mul(core::mem::size_of::<Rank>()).unwrap()) as *mut Rank;
+    let mut count = 0;
+    let mut bucket = EMPTY;
+    for i in 0..total {
+        let tid = if cat < 0 { i + 1 } else {
+            if i % CAT_BUCKET == 0 {
+                k_pair(b'c', cat as u32, i / CAT_BUCKET);
+                let mut found = false;
+                bucket = k_get_sl(&mut found);
+            }
+            let off = (i % CAT_BUCKET) as usize * 4;
+            if off + 4 > sl_len(bucket) { continue; }
+            unsafe { ptr::read_unaligned(sl_ptr(bucket).add(off) as *const u32) }
+        };
+        let mark = unsafe { HEAP_POS };
+        if load_thread(tid) {
+            let t = thr_mut();
+            let mut pin = 0;
+            if t.flags & 2 != 0 {
+                for j in 0..pcnt { if pins[j] == tid { pin = j as u16 + 1; } }
+            }
+            let r = Rank { epoch: last_activity(t).0, tid, pin, cat: t.cat };
+            if !board || count == 0 {
+                unsafe { rows.add(count).write(r); }
+                count += 1;
+            } else if newer(&r, unsafe { &*rows }) {
+                unsafe { rows.write(r); }
+            }
+        }
+        unsafe { HEAP_POS = mark; }
+    }
+    let out = unsafe { slice::from_raw_parts_mut(rows, count) };
+    heap(out);
+    out
+}
+
 #[inline(never)]
 fn query_threads() {
     let m = meta_mut();
     let (cat, page, limit) = (p_opt_i64(0, -1), p_opt_u32(1, 1).max(1), p_opt_u32(2, 20).clamp(1, 25));
-    let mut pins = [0u32; 16];
-    let pcnt = load_pins(&mut pins);
-    let mut ids = [0u32; 25];
-    let mut id_cnt = 0usize;
-    let total: u32 = if cat < 0 { m.thread_count } else { cat_index_count(cat as u32) };
-
-    if let Some(start) = (page - 1).checked_mul(limit) {
-        if start < total {
-            let pp = pins.as_ptr();
-            let ip = ids.as_mut_ptr();
-            let mut seen = 0u32;
-            let lim = limit as usize;
-            let mut pi = pcnt;
-            while pi > 0 && id_cnt < lim {
-                pi -= 1;
-                let pid = unsafe { *pp.add(pi) };
-                if pid < 1 || pid > m.thread_count { continue; }
-                if cat >= 0 && (!load_thread(pid) || thr_mut().cat != cat as u16) { continue; }
-                if seen >= start { unsafe { *ip.add(id_cnt) = pid; } id_cnt += 1; }
-                seen += 1;
-            }
-            let mut cur_b = u32::MAX;
-            let mut cur_raw = EMPTY;
-            let mut idx = total;
-            while idx > 0 && id_cnt < lim {
-                idx -= 1;
-                let tid = if cat < 0 {
-                    idx + 1
-                } else {
-                    let b = idx / CAT_BUCKET;
-                    if b != cur_b { cur_b = b; k_pair(b'c', cat as u32, b); let mut ok_k = false; cur_raw = k_get_sl(&mut ok_k); }
-                    let off = (idx % CAT_BUCKET) as usize * 4;
-                    if off + 4 <= sl_len(cur_raw) { unsafe { ptr::read_unaligned(sl_ptr(cur_raw).add(off) as *const u32) } } else { 0 }
-                };
-                if tid == 0 { continue; }
-                let mut is_pin = false; let mut j = 0;
-                while j < pcnt { if unsafe { *pp.add(j) } == tid { is_pin = true; break; } j += 1; }
-                if !is_pin {
-                    if seen >= start { unsafe { *ip.add(id_cnt) = tid; } id_cnt += 1; }
-                    seen += 1;
-                }
-            }
-        }
-    }
-
+    let total = if cat < 0 { m.thread_count } else { cat_index_count(cat as u32) };
     w_jopen();
     w_j32(c"shard_index".as_ptr(), m.shard_index); w_j32(c"total".as_ptr(), total);
     w_j32(c"page".as_ptr(), page); w_j32(c"limit".as_ptr(), limit);
     w_jk(c"threads".as_ptr()); w_u8(b'[');
-    let mut first = true; let mut k = 0;
-    while k < id_cnt {
-        if load_thread(unsafe { *ids.as_ptr().add(k) }) {
-            if !first { w_u8(b','); } first = false; w_thread_json(true);
+    let start = (page - 1).saturating_mul(limit);
+    if start < total {
+        let rows = ranked(cat, total, false);
+        let mut first = true;
+        for i in 0..rows.len().min(start.saturating_add(limit) as usize) {
+            let n = rows.len() - i;
+            let item = pop(&mut rows[..n]);
+            if i >= start as usize && load_thread(item.tid) {
+                if !first { w_u8(b','); }
+                first = false; w_thread_json(true, false);
+            }
         }
-        k += 1;
     }
     w_jarr_end();
 }
@@ -2208,33 +2270,34 @@ fn query_threads() {
 #[inline(never)]
 fn query_boards() {
     let m = meta_mut();
-    let au = unsafe { &mut *ptr::addr_of_mut!(USR2) };
+    let mut names = [EMPTY; 16];
+    let mut counts = [0; 16];
+    let mut boards = [EMPTY_RANK; 16];
+    let mut pos = 0; let mut n = 0;
+    while pos <= sl_len(m.cats) && n < 16 {
+        let name = next_part(m.cats, &mut pos, b'\n');
+        if sl_empty(name) { continue; }
+        names[n] = name;
+        counts[n] = cat_index_count(n as u32);
+        let top = ranked(n as i64, counts[n], true);
+        if !top.is_empty() { boards[n] = top[0]; }
+        boards[n].cat = n as u16;
+        n += 1;
+    }
+    heap(&mut boards[..n]);
     w_jopen();
     w_j32(c"shard_index".as_ptr(), m.shard_index);
     w_jk(c"boards".as_ptr()); w_u8(b'[');
-    let mut pos = 0; let mut ci = 0u32;
-    while pos <= sl_len(m.cats) {
-        let name = next_part(m.cats, &mut pos, b'\n');
-        if sl_empty(name) { continue; }
-        if ci > 0 { w_u8(b','); }
-        let cnt = cat_index_count(ci);
+    for i in 0..n {
+        if i > 0 { w_u8(b','); }
+        let row = pop(&mut boards[..n - i]);
+        let ci = row.cat as usize;
         w_u8(b'{');
-        w_j32(c"cat".as_ptr(), ci); w_js(c"name".as_ptr(), name); w_j32(c"count".as_ptr(), cnt);
+        w_j32(c"cat".as_ptr(), ci as u32); w_js(c"name".as_ptr(), names[ci]); w_j32(c"count".as_ptr(), counts[ci]);
         w_jk(c"latest".as_ptr());
-        let tid = if cnt > 0 { cat_tid_at(ci, cnt - 1) } else { 0 };
-        if tid > 0 && load_thread(tid) {
-            let t = thr_mut();
-            load_user_into(t.author, au);
-            w_u8(b'{');
-            w_j32(c"tid".as_ptr(), t.tid); w_js(c"title".as_ptr(), t.title);
-            w_js(c"author".as_ptr(), t.author); w_js(c"author_name".as_ptr(), au.name);
-            w_ju(c"created".as_ptr(), t.created); w_jb(c"hidden".as_ptr(), (t.flags & 4) != 0);
-            w_u8(b'}');
-        } else {
-            w_c(c"null".as_ptr());
-        }
+        if row.tid > 0 && load_thread(row.tid) { w_thread_json(true, true); }
+        else { w_c(c"null".as_ptr()); }
         w_u8(b'}');
-        ci += 1;
     }
     w_jarr_end();
 }

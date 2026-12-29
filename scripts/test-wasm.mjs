@@ -209,7 +209,7 @@ class MockHost {
   }
 }
 
-test('manifest includes v2.8 methods and binary stays ultra-compact', () => {
+test('manifest includes v2.9 methods and binary stays ultra-compact', () => {
   assert.ok(WASM_BYTES.length <= 28000, `wasm size ${WASM_BYTES.length} > 28000`);
   const m = new MockHost().manifest();
   const names = new Set(m.methods.map((x) => x.name));
@@ -328,7 +328,7 @@ test('index_boards clears removed and restored boards and supports chunked reind
   assert.equal(h.update(OWNER, 'index_boards', [1, 2]).code, 0);
   assert.equal(h.update(OWNER, 'index_boards', [3, 2]).code, 0);
   assert.equal(h.update(OWNER, 'set_config', ['Boards', '', 'General,Dev,Meta']).code, 0);
-  const b = h.viewJson('get_boards').boards;
+  const b = h.viewJson('get_boards').boards.sort((a, b) => a.cat - b.cat);
   assert.equal(b[0].count, 1);
   assert.equal(b[2].count, 2);
   const metaThreads = h.viewJson('get_threads', [2, 1, 20]).threads;
@@ -409,6 +409,8 @@ test('indexed boards beyond 400 threads, get_boards, UTF-8 preview, bounded repl
   }
   const boards = h.viewJson('get_boards');
   assert.equal(boards.boards.length, 3);
+  assert.deepEqual(boards.boards.map((b) => b.cat), [1, 0, 2]);
+  boards.boards.sort((a, b) => a.cat - b.cat);
   assert.equal(boards.boards[0].count, 10);
   assert.equal(boards.boards[0].latest.tid, 10);
   assert.equal(boards.boards[1].count, 420);
@@ -432,6 +434,67 @@ test('indexed boards beyond 400 threads, get_boards, UTF-8 preview, bounded repl
   const r2 = h.viewJson('get_replies', [1, r1.next_offset, 50]);
   assert.equal(r1.replies.length + r2.replies.length, 15);
   assert.equal(r2.next_offset, 0);
+});
+
+test('recent activity precedes pagination with pins first and board ids intact', () => {
+  const h = new MockHost();
+  assert.equal(h.update(OWNER, 'init', ['Forum', '', 'One,Two,Empty,Last']).code, 0);
+  assert.equal(h.update(BOB, 'set_profile', ['Bob', '']).code, 0);
+  for (let i = 1; i <= 70; i++) {
+    h.epoch++;
+    assert.equal(h.update(ALICE, 'create_thread', [i % 2, 'Topic ' + i, 'Body', '']).code, 0);
+  }
+  for (const id of [6, 10]) assert.equal(h.update(OWNER, 'mod_action', ['pin', id, 0, '']).code, 0);
+  for (const id of [4, 1]) {
+    h.epoch++;
+    assert.equal(h.update(BOB, 'create_reply', [id, 0, 'New reply', '']).code, 0);
+  }
+  const before = new Map(h.kv);
+  const expected = [10, 6, 1, 4];
+  for (let i = 70; i > 0; i--) if (!expected.includes(i)) expected.push(i);
+  for (const cat of [-1, 0, 1]) {
+    const order = expected.filter((id) => cat < 0 || id % 2 === cat);
+    const ids = [];
+    for (let page = 1; ids.length < order.length; page++) {
+      const data = h.viewJson('get_threads', [cat, page, 7]);
+      assert.equal(data.total, order.length);
+      assert.equal(data.threads.length, Math.min(7, order.length - ids.length));
+      ids.push(...data.threads.map((t) => t.tid));
+    }
+    assert.deepEqual(ids, order);
+  }
+  const { threads } = h.viewJson('get_threads', [-1, 1, 5]);
+  const last = { created: h.epoch, seq: 1, author: BOB, author_name: 'Bob' };
+  assert.deepEqual(threads[2].last_activity, last);
+  assert.deepEqual(threads[4].last_activity, { created: 1070, seq: 0, author: ALICE, author_name: '' });
+  const { boards } = h.viewJson('get_boards');
+  assert.deepEqual(boards.map((b) => [b.cat, b.name, b.latest?.tid]), [[1, 'Two', 1], [0, 'One', 4], [2, 'Empty', undefined], [3, 'Last', undefined]]);
+  assert.deepEqual(boards[0].latest.last_activity, last);
+  assert.equal(boards[0].latest.author, ALICE);
+  assert.deepEqual(h.kv, before);
+});
+
+test('activity skips hidden reply buckets and restores the opening post or newest visible reply', () => {
+  const h = new MockHost();
+  assert.equal(h.update(OWNER, 'init', ['Forum', '', 'One,Two']).code, 0);
+  assert.equal(h.update(ALICE, 'create_thread', [0, 'First', 'Body', '']).code, 0);
+  for (let i = 1; i <= 17; i++) {
+    h.epoch++;
+    assert.equal(h.update(BOB, 'create_reply', [1, 0, 'Reply', '']).code, 0);
+    if (i === 16) assert.equal(h.update(ALICE, 'create_thread', [1, 'Second', 'Body', '']).code, 0);
+  }
+  const list = () => h.viewJson('get_threads', [-1, 1, 25]).threads;
+  const boards = () => h.viewJson('get_boards').boards;
+  assert.equal(list()[0].last_activity.seq, 17);
+  assert.equal(boards()[0].cat, 0);
+  for (let i = 17; i >= 1; i--) {
+    assert.equal(h.update(OWNER, 'mod_action', ['hide', 1, i, '']).code, 0);
+    assert.equal(list()[1].last_activity.seq, i - 1);
+  }
+  assert.deepEqual(list()[1].last_activity, { created: 1000, seq: 0, author: ALICE, author_name: '' });
+  assert.deepEqual(boards().map((b) => b.cat), [1, 0]);
+  assert.equal(h.update(OWNER, 'mod_action', ['unhide', 1, 17, '']).code, 0);
+  assert.equal(boards()[0].latest.last_activity.seq, 17);
 });
 
 test('500 voters hash-sharded cleanly, flip and clear accurate', () => {
@@ -558,7 +621,7 @@ test('atomic successor read_only lock and exact rollover reconciliation', () => 
   const PARENT = mkAddr(500);
   assert.equal(h.update(OWNER, 'init', ['Child', 'Desc', 'General', PARENT, 2, 0, 1, '']).code, 0);
   const m = h.viewJson('get_meta');
-  assert.equal(m.version, 'forum-wasm/2.8');
+  assert.equal(m.version, 'forum-wasm/2.9');
   assert.equal(m.read_only, true);
   const hPub = new MockHost();
   assert.equal(hPub.update(OWNER, 'init', ['PubChild', 'Desc', 'General', PARENT, 2, 0, 0, '']).code, 0);
@@ -602,7 +665,7 @@ test('chunked index_boards blocks concurrent create_thread and prevents duplicat
   assert.equal(h.update(OWNER, 'index_boards', [3, 2]).code, 0);
   assert.equal(h.update(OWNER, 'set_config', ['Boards', '', 'General,Dev,Meta']).code, 0);
   assert.equal(h.update(OWNER, 'create_thread', [2, 'T4', 'AfterRebuild', '']).code, 0);
-  const b = h.viewJson('get_boards').boards;
+  const b = h.viewJson('get_boards').boards.sort((a, b) => a.cat - b.cat);
   assert.equal(b[0].count, 1);
   assert.equal(b[2].count, 3);
   const metaThreads = h.viewJson('get_threads', [2, 1, 20]).threads;

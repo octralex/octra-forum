@@ -97,7 +97,6 @@
     viewCache: new Map(),
     mediaCache: new Map(),
     circleFp: new Map(),
-    circleModCount: new Map(),
     circleFreshUntil: new Map(),
     circleMetaFetchedAt: new Map(),
     balCache: new Map(),
@@ -107,7 +106,6 @@
     acctCache: new Map(),
     txProofCache: new Map(),
     txDetailCache: new Map(),
-    lastReplyCache: new Map(),
     priceOracle: null,
     priceOracleAttemptTs: 0,
     userDir: null,
@@ -222,6 +220,7 @@
       score: num(t.score),
       tips: bigStr(t.tips),
       replies: Math.max(0, num(t.replies)),
+      last_activity: normReply(t.last_activity),
       title: str(t.title),
       body: str(t.body),
       media: str(t.media)
@@ -1108,7 +1107,6 @@
         for (const s of snap.shards) {
           const fp = metaFingerprint(s?.meta);
           if (s?.circle && fp) st.circleFp.set(s.circle, fp);
-          if (s?.circle) st.circleModCount.set(s.circle, num(s?.meta?.mod_count));
         }
         for (const [k, entry] of Object.entries(snap.views)) {
           if (entry && 'val' in entry) st.viewCache.set(k, { ts: num(entry.ts, now), fp: str(entry.fp), val: entry.val });
@@ -1125,13 +1123,6 @@
               safeName: str(h.safeName),
               ts: num(h.ts, now)
             });
-          }
-        }
-        if (snap.lastReplies && typeof snap.lastReplies === 'object') {
-          for (const [k, lr] of Object.entries(snap.lastReplies)) {
-            if (lr === null || (lr && typeof lr === 'object' && num(lr.created) > 0)) {
-              st.lastReplyCache.set(k, lr);
-            }
           }
         }
         if (snap.bios && typeof snap.bios === 'object') {
@@ -1201,10 +1192,6 @@
       for (const [addr, h] of Array.from(st.holderCache.entries()).slice(-200)) {
         holders[addr] = h;
       }
-      const lastReplies = {};
-      for (const [k, lr] of Array.from(st.lastReplyCache.entries()).slice(-120)) {
-        lastReplies[k] = lr ? { seq: lr.seq, author: lr.author, author_name: lr.author_name, created: lr.created } : null;
-      }
       const bios = {};
       for (const [addr, bio] of Array.from(st.bioCache.entries()).slice(-300)) {
         bios[addr] = bio;
@@ -1213,7 +1200,7 @@
       for (const [addr, h] of Array.from(st.handleCache.entries()).slice(-300)) {
         handles[addr] = h;
       }
-      localStorage.setItem(snapStoreKey(), JSON.stringify({ ts: Date.now(), shards: st.shards, views, holders, lastReplies, bios, handles, priceOracle: st.priceOracle }));
+      localStorage.setItem(snapStoreKey(), JSON.stringify({ ts: Date.now(), shards: st.shards, views, holders, bios, handles, priceOracle: st.priceOracle }));
     } catch (_) {}
   }
 
@@ -1222,12 +1209,11 @@
     snapSaveTimer = setTimeout(flushSnapSave, 500);
   }
 
-  function evictCircleViews(circle = '', clearLastReplies = false) {
+  function evictCircleViews(circle = '') {
     const until = Date.now() + 10000;
     if (!circle) {
       st.viewCache.clear();
       st.userDir = null;
-      if (clearLastReplies) st.lastReplyCache.clear();
       for (const s of st.shards) if (s?.circle) st.circleFreshUntil.set(s.circle, until);
       return;
     }
@@ -1237,11 +1223,6 @@
     const rPref = `raw:${circle}:`;
     for (const k of Array.from(st.viewCache.keys())) {
       if (k.startsWith(pref) || k.startsWith(rPref)) st.viewCache.delete(k);
-    }
-    if (clearLastReplies) {
-      for (const k of Array.from(st.lastReplyCache.keys())) {
-        if (k.startsWith(pref)) st.lastReplyCache.delete(k);
-      }
     }
   }
 
@@ -1437,10 +1418,7 @@
           if (rpcMeta.fetchedAt > 0) st.circleMetaFetchedAt.set(circle, rpcMeta.fetchedAt);
           const nm = normMeta(val);
           const nextFp = metaFingerprint(nm);
-          const prevMod = st.circleModCount.get(circle);
-          const modChanged = prevMod !== undefined && prevMod !== nm.mod_count;
-          if (fp && nextFp && fp !== nextFp) evictCircleViews(circle, modChanged);
-          st.circleModCount.set(circle, nm.mod_count);
+          if (fp && nextFp && fp !== nextFp) evictCircleViews(circle);
           if (nextFp) { st.circleFp.set(circle, nextFp); fp = nextFp; }
         }
         st.viewCache.set(key, { ts: Date.now(), fp, val });
@@ -1898,35 +1876,22 @@
     return CIRCLE_RE.test(addr || '') ? str(st.bioCache.get(addr)) : '';
   }
 
-  function shortBio(bio, max = 72) {
-    const s = str(bio).replace(/\s+/g, ' ').trim();
-    return s.length > max ? `${s.slice(0, max - 3).trimEnd()}...` : s;
-  }
-
   function renderAuthorBioHtml(addr) {
     const bio = getCachedBio(addr);
     return `<div class="author-bio${bio ? '' : ' hidden'}" data-author-bio="${esc(addr)}">${esc(bio)}</div>`;
   }
 
-  function renderTopicBioHtml(addr) {
-    const bio = getCachedBio(addr);
-    const sb = shortBio(bio);
-    return `<span class="topic-author-bio${sb ? '' : ' hidden'}" data-author-bio-short="${esc(addr)}"${bio ? ` title="${esc(bio)}"` : ''}>${esc(sb)}</span>`;
-  }
-
   function applyBioDom(rootEl, addr, bio) {
     const clean = lowerText(str(bio).trim());
-    const sb = shortBio(clean);
     for (const el of rootEl.querySelectorAll(`[data-author-bio="${addr}"]`)) {
       el.textContent = clean;
       el.classList.toggle('hidden', !clean);
     }
-    for (const el of rootEl.querySelectorAll(`[data-author-bio-short="${addr}"]`)) {
-      el.textContent = sb;
-      if (clean) el.setAttribute('title', clean);
-      else el.removeAttribute('title');
-      el.classList.toggle('hidden', !sb);
-    }
+  }
+
+  function hydrateListing(app, directory, batch, gen) {
+    directory.then(() => hydrateAuthors(app, null, gen)).catch(() => {});
+    if (batch) hydrateLastReplies(app, batch, gen).catch(() => {});
   }
 
   function hydratePostAuthors(app, circle, gen) {
@@ -1941,13 +1906,10 @@
 
   async function hydrateBios(rootEl, circle, gen = navGen) {
     if (!rootEl || !CIRCLE_RE.test(circle || '') || !isGen(gen)) return;
-    const nodes = [
-      ...rootEl.querySelectorAll('[data-author-bio]'),
-      ...rootEl.querySelectorAll('[data-author-bio-short]')
-    ];
+    const nodes = rootEl.querySelectorAll('[data-author-bio]');
     const missing = new Set();
     for (const n of nodes) {
-      const a = n.getAttribute('data-author-bio') || n.getAttribute('data-author-bio-short') || '';
+      const a = n.getAttribute('data-author-bio') || '';
       if (!CIRCLE_RE.test(a)) continue;
       if (st.bioCache.has(a)) {
         applyBioDom(rootEl, a, st.bioCache.get(a));
@@ -1981,8 +1943,9 @@
     const handle = cached?.handle || dirHandle;
     const label = cached?.safeName || (handle ? `@${handle}` : str(rawName));
     if (withShort) {
+      const name = !handle && !cached?.safeName && HANDLE_RE.test(label) ? `<span class="pending-handle">${esc(label)}</span>` : esc(label);
       return label
-        ? `${esc(label)}<span class="addr-parens"> <span class="mono nowrap">(${esc(shortAddr(addr))})</span></span>`
+        ? `${name}<span class="addr-parens"> <span class="mono nowrap">(${esc(shortAddr(addr))})</span></span>`
         : `<span class="mono nowrap">${esc(shortAddr(addr))}</span>`;
     }
     return label ? esc(label) : `<span class="mono nowrap">${esc(shortAddr(addr))}</span>`;
@@ -2084,27 +2047,63 @@
     await hydrateAuthors(rootEl, infoMap, gen);
   }
 
-  async function refreshAccountContext() {
+  const ROLE_STORE_KEY = 'octra_forum_role_v1';
+  let roleScope = null;
+
+  function restoreRole() {
+    const scope = st.account.signedIn && st.active ? `${st.active.circle}:${st.account.address}` : '';
+    if (scope === roleScope) return false;
+    roleScope = scope;
     st.userRole = 0;
-    st.account.mainAddr = '';
-    st.account.proofTx = '';
-    st.account.verifiedMain = false;
-    if (st.account.signedIn && st.active) {
-      const [uRaw, acc] = await Promise.all([
-        view(st.active.circle, 'get_user', [st.account.address], true).catch(() => null),
-        findAccount(st.account.address, true).catch(() => null)
-      ]);
-      const u = normUser(uRaw);
-      st.userRole = u?.role || 0;
+    try {
+      const hit = JSON.parse(sessionStorage.getItem(ROLE_STORE_KEY) || 'null');
+      if (scope && hit?.scope === scope && [1, 2].includes(hit.role)) st.userRole = hit.role;
+      else sessionStorage.removeItem(ROLE_STORE_KEY);
+    } catch (_) {}
+    return true;
+  }
+
+  async function refreshRole() {
+    restoreRole();
+    const scope = roleScope;
+    if (!scope) return;
+    const account = st.account;
+    const u = normUser(await view(st.active.circle, 'get_user', [account.address], true).catch(() => null));
+    if (scope !== roleScope || account !== st.account) return;
+    st.userRole = u?.addr === account.address ? u.role : 0;
+    try {
+      if (st.userRole) sessionStorage.setItem(ROLE_STORE_KEY, JSON.stringify({ scope, role: st.userRole }));
+      else sessionStorage.removeItem(ROLE_STORE_KEY);
+    } catch (_) {}
+  }
+
+  async function refreshAccountContext(background = false) {
+    const role = refreshRole();
+    const details = refreshAccountDetails();
+    if (background) {
+      details.catch(() => {});
+      return role;
+    }
+    await Promise.all([role, details]);
+  }
+
+  async function refreshAccountDetails() {
+    const account = st.account;
+    account.mainAddr = '';
+    account.proofTx = '';
+    account.verifiedMain = false;
+    if (account.signedIn && st.active) {
+      const acc = await findAccount(account.address, true).catch(() => null);
+      if (account !== st.account) return;
       if (acc && acc.exists) {
-        st.account.handle = str(acc.handle) || st.account.handle;
-        st.account.mainAddr = str(acc.main_addr);
-        st.account.proofTx = str(acc.proof_tx);
-        st.account.verifiedMain = await verifyFundingProof(acc);
+        account.handle = str(acc.handle) || account.handle;
+        account.mainAddr = str(acc.main_addr);
+        account.proofTx = str(acc.proof_tx);
+        account.verifiedMain = await verifyFundingProof(acc);
       }
       getRuntimeVersion().then(() => resolveFee('circle_call', 10000)).catch(() => {});
     }
-    await updateHeaderButton();
+    if (account === st.account) await updateHeaderButton();
   }
 
   async function updateHeaderButton() {
@@ -2116,7 +2115,9 @@
       return;
     }
     btn.classList.add('connected');
-    const bal = await fetchBalance(st.account.address);
+    const account = st.account;
+    const bal = await fetchBalance(account.address);
+    if (account !== st.account) return;
     const label = st.account.handle ? `@${st.account.handle}` : shortAddr(st.account.address);
     const balStr = fmtUnit(bal ? bal.raw : 0n, true);
     btn.innerHTML = `<span class="acct-btn-name">${esc(label)}</span><span class="acct-btn-sep">|</span><span class="acct-btn-bal">${esc(balStr)}</span>`;
@@ -2686,7 +2687,7 @@
 
   function metaFingerprint(m) {
     if (!m) return '';
-    return `${m.thread_count}:${m.post_count}:${m.flag_count}:${m.mod_count}:${m.user_count}:${m.kv_entries}:${m.kv_bytes}:${m.next_circle}:${m.read_only ? 1 : 0}:${m.reg_paused ? 1 : 0}:${(m.categories || []).join(',')}`;
+    return `${m.version}:${m.thread_count}:${m.post_count}:${m.flag_count}:${m.mod_count}:${m.user_count}:${m.kv_entries}:${m.kv_bytes}:${m.next_circle}:${m.read_only ? 1 : 0}:${m.reg_paused ? 1 : 0}:${(m.categories || []).join(',')}`;
   }
 
   function applyStagedMarkers(root = $('app')) {
@@ -2994,7 +2995,7 @@
       const res = await waitTxConfirmed(item.txHash, 'circle_call', waitBehind);
       item.status = 'refreshing';
       item.targetEpoch = num(res?.receipt?.epoch);
-      evictCircleViews(item.circle, item.method === 'mod_action');
+      evictCircleViews(item.circle);
       st.balCache.delete(item.addr);
       if (item.evictAddr) st.balCache.delete(item.evictAddr);
       if (item.method === 'register_account') st.acctCache.clear();
@@ -3553,31 +3554,96 @@
     normalizeCase($('e2e-banner'));
   }
 
-  async function fetchLastReply(circle, tid, repliesHint = -1) {
-    if (!CIRCLE_RE.test(circle || '') || !tid) return null;
-    let total = repliesHint;
-    if (total === 0) return null;
-    if (total < 0) {
-      const th = normThread(await view(circle, 'get_thread', [tid]).catch(() => null));
-      if (!th || th.replies <= 0) return null;
-      total = th.replies;
-    }
-    const key = `${circle}:${tid}:${total}`;
-    if (st.lastReplyCache.has(key)) return st.lastReplyCache.get(key);
-    try {
-      const off = Math.max(0, total - 15);
-      const rpRaw = await view(circle, 'get_replies', [tid, off, 15]);
-      const list = Array.isArray(rpRaw?.replies) ? rpRaw.replies.map(normReply).filter(Boolean) : [];
-      let picked = null;
-      for (let i = list.length - 1; i >= 0; i--) {
-        if (!list[i].hidden) { picked = list[i]; break; }
+  function activityOrder(a, b) {
+    const aTime = a?.last_activity?.created ?? a?.created ?? -1;
+    const bTime = b?.last_activity?.created ?? b?.created ?? -1;
+    return bTime - aTime || num(b?.tid) - num(a?.tid);
+  }
+
+  let pendingOrder = '';
+
+  function prepareActivity(route, threads, boards = []) {
+    const { circle, meta } = route.active;
+    const all = new Map(threads.map((t) => [t.tid, t]));
+    for (const b of boards) {
+      const t = b.latest;
+      if (!t) continue;
+      if (all.has(t.tid)) {
+        b.latest = all.get(t.tid);
+        b.latest.last_activity ||= t.last_activity;
+      } else {
+        all.set(t.tid, t);
       }
-      st.lastReplyCache.set(key, picked);
-      scheduleSnapSave();
-      return picked;
-    } catch (_) {
-      return null;
     }
+    const missing = Array.from(all.values()).filter((t) => !t.last_activity && t.replies !== 0);
+    if (missing.length) {
+      const fp = metaFingerprint(meta);
+      const key = `${circle}:activity:${route.page}:${missing.map((t) => t.tid + '/' + t.replies).join(',')}`;
+      const hit = st.viewCache.get(key);
+      if (hit?.fp !== fp || !Array.isArray(hit.val) || hit.val.length !== missing.length) {
+        pendingOrder = key;
+        return { circle, key, fp, missing };
+      }
+      missing.forEach((t, i) => { t.last_activity = normReply(hit.val[i]); });
+      if (pendingOrder === key) return null;
+    }
+    threads.sort((a, b) => a.pinned && b.pinned ? 0 : Number(b.pinned) - Number(a.pinned) || activityOrder(a, b));
+    for (const b of boards) {
+      for (const t of threads) {
+        if (t.cat === b.cat && activityOrder(t, b.latest) < 0) b.latest = t;
+      }
+    }
+    boards.sort((a, b) => activityOrder(a.latest, b.latest) || a.cat - b.cat);
+    return null;
+  }
+
+  async function fetchLastReply(circle, t, gen) {
+    let total = t.replies;
+    if (total < 0) {
+      const th = await view(circle, 'get_thread', [t.tid]);
+      if (num(th?.tid) !== t.tid) throw new Error('missing topic');
+      total = num(th.replies);
+    }
+    let end = total;
+    let size = 1;
+    while (end > 0 && isGen(gen)) {
+      const args = [t.tid, end - size, size];
+      const page = await view(circle, 'get_replies', args);
+      const list = page?.replies;
+      if (num(page?.total) !== total || !Array.isArray(list) || !list.length || list.length > size ||
+          list.some((r, i) => num(r?.seq) !== end - size + i + 1)) {
+        st.viewCache.delete(`${circle}:get_replies:${JSON.stringify(args)}`);
+        throw new Error('incomplete replies');
+      }
+      if (list.length < size) {
+        size = 1;
+        continue;
+      }
+      for (let i = list.length - 1; i >= 0; i--) {
+        const r = normReply(list[i]);
+        if (!r.hidden) return { seq: r.seq, created: r.created, author: r.author, author_name: r.author_name };
+      }
+      end -= size;
+      size = Math.min(8, end);
+    }
+    return null;
+  }
+
+  async function hydrateLastReplies(root, batch, gen) {
+    const { circle, key, fp, missing } = batch;
+    const ready = [];
+    for (let i = 0; i < missing.length; i += 4) {
+      if (!isGen(gen) || st.circleFp.get(circle) !== fp) return;
+      ready.push(...await Promise.all(missing.slice(i, i + 4).map((t) => fetchLastReply(circle, t, gen))));
+    }
+    if (!isGen(gen) || st.circleFp.get(circle) !== fp) return;
+    st.viewCache.set(key, { ts: Date.now(), fp, val: ready });
+    scheduleSnapSave();
+    missing.forEach((t, i) => {
+      const cell = root.querySelector(`[data-topic-last="${t.tid}"]`);
+      if (cell && ready[i]) cell.innerHTML = formatTopicLastCell(t, ready[i]);
+    });
+    hydrateAuthors(root, null, gen).catch(() => {});
   }
 
   function formatTopicLastCell(t, lastReply) {
@@ -3597,93 +3663,6 @@
     }
     const oAuthor = `<a class="author-link" href="${esc(routeHref(`/u/${topic.author}`))}" data-author-id="${esc(topic.author)}" data-author-raw="${esc(topic.author_name)}" data-author-short="1">${renderAuthorLabelSync(topic.author, topic.author_name, true)}</a>`;
     return `${tLink} <span class="muted">by ${oAuthor} | <span class="nowrap">epoch ${topic.created}</span></span>`;
-  }
-
-  async function hydrateLastReplies(rootEl, route, threads, boardList = null, gen = navGen) {
-    if (!rootEl || !isGen(gen)) return;
-    const circle = route.active.circle;
-    const normList = (Array.isArray(threads) ? threads : []).map((x) => (x && 'tid' in x && typeof x.replies === 'number' ? x : normThread(x))).filter(Boolean);
-    const byTid = new Map();
-    for (const t of normList) byTid.set(t.tid, t);
-    const boardExtras = [];
-    if (Array.isArray(boardList)) {
-      for (const b of boardList) {
-        const l = b?.latest && typeof b.latest === 'object' ? b.latest : null;
-        const ltid = Math.max(0, num(l?.tid));
-        if (ltid && !byTid.has(ltid)) {
-          boardExtras.push({
-            tid: ltid,
-            cat: num(b.cat),
-            author: str(l.author),
-            author_name: str(l.author_name),
-            created: Math.max(0, num(l.created)),
-            title: str(l.title),
-            hidden: Boolean(l.hidden),
-            replies: -1
-          });
-        }
-      }
-    }
-    const orderedIds = Array.from(rootEl.querySelectorAll('tr[data-topic-row]')).map((r) => num(r.getAttribute('data-topic-row')));
-    const seen = new Set();
-    const allItems = [];
-    for (const tid of orderedIds) {
-      const t = byTid.get(tid);
-      if (t && !seen.has(t.tid)) { seen.add(t.tid); allItems.push(t); }
-    }
-    for (const t of [...byTid.values(), ...boardExtras]) {
-      if (!seen.has(t.tid)) { seen.add(t.tid); allItems.push(t); }
-    }
-    const replyMap = new Map();
-    for (let i = 0; i < allItems.length; i += 4) {
-      if (!isGen(gen)) return;
-      await Promise.all(allItems.slice(i, i + 4).map(async (t) => {
-        if (t.replies === 0) return;
-        const lr = await fetchLastReply(circle, t.tid, t.replies);
-        if (!isGen(gen)) return;
-        if (lr) {
-          replyMap.set(t.tid, lr);
-          const cell = rootEl.querySelector(`[data-topic-last="${t.tid}"]`);
-          if (cell && cell.isConnected) {
-            cell.innerHTML = formatTopicLastCell(t, lr);
-            hydrateAuthors(cell, null, gen).catch(() => {});
-          }
-        }
-      }));
-    }
-
-    if (!isGen(gen)) return;
-    if (Array.isArray(boardList)) {
-      const m = route.active.meta;
-      const cats = m.categories || ['general'];
-      for (let i = 0; i < cats.length; i++) {
-        if (!isGen(gen)) return;
-        const cell = rootEl.querySelector(`[data-board-latest="${i}"]`);
-        if (!cell || !cell.isConnected) continue;
-        const anchorTid = num(cell.getAttribute('data-board-tid'));
-        if (!anchorTid) continue;
-        const bestReply = replyMap.get(anchorTid) || null;
-        if (!bestReply) continue;
-        const b = boardList[i];
-        const bl = b?.latest && typeof b.latest === 'object' ? b.latest : null;
-        const fromList = byTid.get(anchorTid);
-        const best = fromList || (bl && num(bl.tid) === anchorTid ? {
-          tid: anchorTid,
-          cat: i,
-          author: str(bl.author),
-          author_name: str(bl.author_name),
-          created: Math.max(0, num(bl.created)),
-          title: str(bl.title),
-          hidden: Boolean(bl.hidden),
-          replies: -1
-        } : null);
-        if (!best) continue;
-        const dec = best.hidden ? { text: '[hidden]' } : await e2eDecrypt(best.title, circle, best.author, 'title');
-        if (!isGen(gen) || !cell.isConnected) return;
-        cell.innerHTML = formatBoardLatestHtml(route.prefix, best, dec.text, bestReply);
-        hydrateAuthors(cell, null, gen).catch(() => {});
-      }
-    }
   }
 
   async function ensureUserDir(circle, force = false) {
@@ -4171,9 +4150,7 @@
   async function renderThreadRows(threads, cats, prefix, circle, pmode, showModPin = false) {
     if (!threads.length) return '<tr><td colspan="5" class="muted">No topics found.</td></tr>';
     const items = [];
-    for (const raw of threads) {
-      const t = normThread(raw);
-      if (!t) continue;
+    for (const t of threads) {
       const dec = t.hidden ? { text: '[hidden]', ok: true, plaintext: false } : await e2eDecrypt(t.title, circle, t.author, 'title');
       const unencBadge = pmode === 1 && !t.hidden && dec.plaintext ? '<span class="badge err">UNENCRYPTED</span>' : '';
       const badges = [
@@ -4186,17 +4163,17 @@
       ].join('');
       const authorLabel = renderAuthorLabelSync(t.author, t.author_name, true);
       const pinBtn = showModPin ? `<button type="button" class="btn btn-pin-quick" data-quick-pin="${t.tid}" data-pinned="${t.pinned ? '1' : '0'}">${t.pinned ? 'unpin' : 'pin'}</button>` : '';
-      const cachedLast = t.replies > 0 ? (st.lastReplyCache.get(`${circle}:${t.tid}:${t.replies}`) || null) : null;
+      const last = t.last_activity?.seq ? t.last_activity : null;
       items.push(`<tr data-topic-row="${t.tid}" data-pinned="${t.pinned ? '1' : '0'}">
         <td class="num muted">#${t.tid}</td>
         <td>
           <div class="topic-title"><a href="${esc(routeHref(`${prefix}/t/${t.tid}`))}">${esc(dec.text)}</a><span data-topic-notif="${t.tid}">${renderTopicNotifHtml(circle, t.tid)}</span>${badges}${pinBtn}</div>
-          <div class="topic-sub"><a href="${esc(routeHref(`${prefix}/c/${t.cat}`))}">${esc(cats[t.cat] || 'general')}</a> | by ${renderAvatarHtml(t.author, 'xs')}<a class="author-link" href="${esc(routeHref(`/u/${t.author}`))}" data-author-id="${esc(t.author)}" data-author-raw="${esc(t.author_name)}" data-author-short="1">${authorLabel}</a> ${renderWeightBadgeHtml(t.author, 'weight: ')}${renderTopicBioHtml(t.author)}</div>
+          <div class="topic-sub"><a href="${esc(routeHref(`${prefix}/c/${t.cat}`))}">${esc(cats[t.cat] || 'general')}</a> | by ${renderAvatarHtml(t.author, 'xs')}<a class="author-link" href="${esc(routeHref(`/u/${t.author}`))}" data-author-id="${esc(t.author)}" data-author-raw="${esc(t.author_name)}" data-author-short="1">${authorLabel}</a></div>
           <div class="topic-mobile-meta">#${t.tid} | ${t.replies} ${t.replies === 1 ? 'reply' : 'replies'} | score ${t.score}</div>
         </td>
         <td class="num">${t.replies}</td>
         <td class="num">${t.score}</td>
-        <td class="num" data-topic-last="${t.tid}">${formatTopicLastCell(t, cachedLast)}</td>
+        <td class="num" data-topic-last="${t.tid}">${formatTopicLastCell(t, last)}</td>
       </tr>`);
     }
     return items.join('');
@@ -4283,20 +4260,37 @@
     const app = $('app');
     const m = route.active.meta;
     const cats = m.categories || ['General'];
-    const dirTask = (!st.userDir || st.userDir.circle !== route.active.circle)
-      ? ensureUserDir(route.active.circle).catch(() => null)
-      : null;
+    const directory = ensureUserDir(route.active.circle);
+    const whole = cat >= 0 && route.page === 1 && m.thread_count <= 20 && /^forum-wasm\/2\.[78]$/.test(m.version);
     const [data, boardsRes] = await Promise.all([
-      view(route.active.circle, 'get_threads', [cat, route.page, 20]),
+      view(route.active.circle, 'get_threads', [whole ? -1 : cat, route.page, 20]),
       view(route.active.circle, 'get_boards', []).catch(() => null)
     ]);
     if (!isGen(gen)) return;
-    if (dirTask && !st.usingSnapshot && !st.bioCache.size) {
-      await Promise.race([dirTask, wait(250)]);
+    const all = Array.isArray(data?.threads) ? data.threads.map(normThread).filter(Boolean) : [];
+    let rawBoards = boardsRes?.boards;
+    if (!Array.isArray(rawBoards)) {
+      rawBoards = [];
+      for (let i = 0; i < cats.length; i++) {
+        if (!isGen(gen)) return;
+        const p = await view(route.active.circle, 'get_threads', [i, 1, 1]).catch(() => null);
+        rawBoards.push({ cat: i, count: num(p?.total), latest: p?.threads?.[0] || null });
+      }
       if (!isGen(gen)) return;
     }
-    const total = Math.max(0, num(data?.total));
-    const threads = Array.isArray(data?.threads) ? data.threads : [];
+    const byCat = new Map(rawBoards.map((b) => [num(b.cat), b]));
+    const boards = cats.map((_, i) => {
+      const b = byCat.get(i);
+      const latest = normThread(b?.latest);
+      if (latest) {
+        latest.cat = i;
+        if (b.latest.replies == null) latest.replies = -1;
+      }
+      return { cat: i, count: Math.max(0, num(b?.count)), latest };
+    });
+    const batch = prepareActivity(route, all, boards);
+    const threads = whole ? all.filter((t) => t.cat === cat) : all;
+    const total = whole ? threads.length : Math.max(0, num(data?.total));
     const heading = cat < 0 ? 'Recent Topics' : (cats[cat] || `Board #${cat}`);
     const totalPages = Math.max(1, Math.ceil(total / 20));
     const base = cat < 0 ? `${route.prefix}/` : `${route.prefix}/c/${cat}`;
@@ -4304,45 +4298,17 @@
     const isMod = st.userRole >= 1 || (eff && eff === m.owner);
     const canPost = !m.archived && (!m.read_only || st.userRole >= 2);
     const mediaAllowed = m.media_enabled !== false || isMod;
-    const normThreads = threads.map(normThread).filter(Boolean);
     const rowsHtml = await renderThreadRows(threads, cats, route.prefix, route.active.circle, m.privacy_mode, isMod && !m.archived);
     if (!isGen(gen)) return;
     const catOpts = cats.map((c, i) => `<option value="${i}"${cat === i ? ' selected' : ''}>${esc(c)}</option>`).join('');
 
-    let boardList = Array.isArray(boardsRes?.boards) ? boardsRes.boards : null;
-    if (!boardList) {
-      boardList = [];
-      for (let i = 0; i < cats.length; i++) {
-        if (!isGen(gen)) return;
-        const p = await view(route.active.circle, 'get_threads', [i, 1, 1]).catch(() => ({ total: 0, threads: [] }));
-        boardList.push({ cat: i, name: cats[i], count: num(p?.total), latest: p?.threads?.[0] || null });
-      }
-      if (!isGen(gen)) return;
-    }
-
-    const byTid = new Map();
-    for (const nt of normThreads) byTid.set(nt.tid, nt);
     const bItems = [];
-    for (let i = 0; i < cats.length; i++) {
-      const b = boardList[i] || { cat: i, name: cats[i], count: 0, latest: null };
-      const cnt = Math.max(0, num(b.count));
-      const latest = b.latest && typeof b.latest === 'object' ? b.latest : null;
-      const blTid = Math.max(0, num(latest?.tid));
-      let best = blTid ? (byTid.get(blTid) || {
-        tid: blTid,
-        cat: i,
-        author: str(latest.author),
-        author_name: str(latest.author_name),
-        created: Math.max(0, num(latest.created)),
-        title: str(latest.title),
-        hidden: Boolean(latest.hidden),
-        replies: -1
-      }) : (normThreads.find((x) => x.cat === i) || null);
+    for (const { cat: i, count: cnt, latest: best } of boards) {
       let lastHtml = '<span class="muted">no topics yet</span>';
       let bestTid = 0;
       if (best) {
         bestTid = best.tid;
-        const bestReply = best.replies > 0 ? (st.lastReplyCache.get(`${route.active.circle}:${best.tid}:${best.replies}`) || null) : null;
+        const bestReply = best.last_activity?.seq ? best.last_activity : null;
         const dec = best.hidden ? { text: '[hidden]' } : await e2eDecrypt(str(best.title), route.active.circle, best.author, 'title');
         if (!isGen(gen)) return;
         lastHtml = formatBoardLatestHtml(route.prefix, best, dec.text, bestReply);
@@ -4418,9 +4384,7 @@
       topics.scrollIntoView();
     };
     wireFeedComposer(route);
-    hydratePostAuthors(app, route.active.circle, gen);
-    hydrateLastReplies(app, route, threads, boardList, gen).catch(() => {});
-    hydrateBalances(app, true, gen).catch(() => {});
+    hydrateListing(app, directory, batch, gen);
   }
 
   async function renderThread(route, tid, gen = navGen) {
@@ -4967,7 +4931,7 @@
         </div>
       </div>` : ''}
       <div class="cat-bar"><span>Flags (Circle #${route.active.index})</span><span>${num(fl?.total)} total</span></div>
-      <div class="table-wrap"><table class="board"><thead><tr><th class="col-hide-sm">ID</th><th class="col-hide-sm">Status</th><th>Target</th><th>Reason</th><th class="col-hide-sm">Reporter</th>${isMod ? '<th>Action</th>' : ''}</tr></thead><tbody>${flagRows}</tbody></table></div>
+      <div class="table-wrap"><table class="board flags-table"><thead><tr><th class="col-hide-sm">ID</th><th class="col-hide-sm">Status</th><th>Target</th><th>Reason</th><th class="col-hide-sm">Reporter</th>${isMod ? '<th>Action</th>' : ''}</tr></thead><tbody>${flagRows}</tbody></table></div>
       <div class="cat-bar"><span>Moderation Log</span><span>${num(ml?.total)} total</span></div>
       <div class="table-wrap"><table class="board mod-table"><thead><tr><th class="col-hide-sm">ID</th><th>Action</th><th class="col-hide-sm">Target</th><th class="col-hide-sm">Note</th><th class="col-hide-sm">Actor</th><th class="num col-ep">Epoch</th></tr></thead><tbody>${logRows}</tbody></table></div>`;
 
@@ -5040,14 +5004,13 @@
     if (!isGen(gen)) return;
     const cats = route.active.meta.categories || [];
     const scope = total > list.length ? `scanned ${list.length} of ${total} topics` : `scanned all ${list.length} topics`;
+    const batch = prepareActivity(route, hits);
     const rowsHtml = await renderThreadRows(hits, cats, route.prefix, route.active.circle, route.active.meta.privacy_mode);
     if (!isGen(gen)) return;
     $('app').innerHTML = `
       <div class="cat-bar"><span>Search: ${esc(q)}</span><span>${hits.length} matches (${scope} in Circle #${route.active.index})</span></div>
       ${renderTopicsTable(hits, rowsHtml)}`;
-    hydratePostAuthors($('app'), route.active.circle, gen);
-    hydrateLastReplies($('app'), route, hits, null, gen).catch(() => {});
-    hydrateBalances($('app'), true, gen).catch(() => {});
+    hydrateListing($('app'), ensureUserDir(route.active.circle), batch, gen);
   }
 
   async function renderUsers(route, gen = navGen) {
@@ -5540,7 +5503,7 @@
         <div class="table-wrap"><table class="board docs-table">
           <thead><tr><th>Layer</th><th>Technology</th><th>Role</th></tr></thead>
           <tbody>
-            <tr><td><strong>Onchain Program</strong></td><td><code>wasm_v1</code> WebAssembly (<code>#![no_std]</code> Rust -> <code>wasm32-unknown-unknown</code>, Binaryen <code>wasm-opt -Oz</code>, zero crates)</td><td>Enforces board rules, indexed boards, anti-spam cooldowns, reputation gates, roles, hash-sharded voting, encrypted account vaults, native tipping, media storage, and staged linked-circle rollover (~26.9 KB binary ${wasmSha}).</td></tr>
+            <tr><td><strong>Onchain Program</strong></td><td><code>wasm_v1</code> WebAssembly (<code>#![no_std]</code> Rust -> <code>wasm32-unknown-unknown</code>, Binaryen <code>wasm-opt -Oz</code>, zero crates)</td><td>Enforces board rules, indexed boards, anti-spam cooldowns, reputation gates, roles, hash-sharded voting, encrypted account vaults, native tipping, media storage, and staged linked-circle rollover (binary under 28 KB ${wasmSha}).</td></tr>
             <tr><td><strong>Linked Circles</strong></td><td>Owner-triggered staged rollover (<code>spawn_next</code> -> <code>init</code> -> <code>read_only</code> -> <code>import_user</code> -> <code>seal_next</code> -> reconcile -> <code>set_policy</code>)</td><td>Freezes the child during migration, seals parent before lifting read-only, and reconciles final state so roles, bans, allowlists, handles, and vaults carry over cleanly.</td></tr>
             <tr><td><strong>Account Vaults &amp; Signing</strong></td><td>Browser WebCrypto API (<code>Ed25519</code>, <code>PBKDF2-SHA256</code> 600k iterations <code>V2:</code>, <code>AES-256-GCM</code>)</td><td>Encrypts per-user signing keys client-side and persists ciphertext onchain so accounts work across devices without downloads.</td></tr>
             <tr><td><strong>Native Media &amp; Privacy</strong></td><td>In-Circle KV (<code>put_media</code> / <code>get_media</code>), HTML5 <code>&lt;canvas&gt;</code> WebP/JPEG encoder, Blob URLs</td><td>Compresses uploaded or pasted images to the configured onchain ceiling and strips EXIF, GPS, and camera metadata client-side.</td></tr>
@@ -5664,7 +5627,7 @@
         <label class="check-row" id="ln-ui-wrap"><input id="ln-ui" type="checkbox" checked> Upload built-in onchain Circle UI (/index.html)</label>
         <div class="form-row">
           <button type="button" id="ln-go" class="btn btn-primary">${eff ? 'Deploy Forum Onchain' : 'Sign In to Deploy'}</button>
-          <span class="muted">Deploys compact ~26.9 KB wasm_v1 program onchain.</span>
+          <span class="muted">Deploys the wasm_v1 program onchain (under 28 KB).</span>
         </div>
         <div id="ln-out" class="code-box" hidden></div>
         <div id="ln-cfg-wrap" class="form-grid" hidden>
@@ -6566,11 +6529,16 @@
     const gen = ++navGen;
     const app = $('app');
     const preserveScroll = Boolean(opts.preserveScroll);
+    if (!preserveScroll) pendingOrder = '';
     const isNewNav = Boolean(opts.isNewNav);
     const restoreScrollY = typeof opts.restoreScrollY === 'number' ? opts.restoreScrollY : null;
     const hasHashTarget = Boolean(location.hash && /^#(?:r|op)-\d+$/.test(location.hash));
     const savedScrollY = preserveScroll ? window.scrollY : 0;
 
+    if (restoreRole() && roleScope && !opts.isBoot) {
+      await refreshRole();
+      if (!isGen(gen)) return;
+    }
     renderChrome(route);
     const isSyncRoute = route.p === '/circles' || route.p === '/shards' || route.p === '/docs' || route.p === '/faq' || route.p === '/launch';
     if (!preserveScroll) {
@@ -6826,7 +6794,7 @@
           ) {
             st.shards = snap.shards;
             for (const s of st.shards) st.circleFp.set(s.circle, metaFingerprint(s.meta));
-            st.active = st.shards[st.shards.length - 1];
+            parseRoute();
             st.liveFp = metaFingerprint(st.active?.meta);
             st.usingSnapshot = true;
             return true;
@@ -6905,14 +6873,20 @@
               saveBootCache();
             }
             const prevFp = st.liveFp;
+            const prevCircle = st.active?.circle;
+            const prevRole = st.userRole;
             await walkShards(true);
-            st.active = st.shards[st.shards.length - 1];
+            parseRoute();
             const nextFp = metaFingerprint(st.active?.meta);
             st.liveFp = nextFp;
-            await refreshAccountContext();
+            await refreshAccountContext(true);
             refreshOraclePrice().catch(() => {});
-            if (nextFp !== prevFp && !isUserBusy()) {
-              evictCircleViews(st.active.circle);
+            const changed = nextFp !== prevFp || st.active?.circle !== prevCircle;
+            if (changed || st.userRole !== prevRole) {
+              const gen = navGen;
+              while (isGen(gen) && isUserBusy()) await wait(300);
+              if (!isGen(gen)) return;
+              if (changed) evictCircleViews(st.active.circle);
               await render({ preserveScroll: true });
             } else {
               const curRoute = parseRoute();
@@ -6926,7 +6900,7 @@
         })();
       } else {
         await walkShards();
-        st.active = st.shards[st.shards.length - 1];
+        parseRoute();
         st.liveFp = metaFingerprint(st.active?.meta);
         await refreshAccountContext();
         refreshOraclePrice().catch(() => {});
