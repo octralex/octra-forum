@@ -670,6 +670,10 @@ test('CSP origins in mirror/_headers and mirror/index.html match mirror/forum.co
   assert.ok(css.includes('.post-media-slot'), 'style.css must reserve aspect-ratio media slot');
   assert.ok(css.includes('body.modal-open'), 'style.css must lock background scroll when modal is open');
   assert.ok(css.includes('.cat-bar > *'), 'style.css must wrap long flex children in cat-bar');
+  assert.ok(css.includes('table.board th.num, .num'), 'style.css must right-align numeric table headers');
+  assert.ok(css.includes('summary.field-label { display: list-item;'), 'style.css must preserve native disclosure arrows on details summaries');
+  assert.ok(css.includes('.board-filters'), 'style.css must define equal-width mobile board filter grid');
+  assert.ok(!/\/\*[\s\S]*?\*\//.test(css), 'style.css must not contain CSS comments');
   const appJs = fs.readFileSync(path.join(ROOT, 'mirror', 'assets', 'app.js'), 'utf8');
   assert.ok(appJs.includes('let navGen = 0;') && appJs.includes('if (!isGen(gen)) return;'), 'app.js must guard async renders with monotonic navGen');
   assert.ok(!appJs.includes('sortTopicRows(') && !appJs.includes('sortBoardRows('), 'app.js must not reorder visible rows during background hydration');

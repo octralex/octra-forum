@@ -299,6 +299,14 @@ async function sha256Hex(text) {
   return Array.from(new Uint8Array(buf), (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
+function cacheRpcEntry(key, entry) {
+  if (memRpcCache.size >= 256) {
+    const first = memRpcCache.keys().next().value;
+    if (first !== undefined) memRpcCache.delete(first);
+  }
+  memRpcCache.set(key, entry);
+}
+
 function rpcCacheTtlSec(method, params, result) {
   if (RPC_PASS_THROUGH.has(method)) return 0;
   if (method === 'circle_view') {
@@ -400,11 +408,7 @@ async function handleRpcProxy(context, url) {
             const fAt = Number(parsed.fetchedAt || 0) || now;
             if (ttl > 0) {
               const remMs = Math.max(500, (ttl * 1000) - Math.max(0, now - fAt));
-              if (memRpcCache.size >= 256) {
-                const first = memRpcCache.keys().next().value;
-                if (first !== undefined) memRpcCache.delete(first);
-              }
-              memRpcCache.set(memKey, { exp: now + remMs, staleExp: now + Math.max(ttl, 60) * 1000, fetchedAt: fAt, result: parsed.result });
+              cacheRpcEntry(memKey, { exp: now + remMs, staleExp: now + Math.max(ttl, 60) * 1000, fetchedAt: fAt, result: parsed.result });
             }
             return rpcJsonResponse({ jsonrpc: '2.0', id: reqId, result: parsed.result }, 'HIT-EDGE', 200, fAt);
           }
@@ -426,11 +430,7 @@ async function handleRpcProxy(context, url) {
     }
     if (method === 'octra_programCall' && data.error.code === -32000 && memKey) {
       const now = Date.now();
-      if (memRpcCache.size >= 256) {
-        const first = memRpcCache.keys().next().value;
-        if (first !== undefined) memRpcCache.delete(first);
-      }
-      memRpcCache.set(memKey, { exp: now + 15000, staleExp: 0, fetchedAt: now, error: data.error });
+      cacheRpcEntry(memKey, { exp: now + 15000, staleExp: 0, fetchedAt: now, error: data.error });
     }
     return rpcJsonResponse({ jsonrpc: '2.0', id: reqId, error: data.error }, 'MISS-ERR');
   }
@@ -438,11 +438,7 @@ async function handleRpcProxy(context, url) {
   const now = Date.now();
   const ttl = rpcCacheTtlSec(method, params, data.result);
   if (ttl > 0 && memKey) {
-    if (memRpcCache.size >= 256) {
-      const first = memRpcCache.keys().next().value;
-      if (first !== undefined) memRpcCache.delete(first);
-    }
-    memRpcCache.set(memKey, { exp: now + ttl * 1000, staleExp: now + Math.max(ttl, 60) * 1000, fetchedAt: now, result: data.result });
+    cacheRpcEntry(memKey, { exp: now + ttl * 1000, staleExp: now + Math.max(ttl, 60) * 1000, fetchedAt: now, result: data.result });
     if (cache && edgeKey) {
       const putRes = new Response(JSON.stringify({ result: data.result, fetchedAt: now }), {
         status: 200,

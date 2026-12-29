@@ -88,11 +88,9 @@
     bootReady: false,
     pendingNav: null,
     pendingModal: null,
-    rpcIdx: 0,
     rootCircle: '',
     customCircle: initCustomCircle,
     shards: [],
-    shardIdx: 1,
     active: null,
     chainTruncated: false,
     assetCache: new Map(),
@@ -788,7 +786,9 @@
     while (i < n) {
       const ch = code[i];
       const next = code[i + 1] || '';
-      if (slashCm && ch === '/' && next === '/') {
+      if ((slashCm && ch === '/' && next === '/') ||
+          (lang === 'sql' && ch === '-' && next === '-') ||
+          (hashCm && ch === '#')) {
         const s = i;
         while (i < n && code[i] !== '\n') i++;
         out += `<span class="tok-cm">${esc(code.slice(s, i))}</span>`;
@@ -807,18 +807,6 @@
         i += 2;
         while (i < n && !(code[i] === '*' && code[i + 1] === ')')) i++;
         if (i < n) i += 2;
-        out += `<span class="tok-cm">${esc(code.slice(s, i))}</span>`;
-        continue;
-      }
-      if (lang === 'sql' && ch === '-' && next === '-') {
-        const s = i;
-        while (i < n && code[i] !== '\n') i++;
-        out += `<span class="tok-cm">${esc(code.slice(s, i))}</span>`;
-        continue;
-      }
-      if (hashCm && ch === '#') {
-        const s = i;
-        while (i < n && code[i] !== '\n') i++;
         out += `<span class="tok-cm">${esc(code.slice(s, i))}</span>`;
         continue;
       }
@@ -1753,6 +1741,20 @@
     return p >= 1 ? `$${p.toFixed(2)}` : `$${p.toFixed(4)}`;
   }
 
+  function updateTipHint(node, cur, unit) {
+    const micro = cur ? parseUnitRaw(cur) : null;
+    let nextTxt = '';
+    if (micro && BigInt(micro) > 0n) {
+      const txt = fmtRawUsd(micro);
+      nextTxt = txt ? `${fmtUnit(micro, true)} ${txt}` : '';
+    } else {
+      const up = fmtUnitPrice();
+      nextTxt = up ? `1 ${unit} ≈ ${up} (onchain oracle)` : '';
+    }
+    node.textContent = nextTxt;
+    node.classList.toggle('hidden', !nextTxt);
+  }
+
   function updateOracleDom() {
     const o = oracleConfig();
     const el = $('oracle-price');
@@ -1786,18 +1788,7 @@
     for (const node of document.querySelectorAll('[data-tip-usd-hint]')) {
       const box = node.closest('[data-tip-box]');
       const inp = box?.querySelector('[data-tip-custom]');
-      const cur = inp ? inp.value.trim() : '';
-      const micro = cur ? parseUnitRaw(cur) : null;
-      let nextTxt = '';
-      if (micro && BigInt(micro) > 0n) {
-        const txt = fmtRawUsd(micro);
-        nextTxt = txt ? `${fmtUnit(micro, true)} ${txt}` : '';
-      } else {
-        const up = fmtUnitPrice();
-        nextTxt = up ? `1 ${unitLabel()} ≈ ${up} (onchain oracle)` : '';
-      }
-      node.textContent = nextTxt;
-      node.classList.toggle('hidden', !nextTxt);
+      updateTipHint(node, inp?.value.trim() || '', unitLabel());
     }
   }
 
@@ -1876,6 +1867,16 @@
       else el.removeAttribute('title');
       el.classList.toggle('hidden', !sb);
     }
+  }
+
+  function hydratePostAuthors(app, circle, gen) {
+    ensureUserDir(circle).then(() => {
+      if (!isGen(gen)) return;
+      hydrateBios(app, circle, gen).catch(() => {});
+      hydrateAuthors(app, null, gen).catch(() => {});
+    }).catch(() => {
+      if (isGen(gen)) hydrateBios(app, circle, gen).catch(() => {});
+    });
   }
 
   async function hydrateBios(rootEl, circle, gen = navGen) {
@@ -3258,7 +3259,6 @@
     const tip = st.shards[st.shards.length - 1];
     const active = st.shards.find((s) => s.index === shardIdx) || tip;
     st.active = active;
-    st.shardIdx = active.index;
     const prefix = active.index === tip.index ? '' : `/s/${active.index}`;
     return { p, sp, page, offset, active, tip, prefix };
   }
@@ -3437,9 +3437,9 @@
   function formatTopicLastCell(t, lastReply) {
     if (lastReply) {
       const rName = renderAuthorLabelSync(lastReply.author, lastReply.author_name, false);
-      return `<div class="last-act"><a class="author-link" href="${esc(routeHref(`/u/${lastReply.author}`))}" data-author-id="${esc(lastReply.author)}" data-author-raw="${esc(lastReply.author_name)}">${rName}</a><div class="muted nowrap">epoch ${lastReply.created}</div></div>`;
+      return `<div class="last-act"><a class="author-link" href="${esc(routeHref(`/u/${lastReply.author}`))}" data-author-id="${esc(lastReply.author)}" data-author-raw="${esc(lastReply.author_name)}">${rName}</a><div class="muted">epoch ${lastReply.created}</div></div>`;
     }
-    return `<div class="last-act muted nowrap">epoch ${t.created}</div>`;
+    return `<div class="last-act muted">epoch ${t.created}</div>`;
   }
 
   function formatBoardLatestHtml(prefix, topic, titleText, lastReply) {
@@ -3663,6 +3663,13 @@
     return cache;
   }
 
+  function refreshFeedIndicators(circle, addr) {
+    if (st.feedCache && st.feedCache.circle === circle && st.feedCache.addr === addr) {
+      recomputeFeedUnread(st.feedCache);
+      applyFeedIndicators($('app'));
+    }
+  }
+
   function markTopicSeen(circle, addr, tid, epoch) {
     if (!CIRCLE_RE.test(circle || '') || !CIRCLE_RE.test(addr || '') || !tid) return;
     const seen = loadFeedSeen(circle, addr);
@@ -3672,10 +3679,7 @@
       seen.topics[k] = nextEp;
       saveFeedSeen(circle, addr, seen);
     }
-    if (st.feedCache && st.feedCache.circle === circle && st.feedCache.addr === addr) {
-      recomputeFeedUnread(st.feedCache);
-      applyFeedIndicators($('app'));
-    }
+    refreshFeedIndicators(circle, addr);
   }
 
   function markAllFeedSeen(circle, addr, maxEpoch) {
@@ -3683,10 +3687,7 @@
     const seen = loadFeedSeen(circle, addr);
     seen.allEpoch = Math.max(num(seen.allEpoch), num(maxEpoch));
     saveFeedSeen(circle, addr, seen);
-    if (st.feedCache && st.feedCache.circle === circle && st.feedCache.addr === addr) {
-      recomputeFeedUnread(st.feedCache);
-      applyFeedIndicators($('app'));
-    }
+    refreshFeedIndicators(circle, addr);
   }
 
   function renderTopicNotifHtml(circle, tid) {
@@ -4032,6 +4033,13 @@
     drawFeed();
   }
 
+  function renderTopicsTable(threads, rowsHtml) {
+    return `<div class="table-wrap"><table class="board topics-table${threads.length ? '' : ' is-empty'}">
+        <thead><tr><th class="num">ID</th><th>Topic</th><th class="num">Replies</th><th class="num">Score</th><th class="num">Last Activity</th></tr></thead>
+        <tbody id="topics-tbody">${rowsHtml}</tbody>
+      </table></div>`;
+  }
+
   async function renderThreadRows(threads, cats, prefix, circle, pmode, showModPin = false) {
     if (!threads.length) return '<tr><td colspan="5" class="muted">No topics found.</td></tr>';
     const items = [];
@@ -4074,7 +4082,7 @@
   }
 
   function renderBoardFilterBar(cats, activeCat, prefix) {
-    let html = `<div class="filter-bar"><span class="muted">Board:</span>`;
+    let html = `<div class="filter-bar board-filters" role="group" aria-label="Filter topics by board"><span class="muted">Board:</span>`;
     html += `<a class="filter-pill${activeCat < 0 ? ' active' : ''}" href="${esc(routeHref(`${prefix}/`))}">Recent Topics</a>`;
     cats.forEach((c, i) => {
       html += `<a class="filter-pill${activeCat === i ? ' active' : ''}" href="${esc(routeHref(`${prefix}/c/${i}`))}">${esc(c)}</a>`;
@@ -4239,7 +4247,7 @@
       <div class="cat-bar">
         <span>Boards</span>
         <div class="cat-bar-right">
-          <a class="btn btn-sm mobile-jump-btn" href="#recent-topics">topics &darr;</a>
+          <button type="button" class="btn btn-sm mobile-jump-btn">topics &darr;</button>
           ${st.userRole >= 2 || (eff && eff === m.owner) ? `<a class="btn btn-sm" href="${esc(routeHref(`${route.prefix}/admin`))}">Manage Boards</a>` : ''}
         </div>
       </div>
@@ -4258,7 +4266,7 @@
       ${noticeRo}
       ${crumbs}
       ${boardsBlock}
-      <div id="recent-topics" class="cat-bar">
+      <div id="recent-topics" class="cat-bar" tabindex="-1">
         <span>${esc(heading)} (${total})</span>
         <div class="cat-bar-right">
           ${canPost ? `<button type="button" id="toggle-compose" class="btn btn-accent btn-sm">+ New Topic</button>` : ''}
@@ -4285,10 +4293,7 @@
           <span class="muted">${eff ? `posting as ${st.account.handle ? '@' + esc(st.account.handle) : esc(shortAddr(eff))}` : 'sign in or register to publish'}</span>
         </div>
       </div>
-      <div class="table-wrap"><table class="board topics-table${threads.length ? '' : ' is-empty'}">
-        <thead><tr><th class="num">ID</th><th>Topic</th><th class="num">Replies</th><th class="num">Score</th><th class="num">Last Activity</th></tr></thead>
-        <tbody id="topics-tbody">${rowsHtml}</tbody>
-      </table></div>
+      ${renderTopicsTable(threads, rowsHtml)}
       <div class="pager">
         <span>Page ${route.page} of ${totalPages}</span>
         <div>
@@ -4297,14 +4302,13 @@
         </div>
       </div>`;
 
+    app.querySelector('.mobile-jump-btn').onclick = () => {
+      const topics = $('recent-topics');
+      topics.focus({ preventScroll: true });
+      topics.scrollIntoView();
+    };
     wireFeedComposer(route);
-    ensureUserDir(route.active.circle).then(() => {
-      if (!isGen(gen)) return;
-      hydrateBios(app, route.active.circle, gen).catch(() => {});
-      hydrateAuthors(app, null, gen).catch(() => {});
-    }).catch(() => {
-      if (isGen(gen)) hydrateBios(app, route.active.circle, gen).catch(() => {});
-    });
+    hydratePostAuthors(app, route.active.circle, gen);
     hydrateLastReplies(app, route, threads, boardList, gen).catch(() => {});
     hydrateBalances(app, true, gen).catch(() => {});
   }
@@ -4500,18 +4504,7 @@
       if (!inp) return;
       const hint = inp.closest('[data-tip-box]')?.querySelector('[data-tip-usd-hint]');
       if (!hint) return;
-      const cur = inp.value.trim();
-      const micro = cur ? parseUnitRaw(cur) : null;
-      let nextTxt = '';
-      if (micro && BigInt(micro) > 0n) {
-        const txt = fmtRawUsd(micro);
-        nextTxt = txt ? `${fmtUnit(micro, true)} ${txt}` : '';
-      } else {
-        const up = fmtUnitPrice();
-        nextTxt = up ? `1 ${unit} ≈ ${up} (onchain oracle)` : '';
-      }
-      hint.textContent = nextTxt;
-      hint.classList.toggle('hidden', !nextTxt);
+      updateTipHint(hint, inp.value.trim(), unit);
     };
 
     app.onclick = async (e) => {
@@ -4716,13 +4709,7 @@
     }
 
     hydrateMedia(app, route.active.circle, gen).catch(() => {});
-    ensureUserDir(route.active.circle).then(() => {
-      if (!isGen(gen)) return;
-      hydrateBios(app, route.active.circle, gen).catch(() => {});
-      hydrateAuthors(app, null, gen).catch(() => {});
-    }).catch(() => {
-      if (isGen(gen)) hydrateBios(app, route.active.circle, gen).catch(() => {});
-    });
+    hydratePostAuthors(app, route.active.circle, gen);
     hydrateBalances(app, true, gen).catch(() => {});
   }
 
@@ -4943,15 +4930,8 @@
     if (!isGen(gen)) return;
     $('app').innerHTML = `
       <div class="cat-bar"><span>Search: ${esc(q)}</span><span>${hits.length} matches (${scope} in Circle #${route.active.index})</span></div>
-      <div class="table-wrap"><table class="board topics-table${hits.length ? '' : ' is-empty'}"><thead><tr><th class="num">ID</th><th>Topic</th><th class="num">Replies</th><th class="num">Score</th><th class="num">Last Activity</th></tr></thead>
-      <tbody id="topics-tbody">${rowsHtml}</tbody></table></div>`;
-    ensureUserDir(route.active.circle).then(() => {
-      if (!isGen(gen)) return;
-      hydrateBios($('app'), route.active.circle, gen).catch(() => {});
-      hydrateAuthors($('app'), null, gen).catch(() => {});
-    }).catch(() => {
-      if (isGen(gen)) hydrateBios($('app'), route.active.circle, gen).catch(() => {});
-    });
+      ${renderTopicsTable(hits, rowsHtml)}`;
+    hydratePostAuthors($('app'), route.active.circle, gen);
     hydrateLastReplies($('app'), route, hits, null, gen).catch(() => {});
     hydrateBalances($('app'), true, gen).catch(() => {});
   }
@@ -5042,8 +5022,8 @@
     app.innerHTML = `
       <div class="cat-bar"><span>Registered Users (Circle #${route.active.index})</span><span>${total} total</span></div>
       <div class="filter-bar">
-        <input id="usr-q" class="input input-inline flex-1" type="search" placeholder="filter by username, display name, bio, or address...">
-        <select id="usr-rf" class="input input-inline">
+        <input id="usr-q" class="input input-inline flex-1" type="search" placeholder="filter users..." aria-label="Filter by username, display name, bio or address">
+        <select id="usr-rf" class="input input-inline" aria-label="Filter by role">
           <option value="all">All roles</option>
           <option value="admin">Admins &amp; Owner</option>
           <option value="mod">Moderators</option>
@@ -5349,14 +5329,12 @@
     }
   }
 
-  async function renderFaq(route, gen = navGen) {
+  function renderFaq(route, gen = navGen) {
     const m = route.active.meta;
     const title = m.title || st.cfg.title || 'This Forum';
     const unit = unitLabel();
-    const cad = await fetchEpochCadence();
-    if (!isGen(gen)) return;
-    const sec = cad.sec || 10;
-    const fmtCd = (ep) => ep > 0 ? `${ep} epochs (≈ ${fmtDuration(ep * sec)})` : 'None';
+    const fmtCd = (ep, sec) => ep > 0 ? `${ep} epochs (≈ ${fmtDuration(ep * sec)})` : 'None';
+    const initSec = cadenceCache.sec || 10;
     const customFaq = !st.customCircle && Array.isArray(st.cfg.faq) && st.cfg.faq.length ? st.cfg.faq : null;
     const items = customFaq || [
       {
@@ -5414,8 +5392,8 @@
       <div class="table-wrap"><table class="board kv-table">
         <tbody>
           <tr><th class="th-label">Status</th><td>${m.read_only ? '<span class="badge err">Read-Only</span>' : '<span class="badge ok">Open</span>'}${m.reg_paused ? ' <span class="badge arch">Registrations Paused</span>' : ''}</td></tr>
-          <tr><th>New-Account Cooldown</th><td>${esc(fmtCd(m.reg_cooldown))}</td></tr>
-          <tr><th>Post Cooldown</th><td>${esc(fmtCd(m.post_cooldown))}</td></tr>
+          <tr><th>New-Account Cooldown</th><td data-faq-cd="reg">${esc(fmtCd(m.reg_cooldown, initSec))}</td></tr>
+          <tr><th>Post Cooldown</th><td data-faq-cd="post">${esc(fmtCd(m.post_cooldown, initSec))}</td></tr>
           <tr><th>Min Reputation (Topics)</th><td>${m.min_rep_topic}</td></tr>
           <tr><th>Min Reputation (Images)</th><td>${m.min_rep_media}</td></tr>
           <tr><th>Min Reputation (Voting)</th><td>${m.min_rep_vote}</td></tr>
@@ -5423,6 +5401,15 @@
           <tr><th>Active Circle</th><td class="mono">${esc(route.active.circle)}</td></tr>
         </tbody>
       </table></div>`;
+    if (m.reg_cooldown > 0 || m.post_cooldown > 0) {
+      fetchEpochCadence().then((cad) => {
+        if (!isGen(gen) || !cad?.sec) return;
+        const rEl = $('app')?.querySelector('[data-faq-cd="reg"]');
+        const pEl = $('app')?.querySelector('[data-faq-cd="post"]');
+        if (rEl) rEl.textContent = lowerText(fmtCd(m.reg_cooldown, cad.sec));
+        if (pEl) pEl.textContent = lowerText(fmtCd(m.post_cooldown, cad.sec));
+      }).catch(() => {});
+    }
   }
 
   function renderDocs() {
@@ -5755,6 +5742,13 @@
     let tab = st.account.signedIn ? 'account' : (initialTab || (pending ? 'register' : 'signin'));
     const unit = unitLabel();
 
+    const setMsg = (txt, cls = 'status-wait') => {
+      const el = $('wm-msg');
+      if (!el) return;
+      el.className = txt ? cls : '';
+      el.textContent = lowerText(txt);
+    };
+
     const draw = async (refocus = false) => {
       stopRegPoll();
       const body = $('wm-body');
@@ -5833,11 +5827,6 @@
           </div>
           <div id="wm-msg"></div>`;
 
-        const setMsg = (txt, cls = 'status-wait') => {
-          const el = $('wm-msg');
-          el.className = txt ? cls : '';
-          el.textContent = lowerText(txt);
-        };
         const closeOnProf = () => closeAccountModal();
         const pa = $('ac-prof-avatar');
         const pl = $('ac-prof-link');
@@ -6004,11 +5993,6 @@
       $('wm-tab-in').onclick = () => { tab = 'signin'; draw(true); };
       $('wm-tab-reg').onclick = () => { tab = 'register'; draw(true); };
       const pane = $('wm-pane');
-      const setMsg = (txt, cls = 'status-wait') => {
-        const el = $('wm-msg');
-        el.className = txt ? cls : '';
-        el.textContent = lowerText(txt);
-      };
 
       if (tab === 'signin') {
         pane.innerHTML = `
@@ -6410,7 +6394,7 @@
     const savedScrollY = preserveScroll ? window.scrollY : 0;
 
     renderChrome(route);
-    const isSyncRoute = route.p === '/circles' || route.p === '/shards' || route.p === '/docs' || route.p === '/launch';
+    const isSyncRoute = route.p === '/circles' || route.p === '/shards' || route.p === '/docs' || route.p === '/faq' || route.p === '/launch';
     if (!preserveScroll) {
       app.onclick = null;
       app.oninput = null;
@@ -6435,7 +6419,9 @@
         app.oninput = null;
         renderDocs();
       } else if (route.p === '/faq') {
-        await renderFaq(route, gen);
+        app.onclick = null;
+        app.oninput = null;
+        renderFaq(route, gen);
       } else if (route.p === '/launch') {
         app.onclick = null;
         app.oninput = null;
