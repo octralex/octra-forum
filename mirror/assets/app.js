@@ -2077,6 +2077,9 @@
     const sel = 'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])';
     return Array.from(modal.querySelectorAll(sel)).filter((el) => {
       if (el.hidden || el.closest('[hidden], .hidden')) return false;
+      const closedDet = el.closest('details:not([open])');
+      if (closedDet && !(el.tagName === 'SUMMARY' && el.parentElement === closedDet)) return false;
+      if (el.getClientRects().length === 0) return false;
       const cs = getComputedStyle(el);
       return cs.display !== 'none' && cs.visibility !== 'hidden';
     });
@@ -2115,40 +2118,34 @@
         return;
       }
       if (e.key === 'Tab') {
+        e.preventDefault();
         const focusables = getModalFocusables(top.el);
         if (!focusables.length) {
-          e.preventDefault();
           top.el.querySelector('.modal-card')?.focus({ preventScroll: true });
           return;
         }
-        const first = focusables[0];
-        const last = focusables[focusables.length - 1];
-        const cur = document.activeElement;
-        if (!top.el.contains(cur)) {
-          e.preventDefault();
-          (e.shiftKey ? last : first).focus({ preventScroll: true });
-        } else if (e.shiftKey && cur === first) {
-          e.preventDefault();
-          last.focus({ preventScroll: true });
-        } else if (!e.shiftKey && cur === last) {
-          e.preventDefault();
-          first.focus({ preventScroll: true });
-        }
+        const idx = focusables.indexOf(document.activeElement);
+        const nextIdx = idx < 0
+          ? (e.shiftKey ? focusables.length - 1 : 0)
+          : (idx + (e.shiftKey ? -1 : 1) + focusables.length) % focusables.length;
+        focusables[nextIdx].focus({ preventScroll: true });
       }
     }, true);
   }
 
-  function activateModal(modal, onClose) {
+  function activateModal(modal, onClose, openerEl = null) {
     bindModalKeys();
     const existing = modalStack.findIndex((m) => m.el === modal);
     if (existing >= 0) {
       modalStack[existing].onClose = onClose;
     } else {
-      const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      const opener = (openerEl instanceof HTMLElement ? openerEl : null)
+        || (document.activeElement instanceof HTMLElement ? document.activeElement : null);
       modalStack.push({ el: modal, opener, onClose });
     }
     modal.classList.remove('hidden');
     document.body.classList.add('modal-open');
+    document.querySelector('.wrap')?.setAttribute('inert', '');
     focusModalContent(modal, true);
   }
 
@@ -2158,6 +2155,7 @@
     modal.classList.add('hidden');
     if (!modalStack.length) {
       document.body.classList.remove('modal-open');
+      document.querySelector('.wrap')?.removeAttribute('inert');
     }
     if (entry?.opener && entry.opener.isConnected) {
       entry.opener.focus({ preventScroll: true });
@@ -3940,7 +3938,7 @@
           <div class="form-row"><button type="button" id="feed-signin-btn" class="btn btn-primary">sign in / register</button></div>
         </div>`;
       const btn = $('feed-signin-btn');
-      if (btn) btn.onclick = () => openAccountModal('signin');
+      if (btn) btn.onclick = () => openAccountModal('signin', btn);
       return;
     }
     if (m.privacy_mode === 1 && !st.e2eKey) {
@@ -4095,7 +4093,7 @@
     const tBtn = $('toggle-compose');
     if (tBtn) {
       tBtn.onclick = () => {
-        if (!effectiveAddr()) return openAccountModal('register');
+        if (!effectiveAddr()) return openAccountModal('register', tBtn);
         $('compose-panel').hidden = !$('compose-panel').hidden;
         if (!$('compose-panel').hidden) $('nt-title').focus();
       };
@@ -4547,7 +4545,7 @@
           const box = app.querySelector(`[data-tip-box="${k}"]`);
           if (box) box.hidden = !box.hidden;
         } else if (tipVal || tipCustomGo) {
-          if (!st.account.signedIn) return openAccountModal('signin');
+          if (!st.account.signedIn) return openAccountModal('signin', btn);
           const pKey = btn.getAttribute('data-tip-key');
           const postMeta = postMap.get(pKey);
           const msgEl = pKey ? app.querySelector(`[data-tip-msg="${pKey}"]`) : null;
@@ -4685,7 +4683,7 @@
     const rpSubmit = $('rp-submit');
     if (rpSubmit) {
       rpSubmit.onclick = async () => {
-        if (!effectiveAddr()) return openAccountModal('register');
+        if (!effectiveAddr()) return openAccountModal('register', rpSubmit);
         const rawBody = $('rp-body').value.trim();
         if (!rawBody) return flashBanner('tx-banner', 'Reply text is required.', 'err');
         if (m.privacy_mode !== 1 && utf8Len(rawBody) > 2048) {
@@ -5626,7 +5624,7 @@
     syncUi();
 
     $('ln-go').onclick = async () => {
-      if (!st.account.signedIn) return openAccountModal('signin');
+      if (!st.account.signedIn) return openAccountModal('signin', $('ln-go'));
       const mode = $('ln-mode').value;
       const title = $('ln-title').value.trim();
       const desc = $('ln-desc').value.trim();
@@ -5749,10 +5747,10 @@
     deactivateModal($('wallet-modal'));
   }
 
-  function openAccountModal(initialTab = null) {
+  function openAccountModal(initialTab = null, openerEl = null) {
     stopRegPoll();
     const modal = $('wallet-modal');
-    activateModal(modal, closeAccountModal);
+    activateModal(modal, closeAccountModal, openerEl);
     let pending = loadPendingReg();
     let tab = st.account.signedIn ? 'account' : (initialTab || (pending ? 'register' : 'signin'));
     const unit = unitLabel();
@@ -6553,7 +6551,7 @@
       st.pendingModal = 'signin';
       return;
     }
-    openAccountModal();
+    openAccountModal(null, $('wallet-btn'));
   };
   $('wm-close').onclick = closeAccountModal;
   $('wallet-modal').onclick = (e) => { if (e.target === $('wallet-modal')) closeAccountModal(); };

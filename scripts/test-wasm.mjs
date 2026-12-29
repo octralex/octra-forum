@@ -674,7 +674,7 @@ test('CSP origins in mirror/_headers and mirror/index.html match mirror/forum.co
   assert.ok(appJs.includes('let navGen = 0;') && appJs.includes('if (!isGen(gen)) return;'), 'app.js must guard async renders with monotonic navGen');
   assert.ok(!appJs.includes('sortTopicRows(') && !appJs.includes('sortBoardRows('), 'app.js must not reorder visible rows during background hydration');
   assert.ok(appJs.includes('bootClient(') && appJs.includes('boot-retry-btn'), 'app.js must provide retryable boot recovery');
-  assert.ok(appJs.includes('activateModal(') && appJs.includes("e.key === 'Escape'"), 'app.js must trap modal focus and handle Escape');
+  assert.ok(appJs.includes('activateModal(') && appJs.includes("e.key === 'Escape'") && appJs.includes("setAttribute('inert', '')") && appJs.includes('details:not([open])'), 'app.js must trap modal focus across closed details, mark background inert, and handle Escape');
 });
 
 test('social preview edge function renders dynamic metadata, protects E2E privacy, and scopes media proxy', async () => {
