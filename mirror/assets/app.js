@@ -5444,6 +5444,14 @@
           <li><strong>Administer onchain:</strong> The deploying account starts as Owner (<code>role = 2</code>) and can add boards, pin topics, promote admins/moderators, ban abusive accounts, and tune cooldowns and reputation minimums from <code>/admin</code> and <code>/users</code>.</li>
           <li><strong>Host anywhere:</strong> Publish the static <code>mirror/</code> directory on Cloudflare Pages or any root-path static host with SPA fallback to <code>index.html</code>.</li>
         </ul>
+
+        <h3>Trust Model &amp; Security Boundaries</h3>
+        <ul>
+          <li><strong>Owner permissions:</strong> The circle owner controls boards, posting policy (including <code>read_only</code>), roles, staged rollover (<code>spawn_next</code> / <code>import_user</code> / <code>seal_next</code>), and <code>sweep</code> for accidental direct transfers. Tips pay post authors atomically, so the circle never custodies user funds.</li>
+          <li><strong>Limits of control:</strong> Owners and admins cannot edit other users' posts, cannot erase historical ledger transactions (hiding is UI-only), and cannot spend from user forum wallets or linked wallets.</li>
+          <li><strong>Voting vs. weight:</strong> Voting is 1 account = 1 vote. Displayed holder weight is informational context only and does not multiply vote counts.</li>
+          <li><strong>Mirror trust &amp; vaults:</strong> Any public web mirror serves frontend JS you can audit or self-host via <code>mirror/</code>, <code>cli/forum.mjs</code>, or <code>oct://&lt;circle&gt;/index.html</code>. Encrypted account vaults live permanently onchain (<code>PBKDF2-SHA256</code> 600k + <code>AES-256-GCM</code>), so use a strong generated passphrase and keep only small spending amounts in your forum wallet.</li>
+        </ul>
       </div>`;
   }
 
@@ -5464,6 +5472,7 @@
             <option value="sealed">sealed circle (webcli)</option>
           </select>
           <div id="ln-mode-desc" class="muted"></div>
+          <div id="ln-mode-warn" class="banner hidden"></div>
         </div>
         <div class="admin-grid">
           <div class="setting-field">
@@ -5590,12 +5599,22 @@
 
     const modeDescs = {
       public: 'open read, mirrorable at /?c=<id>, public_resources.',
-      encrypted: 'onchain-enforced E2E AES-256-GCM posts and media with optional member allowlist.',
-      sealed: 'native sealed_read OCRS1 encrypted assets. circle_call tx params stay visible onchain.'
+      encrypted: 'onchain-enforced E2E AES-256-GCM posts and media with optional member allowlist. shared group passphrase: removing a member does not revoke access to past posts.',
+      sealed: 'native sealed_read OCRS1 encrypted circle assets.'
     };
     const syncUi = () => {
       const m = $('ln-mode').value;
       $('ln-mode-desc').textContent = modeDescs[m] || '';
+      const warn = $('ln-mode-warn');
+      if (warn) {
+        if (m === 'sealed') {
+          warn.textContent = 'warning: sealed mode encrypts only OCRS1 circle assets. topic titles, replies, votes, and flags sent via circle_call remain publicly visible onchain unless encrypted client-side. choose private encrypted group (E2E2) if post contents must stay private.';
+          warn.className = 'banner';
+        } else {
+          warn.textContent = '';
+          warn.className = 'banner hidden';
+        }
+      }
       $('ln-pass-wrap').hidden = m === 'public';
       $('ln-gate-wrap').hidden = m !== 'encrypted';
       $('ln-seal-opts').hidden = m !== 'sealed';
