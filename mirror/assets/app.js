@@ -73,12 +73,24 @@
   const LEGACY_SESSION_KEY = 'octra_forum_acct_v2';
   const $ = (id) => document.getElementById(id);
 
+  const initCustomCircle = (() => {
+    try {
+      const c = new URLSearchParams(location.search).get('c') || '';
+      return CIRCLE_RE.test(c) ? c : '';
+    } catch (_) {
+      return '';
+    }
+  })();
+
   const st = {
     cfg: null,
     ver: null,
+    bootReady: false,
+    pendingNav: null,
+    pendingModal: null,
     rpcIdx: 0,
     rootCircle: '',
-    customCircle: '',
+    customCircle: initCustomCircle,
     shards: [],
     shardIdx: 1,
     active: null,
@@ -1023,8 +1035,13 @@
   let rpcInFlight = 0;
   const rpcWaiters = [];
   const MAX_RPC_CONC = 6;
+  const MAX_CIRCLE_VIEW_CONC = 3;
   const viewQueues = new Map();
   const viewInflight = new Map();
+  let navGen = 0;
+  const isGen = (g) => g === navGen;
+  const modalStack = [];
+  let modalKeysBound = false;
   const TX_STORE_KEY = 'octra_forum_tx_v1';
   const MEDIA_STORE_KEY = 'octra_forum_media_v1';
   const snapStoreKey = () => `octra_forum_snap_v2:${st.rootCircle}`;
@@ -1095,6 +1112,9 @@
             }
           }
         }
+        if (snap.priceOracle && typeof snap.priceOracle === 'object' && num(snap.priceOracle.price) > 0 && now - num(snap.priceOracle.ts) < 300000) {
+          st.priceOracle = snap.priceOracle;
+        }
       }
     } catch (_) {}
   }
@@ -1154,7 +1174,7 @@
         for (const [addr, h] of Array.from(st.handleCache.entries()).slice(-300)) {
           handles[addr] = h;
         }
-        localStorage.setItem(snapStoreKey(), JSON.stringify({ ts: Date.now(), shards: st.shards, views, holders, lastReplies, bios, handles }));
+        localStorage.setItem(snapStoreKey(), JSON.stringify({ ts: Date.now(), shards: st.shards, views, holders, lastReplies, bios, handles, priceOracle: st.priceOracle }));
       } catch (_) {}
     }, 500);
   }
@@ -1182,26 +1202,38 @@
     }
   }
 
-  function runCircleViewQueued(circle, fn) {
-    const prev = viewQueues.get(circle) || Promise.resolve();
-    const run = prev.catch(() => {}).then(fn);
-    const tail = run.catch(() => {});
-    viewQueues.set(circle, tail);
-    tail.finally(() => {
-      if (viewQueues.get(circle) === tail) viewQueues.delete(circle);
-    });
-    return run;
+  async function runCircleViewQueued(circle, fn) {
+    let q = viewQueues.get(circle);
+    if (!q) {
+      q = { active: 0, waiters: [] };
+      viewQueues.set(circle, q);
+    }
+    if (q.active < MAX_CIRCLE_VIEW_CONC) {
+      q.active++;
+    } else {
+      await new Promise((r) => q.waiters.push(r));
+    }
+    try {
+      return await fn();
+    } finally {
+      const next = q.waiters.shift();
+      if (next) {
+        next();
+      } else {
+        q.active--;
+        if (q.active === 0 && viewQueues.get(circle) === q) viewQueues.delete(circle);
+      }
+    }
   }
 
   async function acquireRpcSlot() {
     if (rpcInFlight < MAX_RPC_CONC) { rpcInFlight++; return; }
     await new Promise((r) => rpcWaiters.push(r));
-    rpcInFlight++;
   }
   function releaseRpcSlot() {
-    rpcInFlight = Math.max(0, rpcInFlight - 1);
     const next = rpcWaiters.shift();
-    if (next) next();
+    if (next) { next(); return; }
+    rpcInFlight = Math.max(0, rpcInFlight - 1);
   }
 
   async function rpcCall(method, params = [], opts = null) {
@@ -1807,7 +1839,8 @@
       const title = usd ? `${baseTitle} | ${usd} (onchain oracle)` : baseTitle;
       return `<span class="badge bal" data-bal="${esc(addr)}"${prefAttr} data-usd-raw="${esc(cached.totalRaw)}" data-usd-mode="title" data-title-base="${esc(baseTitle)}" title="${esc(title)}">${esc(txt)}</span>`;
     }
-    return `<span class="badge bal hidden" data-bal="${esc(addr)}"${prefAttr}></span>`;
+    const ph = `${lowerText(prefix)}0.00 ${unitLabel()}`;
+    return `<span class="badge bal bal-placeholder" data-bal="${esc(addr)}"${prefAttr} aria-hidden="true">${esc(ph)}</span>`;
   }
 
   function getCachedBio(addr) {
@@ -1845,8 +1878,8 @@
     }
   }
 
-  async function hydrateBios(rootEl, circle) {
-    if (!rootEl || !CIRCLE_RE.test(circle || '')) return;
+  async function hydrateBios(rootEl, circle, gen = navGen) {
+    if (!rootEl || !CIRCLE_RE.test(circle || '') || !isGen(gen)) return;
     const nodes = [
       ...rootEl.querySelectorAll('[data-author-bio]'),
       ...rootEl.querySelectorAll('[data-author-bio-short]')
@@ -1863,16 +1896,20 @@
     }
     if (!missing.size) return;
     let changed = false;
-    await Promise.all(Array.from(missing).map(async (addr) => {
-      try {
-        const u = normUser(await view(circle, 'get_user', [addr]));
-        if (!u) return;
-        const bio = u.exists ? str(u.bio).trim() : '';
-        st.bioCache.set(addr, bio);
-        changed = true;
-        applyBioDom(rootEl, addr, bio);
-      } catch (_) {}
-    }));
+    const list = Array.from(missing);
+    for (let i = 0; i < list.length; i += 4) {
+      if (!isGen(gen)) return;
+      await Promise.all(list.slice(i, i + 4).map(async (addr) => {
+        try {
+          const u = normUser(await view(circle, 'get_user', [addr]));
+          if (!u) return;
+          const bio = u.exists ? str(u.bio).trim() : '';
+          st.bioCache.set(addr, bio);
+          changed = true;
+          if (isGen(gen)) applyBioDom(rootEl, addr, bio);
+        } catch (_) {}
+      }));
+    }
     if (changed) scheduleSnapSave();
   }
 
@@ -1890,34 +1927,43 @@
     return label ? esc(label) : `<span class="mono nowrap">${esc(shortAddr(addr))}</span>`;
   }
 
-  async function hydrateAuthors(rootEl, infoMap = null) {
+  async function hydrateAuthors(rootEl, infoMap = null, gen = navGen) {
+    if (!rootEl || !isGen(gen)) return;
     const nodes = Array.from(rootEl.querySelectorAll('[data-author-id]'));
     if (!nodes.length) return;
     const addrs = [...new Set(nodes.map((n) => n.getAttribute('data-author-id')).filter((a) => CIRCLE_RE.test(a)))];
     const resolved = new Map();
-    await Promise.all(addrs.map(async (addr) => {
-      let handle = infoMap?.get(addr)?.handle;
-      if (handle === undefined) {
-        const cached = st.holderCache.get(addr);
-        if (cached && cached.handle) {
-          handle = cached.handle;
-        } else {
-          const acc = await findAccount(addr).catch(() => null);
-          handle = str(acc?.handle);
+    for (let i = 0; i < addrs.length; i += 6) {
+      if (!isGen(gen)) return;
+      await Promise.all(addrs.slice(i, i + 6).map(async (addr) => {
+        let handle = infoMap?.get(addr)?.handle;
+        if (handle === undefined) {
+          const cached = st.holderCache.get(addr);
+          const dirH = str(st.handleCache.get(addr));
+          if (cached && cached.handle) {
+            handle = cached.handle;
+          } else if (dirH) {
+            handle = dirH;
+          } else {
+            const acc = await findAccount(addr).catch(() => null);
+            handle = str(acc?.handle);
+          }
         }
-      }
-      const matching = nodes.filter((el) => el.isConnected && el.getAttribute('data-author-id') === addr);
-      for (const el of matching) {
-        const raw = el.getAttribute('data-author-raw') || '';
-        const safe = await resolveSafeAuthorLabel(addr, raw, handle);
-        resolved.set(`${addr}:${raw}`, safe);
-        const h = st.holderCache.get(addr);
-        if (h && safe && h.safeName !== safe) {
-          h.safeName = safe;
-          scheduleSnapSave();
+        if (!isGen(gen)) return;
+        const matching = nodes.filter((el) => el.isConnected && el.getAttribute('data-author-id') === addr);
+        for (const el of matching) {
+          const raw = el.getAttribute('data-author-raw') || '';
+          const safe = await resolveSafeAuthorLabel(addr, raw, handle);
+          resolved.set(`${addr}:${raw}`, safe);
+          const h = st.holderCache.get(addr);
+          if (h && safe && h.safeName !== safe) {
+            h.safeName = safe;
+            scheduleSnapSave();
+          }
         }
-      }
-    }));
+      }));
+    }
+    if (!isGen(gen)) return;
     for (const el of nodes) {
       if (!el.isConnected) continue;
       const addr = el.getAttribute('data-author-id') || '';
@@ -1933,39 +1979,51 @@
     }
   }
 
-  async function hydrateBalances(rootEl, includeFunders = true) {
+  async function hydrateBalances(rootEl, includeFunders = true, gen = navGen) {
+    if (!rootEl || !isGen(gen)) return;
     const balNodes = Array.from(rootEl.querySelectorAll('[data-bal]'));
     const authNodes = Array.from(rootEl.querySelectorAll('[data-author-id]'));
     const balAddrs = balNodes.map((n) => n.getAttribute('data-bal')).filter((a) => CIRCLE_RE.test(a));
     const authAddrs = authNodes.map((n) => n.getAttribute('data-author-id')).filter((a) => CIRCLE_RE.test(a));
     const addrs = [...new Set([...balAddrs, ...authAddrs])];
     const infoMap = new Map();
-    await Promise.all(addrs.map(async (addr) => {
-      const info = await resolveHolderInfo(addr, false, includeFunders);
-      infoMap.set(addr, info);
-    }));
-    for (const el of balNodes) {
-      if (!el.isConnected) continue;
-      const addr = el.getAttribute('data-bal') || '';
-      const info = infoMap.get(addr);
-      if (!info) continue;
-      if (!info.complete && !st.holderCache.has(addr)) continue;
-      const pref = el.getAttribute('data-bal-prefix') || '';
-      const nextText = `${lowerText(pref)}${fmtUnit(info.totalRaw, true)}`;
-      const baseTitle = info.hasFunders && info.mainAddr
-        ? `holder weight (forum wallet + linked wallet ${shortAddr(info.mainAddr)})`
-        : 'holder weight';
-      const rawStr = info.totalRaw.toString();
-      const usd = fmtRawUsd(rawStr);
-      const nextTitle = usd ? `${baseTitle} | ${usd} (onchain oracle)` : baseTitle;
-      el.setAttribute('data-usd-raw', rawStr);
-      el.setAttribute('data-usd-mode', 'title');
-      el.setAttribute('data-title-base', baseTitle);
-      if (el.textContent !== nextText) el.textContent = nextText;
-      if (el.title !== nextTitle) el.title = nextTitle;
-      el.classList.remove('hidden');
+    const applyChunk = (chunkSet) => {
+      if (!isGen(gen)) return;
+      for (const el of balNodes) {
+        if (!el.isConnected) continue;
+        const addr = el.getAttribute('data-bal') || '';
+        if (!chunkSet.has(addr)) continue;
+        const info = infoMap.get(addr);
+        if (!info) continue;
+        if (!info.complete && !st.holderCache.has(addr)) continue;
+        const pref = el.getAttribute('data-bal-prefix') || '';
+        const nextText = `${lowerText(pref)}${fmtUnit(info.totalRaw, true)}`;
+        const baseTitle = info.hasFunders && info.mainAddr
+          ? `holder weight (forum wallet + linked wallet ${shortAddr(info.mainAddr)})`
+          : 'holder weight';
+        const rawStr = info.totalRaw.toString();
+        const usd = fmtRawUsd(rawStr);
+        const nextTitle = usd ? `${baseTitle} | ${usd} (onchain oracle)` : baseTitle;
+        el.setAttribute('data-usd-raw', rawStr);
+        el.setAttribute('data-usd-mode', 'title');
+        el.setAttribute('data-title-base', baseTitle);
+        if (el.textContent !== nextText) el.textContent = nextText;
+        if (el.title !== nextTitle) el.title = nextTitle;
+        el.classList.remove('hidden', 'bal-placeholder');
+        el.removeAttribute('aria-hidden');
+      }
+    };
+    for (let i = 0; i < addrs.length; i += 4) {
+      if (!isGen(gen)) return;
+      const chunk = addrs.slice(i, i + 4);
+      await Promise.all(chunk.map(async (addr) => {
+        const info = await resolveHolderInfo(addr, false, includeFunders);
+        infoMap.set(addr, info);
+      }));
+      applyChunk(new Set(chunk));
     }
-    await hydrateAuthors(rootEl, infoMap);
+    if (!isGen(gen)) return;
+    await hydrateAuthors(rootEl, infoMap, gen);
   }
 
   async function refreshAccountContext() {
@@ -2014,6 +2072,98 @@
     el.textContent = lowerText(text);
   }
 
+  function getModalFocusables(modal) {
+    if (!modal) return [];
+    const sel = 'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])';
+    return Array.from(modal.querySelectorAll(sel)).filter((el) => {
+      if (el.hidden || el.closest('[hidden], .hidden')) return false;
+      const cs = getComputedStyle(el);
+      return cs.display !== 'none' && cs.visibility !== 'hidden';
+    });
+  }
+
+  function focusModalContent(modal, preferBody = true) {
+    if (!modal || modal.classList.contains('hidden')) return;
+    if (preferBody) {
+      const bodyEl = modal.querySelector('.modal-body');
+      const bodyFocusables = getModalFocusables(bodyEl);
+      if (bodyFocusables.length) {
+        const pref = bodyFocusables.find((el) => /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName)) || bodyFocusables[0];
+        pref.focus({ preventScroll: true });
+        return;
+      }
+    }
+    const all = getModalFocusables(modal);
+    if (all.length) {
+      all[0].focus({ preventScroll: true });
+      return;
+    }
+    modal.querySelector('.modal-card')?.focus({ preventScroll: true });
+  }
+
+  function bindModalKeys() {
+    if (modalKeysBound) return;
+    modalKeysBound = true;
+    document.addEventListener('keydown', (e) => {
+      if (!modalStack.length) return;
+      const top = modalStack[modalStack.length - 1];
+      if (!top || top.el.classList.contains('hidden')) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        top.onClose();
+        return;
+      }
+      if (e.key === 'Tab') {
+        const focusables = getModalFocusables(top.el);
+        if (!focusables.length) {
+          e.preventDefault();
+          top.el.querySelector('.modal-card')?.focus({ preventScroll: true });
+          return;
+        }
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        const cur = document.activeElement;
+        if (!top.el.contains(cur)) {
+          e.preventDefault();
+          (e.shiftKey ? last : first).focus({ preventScroll: true });
+        } else if (e.shiftKey && cur === first) {
+          e.preventDefault();
+          last.focus({ preventScroll: true });
+        } else if (!e.shiftKey && cur === last) {
+          e.preventDefault();
+          first.focus({ preventScroll: true });
+        }
+      }
+    }, true);
+  }
+
+  function activateModal(modal, onClose) {
+    bindModalKeys();
+    const existing = modalStack.findIndex((m) => m.el === modal);
+    if (existing >= 0) {
+      modalStack[existing].onClose = onClose;
+    } else {
+      const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      modalStack.push({ el: modal, opener, onClose });
+    }
+    modal.classList.remove('hidden');
+    document.body.classList.add('modal-open');
+    focusModalContent(modal, true);
+  }
+
+  function deactivateModal(modal) {
+    const idx = modalStack.findIndex((m) => m.el === modal);
+    const entry = idx >= 0 ? modalStack.splice(idx, 1)[0] : null;
+    modal.classList.add('hidden');
+    if (!modalStack.length) {
+      document.body.classList.remove('modal-open');
+    }
+    if (entry?.opener && entry.opener.isConnected) {
+      entry.opener.focus({ preventScroll: true });
+    }
+  }
+
   function openConfirmModal(title, lines, okLabel = 'confirm') {
     return new Promise((resolve) => {
       const modal = $('confirm-modal');
@@ -2025,13 +2175,16 @@
           <button type="button" id="cm-ok" class="btn btn-primary">${esc(lowerText(okLabel))}</button>
           <button type="button" id="cm-cancel" class="btn">cancel</button>
         </div>`;
-      modal.classList.remove('hidden');
+      let done = false;
       const finish = (v) => {
-        modal.classList.add('hidden');
+        if (done) return;
+        done = true;
+        deactivateModal(modal);
         $('cm-close').onclick = null;
         modal.onclick = null;
         resolve(v);
       };
+      activateModal(modal, () => finish(false));
       $('cm-ok').onclick = () => finish(true);
       $('cm-cancel').onclick = () => finish(false);
       $('cm-close').onclick = () => finish(false);
@@ -2585,10 +2738,8 @@
     if (refBtn) {
       refBtn.onclick = async () => {
         st.stageRefreshPendingUi = false;
-        const y = window.scrollY;
         await walkShards(true).catch(() => {});
-        await render();
-        window.scrollTo(0, y);
+        await render({ preserveScroll: true });
         renderStageBar();
       };
     }
@@ -2673,7 +2824,7 @@
     }
 
     const scrollY = window.scrollY;
-    await render();
+    await render({ preserveScroll: true });
     st.liveFp = metaFingerprint(st.active?.meta);
     if (replySnap) {
       const nextRp = $('rp-body');
@@ -3038,16 +3189,23 @@
     }
   }
 
-  async function hydrateMedia(rootEl, circle) {
+  async function hydrateMedia(rootEl, circle, gen = navGen) {
+    if (!rootEl || !isGen(gen)) return;
     const slots = rootEl.querySelectorAll('[data-media]');
     await Promise.all(Array.from(slots).map(async (el) => {
       const path = el.getAttribute('data-media');
       const url = await fetchAssetUrl(circle, path);
-      if (!url) { el.textContent = `[media unavailable: ${path}]`; return; }
+      if (!isGen(gen) || !el.isConnected) return;
+      if (!url) {
+        el.classList.add('is-error');
+        el.innerHTML = `<span class="muted">${esc(`[media unavailable: ${path}]`)}</span>`;
+        return;
+      }
       const img = document.createElement('img');
       img.className = 'post-media';
       img.src = url;
       img.alt = path;
+      el.classList.add('is-loaded');
       el.replaceChildren(img);
     }));
   }
@@ -3091,11 +3249,12 @@
   }
 
   function parseRoute() {
+    if (!st.shards.length) return null;
     let p = location.pathname || '/';
     const sp = new URLSearchParams(location.search);
     const page = Math.max(1, num(sp.get('page'), 1));
     const offset = Math.max(0, num(sp.get('offset'), 0));
-    let shardIdx = st.shards.length ? st.shards[st.shards.length - 1].index : 1;
+    let shardIdx = st.shards[st.shards.length - 1].index;
     const sm = p.match(/^\/s\/(\d+)(\/.*)?$/);
     if (sm) { shardIdx = num(sm[1], 1); p = sm[2] || '/'; }
     const tip = st.shards[st.shards.length - 1];
@@ -3295,36 +3454,8 @@
     return `${tLink} <span class="muted">by ${oAuthor} | <span class="nowrap">epoch ${topic.created}</span></span>`;
   }
 
-  function sortBoardRows(tbody) {
-    if (!tbody || !tbody.isConnected) return;
-    const rows = Array.from(tbody.querySelectorAll('tr[data-board-row]'));
-    if (rows.length < 2) return;
-    rows.sort((a, b) => {
-      const ea = num(a.getAttribute('data-board-epoch'));
-      const eb = num(b.getAttribute('data-board-epoch'));
-      if (eb !== ea) return eb - ea;
-      return num(a.getAttribute('data-board-row')) - num(b.getAttribute('data-board-row'));
-    });
-    for (const r of rows) tbody.appendChild(r);
-  }
-
-  function sortTopicRows(tbody) {
-    if (!tbody || !tbody.isConnected) return;
-    const rows = Array.from(tbody.querySelectorAll('tr[data-topic-row]'));
-    if (rows.length < 2) return;
-    rows.sort((a, b) => {
-      const pa = num(a.getAttribute('data-pinned'));
-      const pb = num(b.getAttribute('data-pinned'));
-      if (pb !== pa) return pb - pa;
-      const ea = num(a.getAttribute('data-topic-epoch'));
-      const eb = num(b.getAttribute('data-topic-epoch'));
-      if (eb !== ea) return eb - ea;
-      return num(b.getAttribute('data-topic-row')) - num(a.getAttribute('data-topic-row'));
-    });
-    for (const r of rows) tbody.appendChild(r);
-  }
-
-  async function hydrateLastReplies(rootEl, route, threads, boardList = null) {
+  async function hydrateLastReplies(rootEl, route, threads, boardList = null, gen = navGen) {
+    if (!rootEl || !isGen(gen)) return;
     const circle = route.active.circle;
     const normList = (Array.isArray(threads) ? threads : []).map((x) => (x && 'tid' in x && typeof x.replies === 'number' ? x : normThread(x))).filter(Boolean);
     const byTid = new Map();
@@ -3348,29 +3479,42 @@
         }
       }
     }
-    const allItems = [...byTid.values(), ...boardExtras];
+    const orderedIds = Array.from(rootEl.querySelectorAll('tr[data-topic-row]')).map((r) => num(r.getAttribute('data-topic-row')));
+    const seen = new Set();
+    const allItems = [];
+    for (const tid of orderedIds) {
+      const t = byTid.get(tid);
+      if (t && !seen.has(t.tid)) { seen.add(t.tid); allItems.push(t); }
+    }
+    for (const t of [...byTid.values(), ...boardExtras]) {
+      if (!seen.has(t.tid)) { seen.add(t.tid); allItems.push(t); }
+    }
     const replyMap = new Map();
-    await Promise.all(allItems.map(async (t) => {
-      if (t.replies === 0) return;
-      const lr = await fetchLastReply(circle, t.tid, t.replies);
-      if (lr) {
-        replyMap.set(t.tid, lr);
-        const cell = rootEl.querySelector(`[data-topic-last="${t.tid}"]`);
-        if (cell && cell.isConnected) {
-          cell.innerHTML = formatTopicLastCell(t, lr);
-          const tr = cell.closest('tr[data-topic-row]');
-          if (tr) tr.setAttribute('data-topic-epoch', String(lr.created));
-          hydrateAuthors(cell).catch(() => {});
+    for (let i = 0; i < allItems.length; i += 4) {
+      if (!isGen(gen)) return;
+      await Promise.all(allItems.slice(i, i + 4).map(async (t) => {
+        if (t.replies === 0) return;
+        const lr = await fetchLastReply(circle, t.tid, t.replies);
+        if (!isGen(gen)) return;
+        if (lr) {
+          replyMap.set(t.tid, lr);
+          const cell = rootEl.querySelector(`[data-topic-last="${t.tid}"]`);
+          if (cell && cell.isConnected) {
+            cell.innerHTML = formatTopicLastCell(t, lr);
+            const tr = cell.closest('tr[data-topic-row]');
+            if (tr) tr.setAttribute('data-topic-epoch', String(lr.created));
+            hydrateAuthors(cell, null, gen).catch(() => {});
+          }
         }
-      }
-    }));
+      }));
+    }
 
-    sortTopicRows(rootEl.querySelector('#topics-tbody'));
-
+    if (!isGen(gen)) return;
     if (Array.isArray(boardList)) {
       const m = route.active.meta;
       const cats = m.categories || ['general'];
       for (let i = 0; i < cats.length; i++) {
+        if (!isGen(gen)) return;
         const cell = rootEl.querySelector(`[data-board-latest="${i}"]`);
         if (!cell || !cell.isConnected) continue;
         const b = boardList[i];
@@ -3407,12 +3551,12 @@
           }
         }
         const dec = best.hidden ? { text: '[hidden]' } : await e2eDecrypt(best.title, circle, best.author, 'title');
+        if (!isGen(gen) || !cell.isConnected) return;
         cell.innerHTML = formatBoardLatestHtml(route.prefix, best, dec.text, bestReply);
         const tr = cell.closest('tr[data-board-row]');
         if (tr) tr.setAttribute('data-board-epoch', String(bestEpoch));
-        hydrateAuthors(cell).catch(() => {});
+        hydrateAuthors(cell, null, gen).catch(() => {});
       }
-      sortBoardRows(rootEl.querySelector('#boards-tbody'));
     }
   }
 
@@ -3783,11 +3927,12 @@
     });
   }
 
-  async function renderPersonalFeed(route) {
+  async function renderPersonalFeed(route, gen = navGen) {
     const app = $('app');
     const m = route.active.meta;
     const cats = m.categories || ['general'];
     if (!st.account.signedIn) {
+      if (!isGen(gen)) return;
       app.innerHTML = `
         <div class="cat-bar"><span>my feed</span></div>
         <div class="box form-grid">
@@ -3799,19 +3944,23 @@
       return;
     }
     if (m.privacy_mode === 1 && !st.e2eKey) {
+      if (!isGen(gen)) return;
       app.innerHTML = `
         <div class="cat-bar"><span>my feed</span></div>
         <div class="box muted">unlock the forum passphrase above to scan encrypted mentions and replies.</div>`;
       return;
     }
-    app.innerHTML = '<div class="cat-bar"><span>my feed</span></div><div class="box muted">scanning recent topics for mentions and replies...</div>';
+    if (!isGen(gen)) return;
+    app.innerHTML = '<div class="cat-bar"><span>my feed</span></div><div class="box muted pending-box">scanning recent topics for mentions and replies...</div>';
     const feed = await scanPersonalFeed(route.active.circle, m, false);
+    if (!isGen(gen)) return;
     const items = feed?.items || [];
     applyFeedIndicators(app);
     let tab = route.sp.get('tab') || 'all';
     if (!['all', 'mentions', 'replies', 'mine'].includes(tab)) tab = 'all';
 
     const drawFeed = () => {
+      if (!isGen(gen)) return;
       const cntAll = items.length;
       const cntMentions = items.filter((x) => x.isMention).length;
       const cntReplies = items.filter((x) => x.isReply).length;
@@ -3865,7 +4014,7 @@
           <tbody>${rows}</tbody>
         </table></div>`;
       normalizeCase(app);
-      hydrateAuthors(app).catch(() => {});
+      hydrateAuthors(app, null, gen).catch(() => {});
 
       const markBtn = $('feed-mark-read');
       if (markBtn) {
@@ -4003,15 +4152,15 @@
     };
   }
 
-  async function renderFeed(route, cat = -1) {
+  async function renderFeed(route, cat = -1, gen = navGen) {
     const app = $('app');
     const m = route.active.meta;
     const cats = m.categories || ['General'];
     const [data, boardsRes] = await Promise.all([
       view(route.active.circle, 'get_threads', [cat, route.page, 20]),
-      view(route.active.circle, 'get_boards', []).catch(() => null),
-      ensureUserDir(route.active.circle).catch(() => null)
+      view(route.active.circle, 'get_boards', []).catch(() => null)
     ]);
+    if (!isGen(gen)) return;
     const total = Math.max(0, num(data?.total));
     const threads = Array.isArray(data?.threads) ? data.threads : [];
     const heading = cat < 0 ? 'Recent Topics' : (cats[cat] || `Board #${cat}`);
@@ -4022,25 +4171,19 @@
     const canPost = !m.archived && (!m.read_only || st.userRole >= 2);
     const mediaAllowed = m.media_enabled !== false || isMod;
     const normThreads = threads.map(normThread).filter(Boolean);
-    const preTasks = [];
-    for (const t of normThreads) {
-      if (t.replies > 0 && !st.lastReplyCache.has(`${route.active.circle}:${t.tid}:${t.replies}`)) {
-        preTasks.push(fetchLastReply(route.active.circle, t.tid, t.replies).catch(() => null));
-      }
-    }
-    if (preTasks.length) {
-      await Promise.race([Promise.all(preTasks), wait(1500)]);
-    }
     const rowsHtml = await renderThreadRows(threads, cats, route.prefix, route.active.circle, m.privacy_mode, isMod && !m.archived);
+    if (!isGen(gen)) return;
     const catOpts = cats.map((c, i) => `<option value="${i}"${cat === i ? ' selected' : ''}>${esc(c)}</option>`).join('');
 
     let boardList = Array.isArray(boardsRes?.boards) ? boardsRes.boards : null;
     if (!boardList) {
       boardList = [];
       for (let i = 0; i < cats.length; i++) {
+        if (!isGen(gen)) return;
         const p = await view(route.active.circle, 'get_threads', [i, 1, 1]).catch(() => ({ total: 0, threads: [] }));
         boardList.push({ cat: i, name: cats[i], count: num(p?.total), latest: p?.threads?.[0] || null });
       }
+      if (!isGen(gen)) return;
     }
 
     const bItems = [];
@@ -4080,6 +4223,7 @@
         }
         ep = bestEpoch;
         const dec = best.hidden ? { text: '[hidden]' } : await e2eDecrypt(str(best.title), route.active.circle, best.author, 'title');
+        if (!isGen(gen)) return;
         lastHtml = formatBoardLatestHtml(route.prefix, best, dec.text, bestReply);
       }
       bItems.push({
@@ -4097,6 +4241,7 @@
       <div class="cat-bar">
         <span>Boards</span>
         <div class="cat-bar-right">
+          <a class="btn btn-sm mobile-jump-btn" href="#recent-topics">topics &darr;</a>
           ${st.userRole >= 2 || (eff && eff === m.owner) ? `<a class="btn btn-sm" href="${esc(routeHref(`${route.prefix}/admin`))}">Manage Boards</a>` : ''}
         </div>
       </div>
@@ -4110,11 +4255,12 @@
       : '';
     const noticeRo = m.read_only ? '<div class="banner">This forum is currently in read-only mode (admin lock active).</div>' : '';
 
+    if (!isGen(gen)) return;
     app.innerHTML = `
       ${noticeRo}
       ${crumbs}
       ${boardsBlock}
-      <div class="cat-bar">
+      <div id="recent-topics" class="cat-bar">
         <span>${esc(heading)} (${total})</span>
         <div class="cat-bar-right">
           ${canPost ? `<button type="button" id="toggle-compose" class="btn btn-accent btn-sm">+ New Topic</button>` : ''}
@@ -4154,21 +4300,26 @@
       </div>`;
 
     wireFeedComposer(route);
-    hydrateLastReplies(app, route, threads, boardList).catch(() => {});
-    hydrateBios(app, route.active.circle).catch(() => {});
-    hydrateBalances(app, true).catch(() => {});
+    ensureUserDir(route.active.circle).then(() => {
+      if (!isGen(gen)) return;
+      hydrateBios(app, route.active.circle, gen).catch(() => {});
+      hydrateAuthors(app, null, gen).catch(() => {});
+    }).catch(() => {
+      if (isGen(gen)) hydrateBios(app, route.active.circle, gen).catch(() => {});
+    });
+    hydrateLastReplies(app, route, threads, boardList, gen).catch(() => {});
+    hydrateBalances(app, true, gen).catch(() => {});
   }
 
-  async function renderThread(route, tid) {
+  async function renderThread(route, tid, gen = navGen) {
     const app = $('app');
     const m = route.active.meta;
     const th = normThread(await view(route.active.circle, 'get_thread', [tid]));
+    if (!isGen(gen)) return;
     if (!th) { app.innerHTML = '<div class="box">Topic not found in this circle.</div>'; return; }
     const offset = route.offset > 0 ? route.offset : (route.page - 1) * 50;
-    const [rpRaw] = await Promise.all([
-      view(route.active.circle, 'get_replies', [tid, offset, 50]),
-      ensureUserDir(route.active.circle).catch(() => null)
-    ]);
+    const rpRaw = await view(route.active.circle, 'get_replies', [tid, offset, 50]);
+    if (!isGen(gen)) return;
     const rpTotal = Math.max(0, num(rpRaw?.total));
     const rpNext = Math.max(0, num(rpRaw?.next_offset));
     const replies = Array.isArray(rpRaw?.replies) ? rpRaw.replies.map(normReply).filter(Boolean) : [];
@@ -4179,6 +4330,7 @@
     const unit = unitLabel();
     const decThTitle = th.hidden ? { text: '[hidden]', ok: false, plaintext: false } : await e2eDecrypt(th.title, route.active.circle, th.author, 'title');
     const decThBody = th.hidden ? { text: '[hidden by moderator]', ok: false, plaintext: false } : await e2eDecrypt(th.body, route.active.circle, th.author, 'body');
+    if (!isGen(gen)) return;
 
     const postMap = new Map();
     const buildPost = (opts) => {
@@ -4223,7 +4375,7 @@
           </td>
           <td class="post-body-cell">
             <div class="post-text">${opts.hidden ? esc(opts.body) : renderPostBody(opts.body)}</div>
-            ${!opts.hidden && opts.media ? `<div data-media="${esc(opts.media)}" class="muted">loading onchain media...</div>` : ''}
+            ${!opts.hidden && opts.media ? `<div class="post-media-slot" data-media="${esc(opts.media)}"><span class="muted">loading onchain media...</span></div>` : ''}
             <div class="post-actions">
               <div class="post-actions-main">
                 <span class="vote-pill${opts.score > 0 ? ' pos' : opts.score < 0 ? ' neg' : ''}" title="net upvotes">${opts.score >= 0 ? '▲' : '▼'} ${opts.score}</span>
@@ -4282,6 +4434,7 @@
         continue;
       }
       const decBody = await e2eDecrypt(r.body, route.active.circle, r.author, 'body');
+      if (!isGen(gen)) return;
       html += buildPost({
         tt: 1, tid: th.tid, seq: r.seq, nested: r.parent > 0,
         headLabel: `Reply #${r.seq}${r.parent ? ` -> #${r.parent}` : ''}`,
@@ -4330,6 +4483,7 @@
           </div>
         </div>`;
     }
+    if (!isGen(gen)) return;
     app.innerHTML = html;
 
     const setReplyParent = (seq) => {
@@ -4563,17 +4717,24 @@
       };
     }
 
-    hydrateMedia(app, route.active.circle).catch(() => {});
-    hydrateBios(app, route.active.circle).catch(() => {});
-    hydrateBalances(app, true).catch(() => {});
+    hydrateMedia(app, route.active.circle, gen).catch(() => {});
+    ensureUserDir(route.active.circle).then(() => {
+      if (!isGen(gen)) return;
+      hydrateBios(app, route.active.circle, gen).catch(() => {});
+      hydrateAuthors(app, null, gen).catch(() => {});
+    }).catch(() => {
+      if (isGen(gen)) hydrateBios(app, route.active.circle, gen).catch(() => {});
+    });
+    hydrateBalances(app, true, gen).catch(() => {});
   }
 
-  async function renderUser(addr) {
+  async function renderUser(addr, gen = navGen) {
     const app = $('app');
     const [results, holder] = await Promise.all([
       Promise.all(st.shards.map((s) => view(s.circle, 'get_user', [addr]).then(normUser).catch(() => null))),
       resolveHolderInfo(addr, false, true)
     ]);
+    if (!isGen(gen)) return;
     const newestOk = Boolean(results.length && results[results.length - 1] !== null);
     let name = '';
     let bio = '';
@@ -4599,6 +4760,7 @@
       scheduleSnapSave();
     }
     const nameCollision = name ? await checkHandleCollision(name, addr) : null;
+    if (!isGen(gen)) return;
     const shownName = nameCollision ? `(suppressed: matches @${nameCollision})` : (name || '(unset)');
     const isSelf = newestOk && effectiveAddr() === addr && !st.active.meta.archived;
     app.innerHTML = `
@@ -4650,12 +4812,13 @@
     }
   }
 
-  async function renderMod(route) {
+  async function renderMod(route, gen = navGen) {
     const app = $('app');
     const [fl, ml] = await Promise.all([
       view(route.active.circle, 'get_flags', [0, 30]),
       view(route.active.circle, 'get_mod_log', [0, 30])
     ]);
+    if (!isGen(gen)) return;
     const eff = effectiveAddr();
     const isAdmin = st.userRole >= 2 || (eff && eff === route.active.meta.owner);
     const isMod = st.userRole >= 1 || isAdmin;
@@ -4732,7 +4895,7 @@
       return `<tr>
         <td class="num col-hide-sm">#${s.index}</td>
         <td>
-          <a href="${esc(routeHref(s.index === st.shards[st.shards.length - 1].index ? '/' : `/s/${s.index}/`))}" class="mono nowrap"><span class="full-only">${esc(s.circle)}</span><span class="short-only">${esc(shortAddr(s.circle))}</span></a>
+          <a href="${esc(routeHref(s.index === st.shards[st.shards.length - 1].index ? '/' : `/s/${s.index}/`))}" class="mono nowrap" title="${esc(s.circle)}"><span class="full-only">${esc(s.circle)}</span><span class="short-only">${esc(shortAddr(s.circle))}</span></a>
           <div class="circle-mobile-meta">#${s.index} | ${s.meta.thread_count} ${s.meta.thread_count === 1 ? 'topic' : 'topics'} | ${s.meta.post_count} ${s.meta.post_count === 1 ? 'reply' : 'replies'} | ${s.meta.kv_entries} (${pct}%)</div>
         </td>
         <td>${s.meta.archived ? '<span class="badge arch">ARCHIVED</span>' : '<span class="badge ok">ACTIVE</span>'}</td>
@@ -4746,7 +4909,7 @@
       <div class="table-wrap"><table class="board circles-table"><thead><tr><th class="num col-hide-sm">#</th><th>Circle ID</th><th>Status</th><th class="num col-hide-sm">Topics</th><th class="num col-hide-sm">Replies</th><th class="num col-hide-sm">Storage</th></tr></thead><tbody>${rows}</tbody></table></div>`;
   }
 
-  async function renderSearch(route, q) {
+  async function renderSearch(route, q, gen = navGen) {
     const query = (q || '').trim().toLowerCase();
     const list = [];
     const seen = new Set();
@@ -4754,7 +4917,9 @@
     const pageSize = 25;
     const maxPages = 20;
     for (let pg = 1; pg <= maxPages; pg++) {
+      if (!isGen(gen)) return;
       const data = await view(route.active.circle, 'get_threads', [-1, pg, pageSize]);
+      if (!isGen(gen)) return;
       if (pg === 1) total = Math.max(0, num(data?.total));
       const batch = Array.isArray(data?.threads) ? data.threads.map(normThread).filter(Boolean) : [];
       if (!batch.length) break;
@@ -4768,29 +4933,39 @@
     }
     const hits = [];
     for (const t of list) {
+      if (!isGen(gen)) return;
       const title = (await e2eDecrypt(t.title, route.active.circle, t.author, 'title')).text;
       const body = (await e2eDecrypt(t.body, route.active.circle, t.author, 'body')).text;
       if (!query || `${title} ${body} ${t.author_name} ${t.author}`.toLowerCase().includes(query)) hits.push(t);
     }
-    await ensureUserDir(route.active.circle).catch(() => null);
+    if (!isGen(gen)) return;
     const cats = route.active.meta.categories || [];
     const scope = total > list.length ? `scanned ${list.length} of ${total} topics` : `scanned all ${list.length} topics`;
+    const rowsHtml = await renderThreadRows(hits, cats, route.prefix, route.active.circle, route.active.meta.privacy_mode);
+    if (!isGen(gen)) return;
     $('app').innerHTML = `
       <div class="cat-bar"><span>Search: ${esc(q)}</span><span>${hits.length} matches (${scope} in Circle #${route.active.index})</span></div>
       <div class="table-wrap"><table class="board topics-table"><thead><tr><th class="num">ID</th><th>Topic</th><th class="num">Replies</th><th class="num">Score</th><th class="num">Last Activity</th></tr></thead>
-      <tbody id="topics-tbody">${await renderThreadRows(hits, cats, route.prefix, route.active.circle, route.active.meta.privacy_mode)}</tbody></table></div>`;
-    hydrateLastReplies($('app'), route, hits).catch(() => {});
-    hydrateBios($('app'), route.active.circle).catch(() => {});
-    hydrateBalances($('app'), true).catch(() => {});
+      <tbody id="topics-tbody">${rowsHtml}</tbody></table></div>`;
+    ensureUserDir(route.active.circle).then(() => {
+      if (!isGen(gen)) return;
+      hydrateBios($('app'), route.active.circle, gen).catch(() => {});
+      hydrateAuthors($('app'), null, gen).catch(() => {});
+    }).catch(() => {
+      if (isGen(gen)) hydrateBios($('app'), route.active.circle, gen).catch(() => {});
+    });
+    hydrateLastReplies($('app'), route, hits, null, gen).catch(() => {});
+    hydrateBalances($('app'), true, gen).catch(() => {});
   }
 
-  async function renderUsers(route) {
+  async function renderUsers(route, gen = navGen) {
     const app = $('app');
     const m = route.active.meta;
     const eff = effectiveAddr();
     const isAdmin = st.userRole >= 2 || (eff && eff === m.owner);
     const isMod = st.userRole >= 1 || isAdmin;
     const data = await view(route.active.circle, 'get_users', [route.page, 50]);
+    if (!isGen(gen)) return;
     const total = Math.max(0, num(data?.total));
     const totalPages = Math.max(1, Math.ceil(total / 50));
     const users = Array.isArray(data?.users) ? data.users.map(normUser).filter(Boolean) : [];
@@ -4855,7 +5030,7 @@
             </div>
           </td>
           <td class="col-hide-sm"><span class="badge ${roleCls}">${esc(roleLabel)}</span>${u.banned ? '<span class="badge err">banned</span>' : ''}</td>
-          <td>${renderWeightBadgeHtml(u.addr, '')}</td>
+          <td class="col-weight">${renderWeightBadgeHtml(u.addr, '')}</td>
           <td class="num col-hide-sm">${u.rep}</td>
           <td class="num col-hide-sm">${u.posts}</td>
           <td class="num muted col-hide-sm">${u.joined}</td>
@@ -4863,7 +5038,7 @@
         </tr>`;
       }).join('');
       normalizeCase(tbody);
-      hydrateBalances(tbody, true);
+      hydrateBalances(tbody, true, gen);
     };
 
     app.innerHTML = `
@@ -4877,8 +5052,8 @@
           <option value="banned">Banned</option>
         </select>
       </div>
-      <div class="table-wrap"><table class="board users-table">
-        <thead><tr><th>User</th><th class="col-hide-sm">Role</th><th>Weight</th><th class="num col-hide-sm">Rep</th><th class="num col-hide-sm">Posts</th><th class="num col-hide-sm">Joined</th>${isMod ? '<th>Actions</th>' : ''}</tr></thead>
+      <div class="table-wrap"><table class="board users-table${isMod ? ' users-table-mod' : ''}">
+        <thead><tr><th>User</th><th class="col-hide-sm">Role</th><th class="col-weight">Weight</th><th class="num col-hide-sm">Rep</th><th class="num col-hide-sm">Posts</th><th class="num col-hide-sm">Joined</th>${isMod ? '<th>Actions</th>' : ''}</tr></thead>
         <tbody id="users-tbody"></tbody>
       </table></div>
       ${totalPages > 1 ? `<div class="pager"><span>Page ${route.page} of ${totalPages}</span><div>
@@ -4921,7 +5096,7 @@
     };
   }
 
-  async function renderAdmin(route) {
+  async function renderAdmin(route, gen = navGen) {
     const app = $('app');
     const m = route.active.meta;
     const eff = effectiveAddr();
@@ -4930,6 +5105,7 @@
       fetchEpochCadence(),
       view(route.active.circle, 'get_threads', [-1, 1, 25]).catch(() => ({ threads: [] }))
     ]);
+    if (!isGen(gen)) return;
     const secPerEp = cad.sec || 10;
     const cats = [...(m.categories || ['General'])];
     const threads = Array.isArray(recent?.threads) ? recent.threads.map(normThread).filter(Boolean) : [];
@@ -5175,11 +5351,12 @@
     }
   }
 
-  async function renderFaq(route) {
+  async function renderFaq(route, gen = navGen) {
     const m = route.active.meta;
     const title = m.title || st.cfg.title || 'This Forum';
     const unit = unitLabel();
     const cad = await fetchEpochCadence();
+    if (!isGen(gen)) return;
     const sec = cad.sec || 10;
     const fmtCd = (ep) => ep > 0 ? `${ep} epochs (≈ ${fmtDuration(ep * sec)})` : 'None';
     const customFaq = !st.customCircle && Array.isArray(st.cfg.faq) && st.cfg.faq.length ? st.cfg.faq : null;
@@ -5293,13 +5470,14 @@
       <div class="cat-bar"><span>Launch Your Own Forum</span><span>wasm_v1 Circle</span></div>
       <div class="box form-grid">
         <div class="muted">Deploy a brand-new independent forum Circle onchain owned by your signed-in account. You get an instant live link plus a customizable <code>forum.config.json</code> for hosting on your own domain.</div>
-        <div>
+        <div class="setting-field">
           <label class="field-label" for="ln-mode">Privacy Mode</label>
           <select id="ln-mode" class="input">
-            <option value="public">Public Forum (open read, mirrorable at /?c=&lt;id&gt;, public_resources)</option>
-            <option value="encrypted">Passphrase-Encrypted Private Group (onchain-enforced E2E AES-256-GCM posts &amp; media + optional allowlist)</option>
-            <option value="sealed">Passphrase-Sealed Circle (native sealed_read OCRS1 encrypted assets, circle_call tx params stay visible onchain)</option>
+            <option value="public">public forum</option>
+            <option value="encrypted">private encrypted group (passphrase)</option>
+            <option value="sealed">sealed circle (webcli)</option>
           </select>
+          <div id="ln-mode-desc" class="muted"></div>
         </div>
         <div class="admin-grid">
           <div class="setting-field">
@@ -5424,8 +5602,14 @@
       };
     };
 
+    const modeDescs = {
+      public: 'open read, mirrorable at /?c=<id>, public_resources.',
+      encrypted: 'onchain-enforced E2E AES-256-GCM posts and media with optional member allowlist.',
+      sealed: 'native sealed_read OCRS1 encrypted assets. circle_call tx params stay visible onchain.'
+    };
     const syncUi = () => {
       const m = $('ln-mode').value;
+      $('ln-mode-desc').textContent = modeDescs[m] || '';
       $('ln-pass-wrap').hidden = m === 'public';
       $('ln-gate-wrap').hidden = m !== 'encrypted';
       $('ln-seal-opts').hidden = m !== 'sealed';
@@ -5562,23 +5746,25 @@
 
   function closeAccountModal() {
     stopRegPoll();
-    $('wallet-modal').classList.add('hidden');
+    deactivateModal($('wallet-modal'));
   }
 
   function openAccountModal(initialTab = null) {
     stopRegPoll();
     const modal = $('wallet-modal');
-    modal.classList.remove('hidden');
+    activateModal(modal, closeAccountModal);
     let pending = loadPendingReg();
     let tab = st.account.signedIn ? 'account' : (initialTab || (pending ? 'register' : 'signin'));
     const unit = unitLabel();
 
-    const draw = async () => {
+    const draw = async (refocus = false) => {
       stopRegPoll();
       const body = $('wm-body');
       if (st.account.signedIn) {
         $('wm-title').textContent = st.account.handle ? `account @${st.account.handle}` : 'forum account';
+        body.innerHTML = '<div class="muted">loading account details...</div>';
         const holder = await resolveHolderInfo(st.account.address, true, true);
+        if (modal.classList.contains('hidden')) return;
         const funderHtml = holder.funders.length
           ? holder.funders.map((f) => `<div class="linked-card">
               <div class="linked-addr-row"><span class="mono">${esc(f.addr)}</span><strong>${esc(fmtUnit(f.raw, true))}</strong></div>
@@ -5736,8 +5922,8 @@
           st.balCache.clear();
           st.acctCache.clear();
           await refreshAccountContext();
-          await draw();
-          render();
+          await draw(false);
+          render({ preserveScroll: true });
         };
         $('wd-go').onclick = async () => {
           const to = $('wd-to').value.trim();
@@ -5802,8 +5988,9 @@
           saveSession();
           await refreshAccountContext();
           closeAccountModal();
-          render();
+          render({ preserveScroll: true });
         };
+        if (refocus || !modal.contains(document.activeElement)) focusModalContent(modal, true);
         return;
       }
 
@@ -5816,8 +6003,8 @@
         <div id="wm-pane"></div>
         <div id="wm-msg"></div>`;
 
-      $('wm-tab-in').onclick = () => { tab = 'signin'; draw(); };
-      $('wm-tab-reg').onclick = () => { tab = 'register'; draw(); };
+      $('wm-tab-in').onclick = () => { tab = 'signin'; draw(true); };
+      $('wm-tab-reg').onclick = () => { tab = 'register'; draw(true); };
       const pane = $('wm-pane');
       const setMsg = (txt, cls = 'status-wait') => {
         const el = $('wm-msg');
@@ -5879,7 +6066,7 @@
             closeAccountModal();
             flashBanner('tx-banner', `Signed in as @${st.account.handle}.`, 'ok');
             setTimeout(() => flashBanner('tx-banner', ''), 4000);
-            render();
+            render({ preserveScroll: true });
           } catch (err) {
             setMsg(err?.name === 'OperationError' ? 'Wrong passphrase.' : (err.message || String(err)), 'status-err');
             $('si-go').disabled = false;
@@ -5904,7 +6091,7 @@
             saveSession();
             await refreshAccountContext();
             closeAccountModal();
-            render();
+            render({ preserveScroll: true });
           } catch (err) { setMsg(`Invalid wallet JSON: ${err.message}`, 'status-err'); }
         };
       } else {
@@ -6159,7 +6346,7 @@
               closeAccountModal();
               flashBanner('tx-banner', `Account @${st.account.handle} registered onchain!`, 'ok');
               setTimeout(() => flashBanner('tx-banner', ''), 6000);
-              render();
+              render({ preserveScroll: true });
             } catch (err) {
               const sEl = $('rg-status');
               if (sEl) { sEl.className = 'status-err'; sEl.textContent = lowerText(`registration status: ${err.message || err}`); }
@@ -6177,47 +6364,156 @@
         }
       }
       normalizeCase($('wallet-modal'));
+      if (refocus || !modal.contains(document.activeElement)) focusModalContent(modal, true);
     };
-    draw();
+    draw(true);
   }
 
-  async function render() {
+  function routePendingLabel(route) {
+    const p = route.p;
+    if (p === '/mod') return 'moderation';
+    if (p === '/users') return 'users';
+    if (p === '/feed') return 'my feed';
+    if (p === '/admin') return 'admin settings';
+    if (p === '/faq') return 'FAQ';
+    if (p === '/search') {
+      const q = (route.sp.get('q') || '').trim();
+      return q ? `search: ${q}` : 'search';
+    }
+    const mThr = p.match(/^\/t\/(\d+)$/);
+    if (mThr) return `topic #${mThr[1]}`;
+    const mUsr = p.match(/^\/u\/(oct[1-9A-HJ-NP-Za-km-z]{44})$/);
+    if (mUsr) return `profile ${shortAddr(mUsr[1])}`;
+    const mCat = p.match(/^\/c\/(\d+)$/);
+    if (mCat) {
+      const cats = route.active?.meta?.categories || [];
+      return cats[num(mCat[1])] || `board #${mCat[1]}`;
+    }
+    return lowerText(route.active?.meta?.title || st.cfg?.title || 'forum');
+  }
+
+  function focusRouteHeading() {
+    const app = $('app');
+    if (!app) return;
+    const target = app.querySelector('.cat-bar, h1, h2, h3, .box') || app;
+    target.setAttribute('tabindex', '-1');
+    target.focus({ preventScroll: true });
+  }
+
+  async function render(opts = {}) {
     const route = parseRoute();
+    if (!route) return;
+    const gen = ++navGen;
+    const app = $('app');
+    const preserveScroll = Boolean(opts.preserveScroll);
+    const isNewNav = Boolean(opts.isNewNav);
+    const restoreScrollY = typeof opts.restoreScrollY === 'number' ? opts.restoreScrollY : null;
+    const hasHashTarget = Boolean(location.hash && /^#(?:r|op)-\d+$/.test(location.hash));
+    const savedScrollY = preserveScroll ? window.scrollY : 0;
+
     renderChrome(route);
+    const isSyncRoute = route.p === '/circles' || route.p === '/shards' || route.p === '/docs' || route.p === '/launch';
+    if (!preserveScroll) {
+      app.onclick = null;
+      app.oninput = null;
+      if (isNewNav && !hasHashTarget) window.scrollTo(0, 0);
+      if (!isSyncRoute && (!st.usingSnapshot || isNewNav || restoreScrollY !== null)) {
+        const lbl = routePendingLabel(route);
+        app.innerHTML = `<div class="cat-bar"><span>${esc(lbl)}</span><span>loading</span></div><div class="box muted pending-box">loading ${esc(lbl)}...</div>`;
+        normalizeCase(app);
+      }
+    }
+
     try {
       const mCat = route.p.match(/^\/c\/(\d+)$/);
       const mThr = route.p.match(/^\/t\/(\d+)$/);
       const mUsr = route.p.match(/^\/u\/(oct[1-9A-HJ-NP-Za-km-z]{44})$/);
-      if (route.p === '/circles' || route.p === '/shards') renderCircles();
-      else if (route.p === '/docs') renderDocs();
-      else if (route.p === '/faq') await renderFaq(route);
-      else if (route.p === '/launch') renderLaunch();
-      else if (route.p === '/users') await renderUsers(route);
-      else if (route.p === '/feed') await renderPersonalFeed(route);
-      else if (route.p === '/admin') await renderAdmin(route);
-      else if (route.p === '/recent') await renderFeed(route, -1);
-      else if (route.p === '/mod') await renderMod(route);
-      else if (route.p === '/search') await renderSearch(route, route.sp.get('q') || '');
-      else if (mCat) await renderFeed(route, num(mCat[1]));
-      else if (mThr) await renderThread(route, num(mThr[1]));
-      else if (mUsr) await renderUser(mUsr[1]);
-      else await renderFeed(route, -1);
-      normalizeCase($('app'));
+      if (route.p === '/circles' || route.p === '/shards') {
+        app.onclick = null;
+        app.oninput = null;
+        renderCircles();
+      } else if (route.p === '/docs') {
+        app.onclick = null;
+        app.oninput = null;
+        renderDocs();
+      } else if (route.p === '/faq') {
+        await renderFaq(route, gen);
+      } else if (route.p === '/launch') {
+        app.onclick = null;
+        app.oninput = null;
+        renderLaunch();
+      } else if (route.p === '/users') {
+        await renderUsers(route, gen);
+      } else if (route.p === '/feed') {
+        await renderPersonalFeed(route, gen);
+      } else if (route.p === '/admin') {
+        await renderAdmin(route, gen);
+      } else if (route.p === '/recent') {
+        await renderFeed(route, -1, gen);
+      } else if (route.p === '/mod') {
+        await renderMod(route, gen);
+      } else if (route.p === '/search') {
+        await renderSearch(route, route.sp.get('q') || '', gen);
+      } else if (mCat) {
+        await renderFeed(route, num(mCat[1]), gen);
+      } else if (mThr) {
+        await renderThread(route, num(mThr[1]), gen);
+      } else if (mUsr) {
+        await renderUser(mUsr[1], gen);
+      } else {
+        await renderFeed(route, -1, gen);
+      }
+      if (!isGen(gen)) return;
+      normalizeCase(app);
       updateOracleDom();
-      applyStagedMarkers($('app'));
+      applyStagedMarkers(app);
+      if (preserveScroll) {
+        window.scrollTo(0, savedScrollY);
+      } else if (restoreScrollY !== null && !hasHashTarget) {
+        window.scrollTo(0, restoreScrollY);
+        requestAnimationFrame(() => { if (isGen(gen)) window.scrollTo(0, restoreScrollY); });
+      } else if (isNewNav && !hasHashTarget) {
+        window.scrollTo(0, 0);
+        focusRouteHeading();
+      }
       if (st.account.signedIn && route.p !== '/feed') {
         scanPersonalFeed(route.active.circle, route.active.meta, false)
-          .then(() => applyFeedIndicators($('app')))
+          .then(() => { if (isGen(gen)) applyFeedIndicators(app); })
           .catch(() => {});
       }
     } catch (err) {
-      $('app').innerHTML = `<div class="box">${esc(lowerText(`error loading state: ${err.message || err}`))}</div>`;
+      if (!isGen(gen)) return;
+      app.onclick = null;
+      app.oninput = null;
+      app.innerHTML = `<div class="box">${esc(lowerText(`error loading state: ${err.message || err}`))}</div>`;
     }
   }
 
+  if ('scrollRestoration' in history) {
+    try { history.scrollRestoration = 'manual'; } catch (_) {}
+  }
+
+  let scrollSaveTimer = null;
+  window.addEventListener('scroll', () => {
+    if (scrollSaveTimer) return;
+    scrollSaveTimer = setTimeout(() => {
+      scrollSaveTimer = null;
+      try {
+        history.replaceState({ ...(history.state || {}), scrollY: window.scrollY }, '');
+      } catch (_) {}
+    }, 200);
+  }, { passive: true });
+
   function navTo(href) {
-    history.pushState({}, '', href);
-    render();
+    try {
+      history.replaceState({ ...(history.state || {}), scrollY: window.scrollY }, '');
+    } catch (_) {}
+    history.pushState({ scrollY: 0 }, '', href);
+    if (!st.bootReady) {
+      st.pendingNav = { href, isNewNav: true, restoreScrollY: null };
+      return;
+    }
+    render({ isNewNav: true });
   }
 
   document.addEventListener('click', (e) => {
@@ -6229,13 +6525,36 @@
     navTo(href);
   });
 
-  window.addEventListener('popstate', () => render());
+  window.addEventListener('popstate', (e) => {
+    const savedY = num(e.state?.scrollY, 0);
+    if (!st.bootReady) {
+      st.pendingNav = { href: `${location.pathname}${location.search}${location.hash}`, isNewNav: false, restoreScrollY: savedY };
+      return;
+    }
+    render({ restoreScrollY: savedY });
+  });
 
   $('search-form').onsubmit = (e) => {
     e.preventDefault();
-    navTo(routeHref('/search', { q: $('search-input').value.trim() }));
+    const q = $('search-input').value.trim();
+    const href = routeHref('/search', { q });
+    if (!st.bootReady) {
+      try { history.replaceState({ ...(history.state || {}), scrollY: window.scrollY }, ''); } catch (_) {}
+      history.pushState({ scrollY: 0 }, '', href);
+      st.pendingNav = { href, isNewNav: true, restoreScrollY: null };
+      $('app').innerHTML = `<div class="cat-bar"><span>search: ${esc(q)}</span><span>queued</span></div><div class="box muted pending-box">connecting to RPC, search queued...</div>`;
+      normalizeCase($('app'));
+      return;
+    }
+    navTo(href);
   };
-  $('wallet-btn').onclick = () => openAccountModal();
+  $('wallet-btn').onclick = () => {
+    if (!st.bootReady) {
+      st.pendingModal = 'signin';
+      return;
+    }
+    openAccountModal();
+  };
   $('wm-close').onclick = closeAccountModal;
   $('wallet-modal').onclick = (e) => { if (e.target === $('wallet-modal')) closeAccountModal(); };
 
@@ -6256,9 +6575,9 @@
   }
 
   async function checkLiveUpdates() {
-    if (st.liveBusy || isTxBusy() || document.visibilityState !== 'visible' || !st.active?.circle) return;
+    if (!st.bootReady || st.liveBusy || isTxBusy() || document.visibilityState !== 'visible' || !st.active?.circle) return;
     const route = parseRoute();
-    if (route.p === '/launch' || route.p === '/docs' || route.p === '/admin') return;
+    if (!route || route.p === '/launch' || route.p === '/docs' || route.p === '/admin') return;
     st.liveBusy = true;
     try {
       st.viewCache.delete(`${st.active.circle}:get_meta:[]`);
@@ -6288,9 +6607,7 @@
         st.circleFp.set(st.active.circle, fp);
         scheduleSnapSave();
       }
-      const y = window.scrollY;
-      await render();
-      window.scrollTo(0, y);
+      await render({ preserveScroll: true });
       if (st.account.signedIn) updateHeaderButton().catch(() => {});
     } catch (_) {
     } finally {
@@ -6298,20 +6615,37 @@
     }
   }
 
+  let visListenerBound = false;
   function startLivePoll() {
     if (st.liveTimer) clearInterval(st.liveTimer);
     st.liveTimer = setInterval(checkLiveUpdates, 20000);
-    document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'visible') checkLiveUpdates();
-    });
+    if (!visListenerBound) {
+      visListenerBound = true;
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible') checkLiveUpdates();
+      });
+    }
   }
 
-  (async () => {
+  let bootInFlight = false;
+  let bootRetryTimer = null;
+  let bootAttempts = 0;
+  const MAX_AUTO_BOOT_RETRIES = 3;
+
+  async function bootClient(isManual = false) {
+    if (bootInFlight || st.bootReady) return;
+    if (bootRetryTimer) { clearTimeout(bootRetryTimer); bootRetryTimer = null; }
+    if (isManual) {
+      bootAttempts = 0;
+      $('app').innerHTML = '<div class="cat-bar"><span>loading forum</span><span>retrying</span></div><div class="box muted pending-box">reconnecting to configuration and RPC...</div>';
+    }
+    bootInFlight = true;
     try {
       const [res, vRes] = await Promise.all([
         fetch('/forum.config.json'),
         fetch('/version.json').catch(() => null)
       ]);
+      if (!res.ok) throw new Error(`config http ${res.status}`);
       st.cfg = await res.json();
       if (vRes && vRes.ok) st.ver = await vRes.json().catch(() => null);
       applyTheme();
@@ -6324,7 +6658,6 @@
       }
       loadPersistentCaches();
       await restoreSession();
-      let bootSnapTs = 0;
       try {
         const snap = JSON.parse(localStorage.getItem(snapStoreKey()) || 'null');
         if (
@@ -6339,14 +6672,25 @@
           st.active = st.shards[st.shards.length - 1];
           st.liveFp = metaFingerprint(st.active?.meta);
           st.usingSnapshot = true;
-          bootSnapTs = num(snap.ts, 0);
         }
       } catch (_) {}
 
+      const consumePending = () => {
+        const pNav = st.pendingNav;
+        st.pendingNav = null;
+        return pNav ? { isNewNav: pNav.isNewNav, restoreScrollY: pNav.restoreScrollY } : {};
+      };
+
       if (st.usingSnapshot) {
+        st.bootReady = true;
         if (st.account.signedIn) updateHeaderButton().catch(() => {});
-        await render();
+        await render(consumePending());
         startLivePoll();
+        if (st.pendingModal) {
+          const pm = st.pendingModal;
+          st.pendingModal = null;
+          openAccountModal(pm);
+        }
         (async () => {
           st.liveBusy = true;
           try {
@@ -6357,14 +6701,12 @@
             st.liveFp = nextFp;
             await refreshAccountContext();
             refreshOraclePrice().catch(() => {});
-            const staleSnap = !bootSnapTs || (Date.now() - bootSnapTs > num(st.cfg?.cache_ttl_ms, 30000));
-            if ((nextFp !== prevFp || staleSnap) && !isUserBusy()) {
+            if (nextFp !== prevFp && !isUserBusy()) {
               evictCircleViews(st.active.circle);
-              const y = window.scrollY;
-              await render();
-              window.scrollTo(0, y);
+              await render({ preserveScroll: true });
             } else {
-              renderChrome(parseRoute());
+              const curRoute = parseRoute();
+              if (curRoute) renderChrome(curRoute);
             }
             if (st.account.signedIn) {
               getRuntimeVersion().then(() => resolveFee('circle_call', 10000)).catch(() => {});
@@ -6381,14 +6723,48 @@
         st.liveFp = metaFingerprint(st.active?.meta);
         await refreshAccountContext();
         refreshOraclePrice().catch(() => {});
-        await render();
+        st.bootReady = true;
+        await render(consumePending());
         startLivePoll();
+        if (st.pendingModal) {
+          const pm = st.pendingModal;
+          st.pendingModal = null;
+          openAccountModal(pm);
+        }
         if (st.account.signedIn) {
           getRuntimeVersion().then(() => resolveFee('circle_call', 10000)).catch(() => {});
         }
       }
     } catch (err) {
-      $('app').innerHTML = `<div class="box">Failed to boot client: ${esc(err.message || err)}</div>`;
+      bootAttempts++;
+      const willAuto = bootAttempts <= MAX_AUTO_BOOT_RETRIES;
+      const delayMs = bootAttempts === 1 ? 1500 : (bootAttempts === 2 ? 3000 : 5000);
+      $('app').innerHTML = `
+        <div class="cat-bar"><span>connection error</span></div>
+        <div class="box form-grid">
+          <div class="status-err">${esc(lowerText(`failed to boot client: ${err.message || err}`))}</div>
+          <div class="form-row">
+            <button type="button" id="boot-retry-btn" class="btn btn-primary">retry</button>
+            <span class="muted">${willAuto ? `retrying automatically (${bootAttempts}/${MAX_AUTO_BOOT_RETRIES})...` : 'check your connection and click retry.'}</span>
+          </div>
+        </div>`;
+      const rBtn = $('boot-retry-btn');
+      if (rBtn) {
+        rBtn.onclick = () => {
+          rBtn.disabled = true;
+          bootClient(true);
+        };
+      }
+      if (willAuto) {
+        bootRetryTimer = setTimeout(() => {
+          bootRetryTimer = null;
+          bootClient(false);
+        }, delayMs);
+      }
+    } finally {
+      bootInFlight = false;
     }
-  })();
+  }
+
+  bootClient(false);
 })();

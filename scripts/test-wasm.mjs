@@ -666,6 +666,15 @@ test('CSP origins in mirror/_headers and mirror/index.html match mirror/forum.co
   assert.ok(hdr.includes('/assets/style.css') && hdr.includes('max-age=31536000, immutable'), '_headers missing immutable cache for style.css');
   const css = fs.readFileSync(path.join(ROOT, 'mirror', 'assets', 'style.css'), 'utf8');
   assert.ok(!/\bfont\s*:[^;{}]*\binherit\b/.test(css), 'style.css must not use invalid font shorthand with inherit');
+  assert.ok(css.includes('td:nth-child(1):not([colspan])'), 'style.css must not hide colspan empty cells on mobile');
+  assert.ok(css.includes('.post-media-slot'), 'style.css must reserve aspect-ratio media slot');
+  assert.ok(css.includes('body.modal-open'), 'style.css must lock background scroll when modal is open');
+  assert.ok(css.includes('.cat-bar > *'), 'style.css must wrap long flex children in cat-bar');
+  const appJs = fs.readFileSync(path.join(ROOT, 'mirror', 'assets', 'app.js'), 'utf8');
+  assert.ok(appJs.includes('let navGen = 0;') && appJs.includes('if (!isGen(gen)) return;'), 'app.js must guard async renders with monotonic navGen');
+  assert.ok(!appJs.includes('sortTopicRows(') && !appJs.includes('sortBoardRows('), 'app.js must not reorder visible rows during background hydration');
+  assert.ok(appJs.includes('bootClient(') && appJs.includes('boot-retry-btn'), 'app.js must provide retryable boot recovery');
+  assert.ok(appJs.includes('activateModal(') && appJs.includes("e.key === 'Escape'"), 'app.js must trap modal focus and handle Escape');
 });
 
 test('social preview edge function renders dynamic metadata, protects E2E privacy, and scopes media proxy', async () => {
