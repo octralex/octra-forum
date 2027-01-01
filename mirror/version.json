@@ -1,11 +1,11 @@
 {
-  "version": "0.5.4",
-  "updated": "2026-12-29",
-  "wasm_bytes": 27924,
-  "wasm_sha256": "f5b639f0f468140f38062663ae0c91cb3f4b68204544fa59dd01a0719bc82de6",
+  "version": "0.5.5",
+  "updated": "2027-01-01",
+  "wasm_bytes": 28143,
+  "wasm_sha256": "f15dc44a3bd817d4f5440b4d3208659c462f40828a76959c4eb30370b9e3c6dd",
   "assets": {
-    "style_css": "e007d40d",
-    "app_js": "a1ee3463",
+    "style_css": "97529cbe",
+    "app_js": "4ec507ab",
     "pages_js": "51ebca9c",
     "account_js": "0ed090fc",
     "og_card": "e046c11f",

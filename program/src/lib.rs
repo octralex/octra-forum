@@ -1024,11 +1024,11 @@ fn save_thread() -> bool {
 
 #[derive(Copy, Clone)]
 struct Reply {
-    seq: u32, parent: u32, created: u64, edited: u64, hidden: bool,
+    seq: u32, parent: u32, created: u64, edited: u64, rflags: u8,
     score: i32, tips: u64, author: Sl, body: Sl, media: Sl,
 }
 const EMPTY_REPLY: Reply = Reply {
-    seq: 0, parent: 0, created: 0, edited: 0, hidden: false,
+    seq: 0, parent: 0, created: 0, edited: 0, rflags: 0,
     score: 0, tips: 0, author: EMPTY, body: EMPTY, media: EMPTY,
 };
 static mut REPLIES: [Reply; 16] = [EMPTY_REPLY; 16];
@@ -1048,7 +1048,7 @@ fn load_replies_bucket(tid: u32, bucket: u32) -> i32 {
     for it in replies_mut(n).iter_mut() {
         *it = Reply {
             seq: r_u32(), parent: r_u32(), created: r_u64(), edited: r_u64(),
-            hidden: r_u8() != 0, score: r_i32(), tips: r_u64(),
+            rflags: r_u8(), score: r_i32(), tips: r_u64(),
             author: r_bs(), body: r_bs(), media: r_bs(),
         };
         if !r_ok() { err(62); return -1; }
@@ -1061,7 +1061,7 @@ fn save_replies_bucket(tid: u32, bucket: u32, cnt: usize) -> bool {
     w_new(); w_u16(cnt as u16);
     for it in replies_slice(cnt) {
         w_u32(it.seq); w_u32(it.parent); w_u64(it.created); w_u64(it.edited);
-        w_u8(it.hidden as u8); w_i32(it.score); w_u64(it.tips);
+        w_u8(it.rflags); w_i32(it.score); w_u64(it.tips);
         w_bs(it.author); w_bs(it.body); w_bs(it.media);
     }
     k_pair(b'p', tid, bucket); k_put_w()
@@ -1265,15 +1265,22 @@ fn w_thread_json(preview: bool, board: bool) {
 }
 
 #[inline(never)]
-fn w_reply_json(rp: &Reply) {
+fn w_reply_json(tid: u32, rp: &Reply) {
     let au = unsafe { &mut *ptr::addr_of_mut!(USR2) };
     load_user_into(rp.author, au);
+    let hidden = (rp.rflags & 1) != 0;
+    let body = if (rp.rflags & 2) != 0 && !hidden {
+        k_pair(b'b', tid, rp.seq);
+        let mut ok_k = false;
+        let v = k_get_sl(&mut ok_k);
+        if ok_k { v } else { EMPTY }
+    } else { rp.body };
     w_u8(b'{');
     w_j32(c"seq".as_ptr(), rp.seq); w_j32(c"parent".as_ptr(), rp.parent);
     w_js(c"author".as_ptr(), rp.author); w_js(c"author_name".as_ptr(), au.name); w_j32(c"author_role".as_ptr(), au.role as u32);
-    w_ju(c"created".as_ptr(), rp.created); w_ju(c"edited".as_ptr(), rp.edited); w_jb(c"hidden".as_ptr(), rp.hidden);
+    w_ju(c"created".as_ptr(), rp.created); w_ju(c"edited".as_ptr(), rp.edited); w_jb(c"hidden".as_ptr(), hidden);
     w_ji(c"score".as_ptr(), rp.score); w_ju(c"tips".as_ptr(), rp.tips);
-    w_js(c"body".as_ptr(), rp.body); w_js(c"media".as_ptr(), rp.media);
+    w_js(c"body".as_ptr(), body); w_js(c"media".as_ptr(), rp.media);
     w_u8(b'}');
 }
 
@@ -1358,7 +1365,7 @@ fn handle_update() {
             let (cat, title, body, media) = (p_u32(0), p_t(1), p_t(2), p_ot(3));
             if !ok() || !enforce_policy(u, ep, 0, !sl_empty(media)) { return; }
             if cat >= cat_count() { return err(130); }
-            let (mt, mb) = if m.privacy_mode == 1 { (512, 6144) } else { (140, 4096) };
+            let (mt, mb) = if m.privacy_mode == 1 { (512, 24576) } else { (200, 16384) };
             if sl_empty(title) || sl_len(title) > mt || sl_empty(body) || sl_len(body) > mb { return err(131); }
             if m.privacy_mode == 1 && (!is_e2e_ct(title) || !is_e2e_ct(body)) { return err(133); }
             if !is_valid_media(media) { return err(132); }
@@ -1375,7 +1382,7 @@ fn handle_update() {
             if !require_open(caller) { return; }
             let (tid, parent, body, media) = (p_u32(0), p_u32(1), p_t(2), p_ot(3));
             if !ok() || !enforce_policy(u, ep, 1, !sl_empty(media)) { return; }
-            let mb = if m.privacy_mode == 1 { 3200 } else { 2048 };
+            let mb = if m.privacy_mode == 1 { 24576 } else { 16384 };
             if sl_empty(body) || sl_len(body) > mb || !is_valid_media(media) { return err(140); }
             if m.privacy_mode == 1 && !is_e2e_ct(body) { return err(133); }
             if !load_thread(tid) { return err(141); }
@@ -1385,10 +1392,15 @@ fn handle_update() {
             t.replies = t.replies.saturating_add(1);
             let seq = t.replies;
             m.post_count = m.post_count.saturating_add(1);
+            let (ext, ibody) = if sl_len(body) > 2048 {
+                k_pair(b'b', tid, seq);
+                if !k_put_sl(body, true) { return; }
+                (2u8, EMPTY)
+            } else { (0u8, body) };
             k_pair(b'p', tid, (seq - 1) / REPLY_BUCKET);
-            if !w_bucket_start(128 + sl_len(body)) { return; }
-            w_u32(seq); w_u32(parent); w_u64(ep); w_u64(0); w_u8(0); w_i32(0); w_u64(0);
-            w_bs(caller); w_bs(body); w_bs(media);
+            if !w_bucket_start(128 + sl_len(ibody)) { return; }
+            w_u32(seq); w_u32(parent); w_u64(ep); w_u64(0); w_u8(ext); w_i32(0); w_u64(0);
+            w_bs(caller); w_bs(ibody); w_bs(media);
             u.posts = u.posts.saturating_add(1); u.last_post = ep;
             if k_put_w() && save_thread() && save_user(u, caller, ep) && save_meta() {
                 w_new(); w_dec(tid as u64); w_u8(b':'); w_dec(seq as u64);
@@ -1408,14 +1420,14 @@ fn handle_update() {
                 let t = thr_mut();
                 if !sl_eq(t.author, caller) { return err(152); }
                 if (t.flags & 5) != 0 && !is_mod { return err(153); }
-                let (mt, mb) = if m.privacy_mode == 1 { (512, 6144) } else { (140, 4096) };
+                let (mt, mb) = if m.privacy_mode == 1 { (512, 24576) } else { (200, 16384) };
                 if sl_empty(body) || sl_len(body) > mb || (!sl_empty(title) && sl_len(title) > mt) { return err(154); }
                 if m.privacy_mode == 1 && (!is_e2e_ct(body) || (!sl_empty(title) && !is_e2e_ct(title))) { return err(133); }
                 if !sl_empty(title) { t.title = title; }
                 t.body = body; t.media = media; t.edited = ep;
                 if !save_thread() { return; }
             } else if tt == 1 && seq > 0 {
-                let mb = if m.privacy_mode == 1 { 3200 } else { 2048 };
+                let mb = if m.privacy_mode == 1 { 24576 } else { 16384 };
                 if sl_empty(body) || sl_len(body) > mb { return err(155); }
                 if m.privacy_mode == 1 && !is_e2e_ct(body) { return err(133); }
                 if !load_thread(tid) { return err(151); }
@@ -1427,8 +1439,19 @@ fn handle_update() {
                 for it in replies_mut(cnt as usize).iter_mut() {
                     if it.seq == seq {
                         if !sl_eq(it.author, caller) { return err(152); }
-                        if it.hidden && !is_mod { return err(153); }
-                        it.body = body; it.media = media; it.edited = ep; found = true; break;
+                        if (it.rflags & 1) != 0 && !is_mod { return err(153); }
+                        if sl_len(body) > 2048 {
+                            k_pair(b'b', tid, seq);
+                            if !k_put_sl(body, true) { return; }
+                            it.rflags |= 2; it.body = EMPTY;
+                        } else {
+                            if (it.rflags & 2) != 0 {
+                                k_pair(b'b', tid, seq); k_del_tracked();
+                                it.rflags &= !2;
+                            }
+                            it.body = body;
+                        }
+                        it.media = media; it.edited = ep; found = true; break;
                     }
                 }
                 if !found { return err(156); }
@@ -1940,7 +1963,12 @@ fn do_mod_action(caller: Sl, ep: u64) {
                 let cnt = load_replies_bucket(a1, bucket);
                 if cnt < 0 { return; }
                 let mut found = false;
-                for it in replies_mut(cnt as usize).iter_mut() { if it.seq == a2 { it.hidden = hide; found = true; break; } }
+                for it in replies_mut(cnt as usize).iter_mut() {
+                    if it.seq == a2 {
+                        if hide { it.rflags |= 1; } else { it.rflags &= !1; }
+                        found = true; break;
+                    }
+                }
                 if !found { return err(194); }
                 if !save_replies_bucket(a1, bucket, cnt as usize) { return; }
             }
@@ -1975,7 +2003,7 @@ fn handle_query() {
             load_policy();
             let p = pol_mut();
             w_jopen();
-            w_js(c"version".as_ptr(), c_sl(c"forum-wasm/2.9".as_ptr()));
+            w_js(c"version".as_ptr(), c_sl(c"forum-wasm/2.10".as_ptr()));
             w_jb(c"initialized".as_ptr(), m.initialized); w_jb(c"archived".as_ptr(), m.archived);
             w_j32(c"shard_index".as_ptr(), m.shard_index);
             w_js(c"owner".as_ptr(), m.owner); w_js(c"title".as_ptr(), m.title); w_js(c"description".as_ptr(), m.desc);
@@ -2057,12 +2085,12 @@ fn handle_query() {
                     if cnt < 0 { break; }
                     for it in replies_slice(cnt as usize) {
                         if it.seq >= first_seq && it.seq <= last_seq {
-                            if emitted > 0 && unsafe { W_LEN } >= 20480 {
+                            if emitted > 0 && unsafe { W_LEN } >= 24576 {
                                 next_off = offset.saturating_add(emitted);
                                 break 'outer;
                             }
                             if !first { w_u8(b','); } first = false;
-                            w_reply_json(it); emitted += 1;
+                            w_reply_json(tid, it); emitted += 1;
                         }
                     }
                     b += 1;
@@ -2161,7 +2189,7 @@ fn last_activity(t: &Thread) -> (u64, Sl, u32) {
         let n = load_replies_bucket(t.tid, b);
         if n < 0 { break; }
         for r in replies_slice(n as usize).iter().rev() {
-            if !r.hidden && r.seq <= end { return (r.created, r.author, r.seq); }
+            if (r.rflags & 1) == 0 && r.seq <= end { return (r.created, r.author, r.seq); }
         }
         end = b * REPLY_BUCKET;
     }

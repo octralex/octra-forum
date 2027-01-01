@@ -210,8 +210,8 @@ class MockHost {
   }
 }
 
-test('manifest includes v2.9 methods and binary stays ultra-compact', () => {
-  assert.ok(WASM_BYTES.length <= 28000, `wasm size ${WASM_BYTES.length} > 28000`);
+test('manifest includes v2.10 methods and binary stays ultra-compact', () => {
+  assert.ok(WASM_BYTES.length <= 28500, `wasm size ${WASM_BYTES.length} > 28500`);
   const m = new MockHost().manifest();
   const names = new Set(m.methods.map((x) => x.name));
   for (const req of ['get_boards', 'import_user', 'sweep', 'index_boards', 'spawn_next', 'seal_next', 'set_policy']) {
@@ -622,7 +622,7 @@ test('atomic successor read_only lock and exact rollover reconciliation', () => 
   const PARENT = mkAddr(500);
   assert.equal(h.update(OWNER, 'init', ['Child', 'Desc', 'General', PARENT, 2, 0, 1, '']).code, 0);
   const m = h.viewJson('get_meta');
-  assert.equal(m.version, 'forum-wasm/2.9');
+  assert.equal(m.version, 'forum-wasm/2.10');
   assert.equal(m.read_only, true);
   const hPub = new MockHost();
   assert.equal(hPub.update(OWNER, 'init', ['PubChild', 'Desc', 'General', PARENT, 2, 0, 0, '']).code, 0);
@@ -1274,4 +1274,73 @@ test('dynamic circle_call effort scaling covers mainnet storage growth and tip h
   } finally {
     globalThis.fetch = origFetch;
   }
+});
+
+test('v2.10 supports 16 KB topics and spillover replies with zero storage drift', () => {
+  const h = new MockHost();
+  assert.equal(h.update(OWNER, 'init', ['Forum', 'Board', 'General']).code, 0);
+  const longTitle = 'T'.repeat(200);
+  const longTopic = 'A'.repeat(16384);
+  assert.equal(h.update(ALICE, 'create_thread', [0, 'T'.repeat(201), 'ok', '']).code, 131);
+  assert.equal(h.update(ALICE, 'create_thread', [0, longTitle, 'A'.repeat(16385), '']).code, 131);
+  assert.equal(h.update(ALICE, 'create_thread', [0, longTitle, longTopic, '']).code, 0);
+  const th = h.viewJson('get_thread', [1]);
+  assert.equal(th.title, longTitle);
+  assert.equal(th.body, longTopic);
+
+  const shortReply = 'short reply';
+  const longReply1 = 'R'.repeat(16384);
+  const longReply2 = 'E'.repeat(9000);
+  assert.equal(h.update(BOB, 'create_reply', [1, 0, 'X'.repeat(16385), '']).code, 140);
+  assert.equal(h.update(BOB, 'create_reply', [1, 0, shortReply, '']).code, 0);
+  assert.equal(h.update(ALICE, 'create_reply', [1, 0, longReply1, '']).code, 0);
+
+  let rp = h.viewJson('get_replies', [1, 0, 50]);
+  assert.equal(rp.replies.length, 2);
+  assert.equal(rp.replies[0].body, shortReply);
+  assert.equal(rp.replies[1].body, longReply1);
+  assert.ok(h.kv.has('b1:2'), 'spilled reply body key must exist');
+  assert.ok(!h.kv.has('b1:1'), 'short reply stays inline');
+
+  const threads = h.viewJson('get_threads', [-1, 1, 20]);
+  assert.equal(threads.threads[0].last_activity.seq, 2);
+  assert.equal(threads.threads[0].last_activity.author, ALICE);
+
+  assert.equal(h.update(OWNER, 'mod_action', ['hide', 1, 2, 'mod hide']).code, 0);
+  rp = h.viewJson('get_replies', [1, 0, 50]);
+  assert.equal(rp.replies[1].hidden, true);
+  assert.equal(rp.replies[1].body, '');
+  assert.equal(h.update(OWNER, 'mod_action', ['unhide', 1, 2, 'restore']).code, 0);
+  rp = h.viewJson('get_replies', [1, 0, 50]);
+  assert.equal(rp.replies[1].hidden, false);
+  assert.equal(rp.replies[1].body, longReply1);
+
+  assert.equal(h.update(ALICE, 'edit_post', [1, 1, 2, '', longReply2, '']).code, 0);
+  assert.equal(h.viewJson('get_replies', [1, 0, 50]).replies[1].body, longReply2);
+  assert.equal(h.update(ALICE, 'edit_post', [1, 1, 2, '', 'trimmed', '']).code, 0);
+  assert.ok(!h.kv.has('b1:2'), 'shrinking spilled reply deletes spillover key');
+  assert.equal(h.viewJson('get_replies', [1, 0, 50]).replies[1].body, 'trimmed');
+
+  assert.equal(h.update(BOB, 'edit_post', [1, 1, 1, '', longReply2, '']).code, 0);
+  assert.ok(h.kv.has('b1:1'), 'growing short reply allocates spillover key');
+  assert.equal(h.viewJson('get_replies', [1, 0, 50]).replies[0].body, longReply2);
+
+  const meta = h.viewJson('get_meta', []);
+  assert.equal(meta.version, 'forum-wasm/2.10');
+  let actualEntries = 0;
+  let actualBytes = 0;
+  for (const [k, v] of h.kv.entries()) {
+    if (k === 'm') continue;
+    actualEntries++;
+    actualBytes += Buffer.byteLength(k) + v.length;
+  }
+  assert.equal(meta.kv_entries, actualEntries);
+  assert.equal(meta.kv_bytes, actualBytes);
+
+  assert.equal(h.update(OWNER, 'set_gate', [0, 1, 'aa'.repeat(16)]).code, 0);
+  const ctTitle = 'E2E2:' + 'A'.repeat(240);
+  const ctBody = 'E2E2:' + 'B'.repeat(24570);
+  assert.equal(h.update(ALICE, 'create_thread', [0, ctTitle, ctBody, '']).code, 0);
+  assert.equal(h.update(BOB, 'create_reply', [2, 0, ctBody, '']).code, 0);
+  assert.equal(h.viewJson('get_replies', [2, 0, 10]).replies[0].body, ctBody);
 });

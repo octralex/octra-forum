@@ -3833,6 +3833,23 @@
     return html;
   }
 
+  function postLimits(meta) {
+    const m = str(meta?.version).match(/^forum-wasm\/(\d+)\.(\d+)/);
+    const wide = Boolean(m && (Number(m[1]) > 2 || (Number(m[1]) === 2 && Number(m[2]) >= 10)));
+    return wide ? { title: 200, topic: 16384, reply: 16384 } : { title: 140, topic: 4096, reply: 2048 };
+  }
+
+  function bindByteCounter(inputEl, counterEl, maxBytes) {
+    if (!inputEl || !counterEl) return;
+    const sync = () => {
+      const n = utf8Len(inputEl.value.trim());
+      counterEl.textContent = `${n.toLocaleString()} / ${maxBytes.toLocaleString()} bytes`;
+      counterEl.classList.toggle('over', n > maxBytes);
+    };
+    inputEl.addEventListener('input', sync);
+    sync();
+  }
+
   function wireFeedComposer(route) {
     const m = route.active.meta;
     const ntPicker = wireImagePicker(
@@ -3850,14 +3867,16 @@
     }
     const cBtn = $('nt-cancel');
     if (cBtn) cBtn.onclick = () => { $('compose-panel').hidden = true; };
+    const lim = postLimits(m);
+    bindByteCounter($('nt-body'), $('nt-count'), lim.topic);
     const sBtn = $('nt-submit');
     if (sBtn) {
       sBtn.onclick = async () => {
         const rawTitle = $('nt-title').value.trim();
         const rawBody = $('nt-body').value.trim();
         if (!rawTitle || !rawBody) return flashBanner('tx-banner', 'Title and body are required.', 'err');
-        if (m.privacy_mode !== 1 && (utf8Len(rawTitle) > 140 || utf8Len(rawBody) > 4096)) {
-          return flashBanner('tx-banner', 'Title (max 140 UTF-8 bytes) or body (max 4096 UTF-8 bytes) is too long.', 'err');
+        if (m.privacy_mode !== 1 && (utf8Len(rawTitle) > lim.title || utf8Len(rawBody) > lim.topic)) {
+          return flashBanner('tx-banner', `Title (max ${lim.title} UTF-8 bytes) or body (max ${lim.topic} UTF-8 bytes) is too long.`, 'err');
         }
         if (m.privacy_mode === 1 && (!st.e2eKey || st.e2eWarn)) {
           return flashBanner('tx-banner', st.e2eWarn || 'Unlock the forum passphrase first.', 'err');
@@ -3997,9 +4016,9 @@
       <div id="compose-panel" class="box form-grid" hidden>
         <div class="form-row">
           <select id="nt-cat" class="input input-inline">${catOpts}</select>
-          <input id="nt-title" class="input flex-1" type="text" maxlength="140" placeholder="topic title">
+          <input id="nt-title" class="input flex-1" type="text" maxlength="${postLimits(m).title}" placeholder="topic title">
         </div>
-        <textarea id="nt-body" class="input" rows="5" maxlength="4096" placeholder="write your post..."></textarea>
+        <textarea id="nt-body" class="input" rows="6" placeholder="write your post..."></textarea>
         ${mediaAllowed ? `
         <div class="attach-bar">
           <input id="nt-file" type="file" accept="image/*" hidden>
@@ -4012,6 +4031,7 @@
           <button type="button" id="nt-submit" class="btn btn-primary">publish topic</button>
           <button type="button" id="nt-cancel" class="btn">cancel</button>
           <span class="muted">${eff ? `posting as ${st.account.handle ? '@' + esc(st.account.handle) : esc(shortAddr(eff))}` : 'sign in or register to publish'}</span>
+          <span id="nt-count" class="muted char-count"></span>
         </div>
       </div>
       ${renderTopicsTable(threads, rowsHtml)}
@@ -4191,7 +4211,7 @@
             <span id="reply-parent-tag" class="badge ok" hidden></span>
             <button type="button" id="reply-parent-clear" class="btn btn-sm" hidden>clear parent</button>
           </div>
-          <textarea id="rp-body" class="input" rows="4" maxlength="2048" placeholder="write a reply..."></textarea>
+          <textarea id="rp-body" class="input" rows="5" placeholder="write a reply..."></textarea>
           ${mediaAllowed ? `
           <div class="attach-bar">
             <input id="rp-file" type="file" accept="image/*" hidden>
@@ -4203,6 +4223,7 @@
           <div class="form-row">
             <button type="button" id="rp-submit" class="btn btn-primary">${eff ? 'post reply' : 'sign in / register to reply'}</button>
             <span class="muted">${eff ? `replying as ${st.account.handle ? '@' + esc(st.account.handle) : esc(shortAddr(eff))}` : 'persistent onchain forum account, works across devices with zero downloads.'}</span>
+            <span id="rp-count" class="muted char-count"></span>
           </div>
         </div>`;
     }
@@ -4316,8 +4337,9 @@
           const eSeq = num(btn.getAttribute('data-seq'));
           if (!rawBody) return flashBanner('tx-banner', 'Body cannot be empty.', 'err');
           if (m.privacy_mode !== 1) {
-            const maxB = tt === 0 ? 4096 : 2048;
-            if (utf8Len(rawBody) > maxB || (tt === 0 && rawTitle && utf8Len(rawTitle) > 140)) {
+            const lim = postLimits(m);
+            const maxB = tt === 0 ? lim.topic : lim.reply;
+            if (utf8Len(rawBody) > maxB || (tt === 0 && rawTitle && utf8Len(rawTitle) > lim.title)) {
               return flashBanner('tx-banner', `Edited text exceeds maximum UTF-8 byte length (${maxB} bytes).`, 'err');
             }
           }
@@ -4393,14 +4415,16 @@
         setTimeout(() => targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' }), 60);
       }
     }
+    const rpLim = postLimits(m);
+    bindByteCounter($('rp-body'), $('rp-count'), rpLim.reply);
     const rpSubmit = $('rp-submit');
     if (rpSubmit) {
       rpSubmit.onclick = async () => {
         if (!effectiveAddr()) return openAccountModal('register', rpSubmit);
         const rawBody = $('rp-body').value.trim();
         if (!rawBody) return flashBanner('tx-banner', 'Reply text is required.', 'err');
-        if (m.privacy_mode !== 1 && utf8Len(rawBody) > 2048) {
-          return flashBanner('tx-banner', 'Reply exceeds 2048 UTF-8 byte limit.', 'err');
+        if (m.privacy_mode !== 1 && utf8Len(rawBody) > rpLim.reply) {
+          return flashBanner('tx-banner', `Reply exceeds ${rpLim.reply} UTF-8 byte limit.`, 'err');
         }
         if (m.privacy_mode === 1 && (!st.e2eKey || st.e2eWarn)) {
           return flashBanner('tx-banner', st.e2eWarn || 'Unlock passphrase first.', 'err');
